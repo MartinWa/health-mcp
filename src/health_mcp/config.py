@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import re
-from pathlib import Path
 from typing import Literal
 from zoneinfo import ZoneInfo
 
@@ -31,12 +30,19 @@ class Settings(BaseSettings):
     strong_cache_ttl_hours: int = 6
     strong_owner_id: str | None = None
 
+    omron_api_url: str | None = None
+    omron_api_token: SecretStr | None = None
+    omron_cache_ttl_hours: int = 24
+
+    records_api_url: str | None = None
+    records_api_token: SecretStr | None = None
+    records_cache_ttl_hours: int = 1
+
     cache_dir: str = "data/cache"
     cache_ttl_hours: int = 24
-    profile_dir: str = "data/profile"
 
     sources: str | None = None
-    tz: str = "Europe/Stockholm"
+    tz: str = "UTC"
 
     mcp_transport: Literal["stdio", "http"] = "stdio"
     mcp_host: str = "0.0.0.0"
@@ -66,14 +72,6 @@ class Settings(BaseSettings):
         if value == "/healthz":
             raise ValueError("MCP_PATH must not be /healthz")
         return value
-
-    @property
-    def profile_path(self) -> Path:
-        return Path(self.profile_dir) / "profile.yaml"
-
-    @property
-    def events_csv_path(self) -> Path:
-        return Path(self.profile_dir) / "events.csv"
 
     def source_allowlist(self) -> list[str] | None:
         if not self.sources:

@@ -203,7 +203,7 @@ def test_correlation_composite_needs_both_sources():
 
 
 def test_status_composite_reports_sources_cache_and_today(tmp_path):
-    settings = both_settings(tmp_path, tz="Europe/Stockholm")
+    settings = both_settings(tmp_path, tz="Europe/Berlin")
     cache = CacheStore(tmp_path / "cache", {"strong": 6})
     out = run(
         compose_status(
@@ -219,7 +219,7 @@ def test_status_composite_reports_sources_cache_and_today(tmp_path):
     assert out["tool_count"] == 16
     assert out["sources"]["strong"] == {"ok": False, "error": "down"}
     assert out["cache"]["files"] == 0
-    assert out["profile"]["present"] is False
+    assert out["context"] is None
     assert len(out["today"]) == 10
 
 
@@ -325,7 +325,7 @@ def test_tier_b_tools_are_exposed_to_the_health_agent_only(tmp_path):
 def test_status_names_the_sources_that_were_skipped(tmp_path):
     from fastmcp import Client
 
-    settings = both_settings(tmp_path, sources="openwearables,strong,events")
+    settings = both_settings(tmp_path, sources="openwearables,strong,records")
     mcp = create_server(settings)
 
     async def go():
@@ -334,6 +334,6 @@ def test_status_names_the_sources_that_were_skipped(tmp_path):
 
     status = run(go())
     assert set(status.data["sources"]) == {"openwearables", "strong"}
-    assert "events" in status.data["skipped"]
-    assert "events.csv" in status.data["skipped"]["events"]
+    assert "records" in status.data["skipped"]
+    assert "RECORDS_API_URL" in status.data["skipped"]["records"]
     assert status.data["server_version"] == __import__("health_mcp").__version__

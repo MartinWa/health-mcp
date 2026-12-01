@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 # PII / secret audit for this repository.
 #
+# This repository is public, so the scan has two layers: generic classes that
+# are never acceptable here (absolute user paths, NAS volume paths, private
+# IPs, e-mail addresses, private keys, secret values) and an allowlist of
+# public URL hosts, so a deployment hostname has to be argued for; plus
+# host-specific terms read from scripts/pii_terms.local, which is gitignored so
+# the public script never names the namespace, a host or a personal value.
+#
 # Scans every file in the tree except vendored, generated and private paths,
 # and fails on any hit that is not justified in scripts/pii_allowlist.txt.
 # An allowlist line is "<extended-regex>|<reason>"; the regex is matched
@@ -26,6 +33,7 @@ excludes=(
   # The audit itself necessarily contains the patterns it looks for.
   --glob '!scripts/pii_audit.sh'
   --glob '!scripts/pii_allowlist.txt'
+  --glob '!scripts/pii_terms.local'
 )
 
 personal=(
@@ -33,10 +41,8 @@ personal=(
   -e 'C:\\\\Users'
   -e '/volume[0-9]+/'
   -e '192\.168\.'
-  -e 'olympen'
-  -e 'martin'
-  -e '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.(eu|com|org)'
   -e '-----BEGIN [A-Z ]*PRIVATE KEY-----'
+  -e '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+'
 )
 
 secrets=(
@@ -50,6 +56,34 @@ hits="$(
     rg -n "${excludes[@]}" "${secrets[@]}" . 2>/dev/null || true
   } | sort -u
 )"
+# Any URL whose host is not a known public host fails the audit, so a private
+# domain cannot be added by habit.
+public_hosts='(files[.]pythonhosted[.]org|pypi[.]org|github[.]com|raw[.]githubusercontent[.]com|img[.]shields[.]io|ghcr[.]io|openwearables[.]io|modelcontextprotocol[.]io|polyformproject[.]org|cla-assistant[.]io|www[.]harmonyagreements[.]org|([A-Za-z0-9-]+[.])?example[.]com|([A-Za-z0-9-]+[.])?example[.]org|localhost|127[.]0[.]0[.]1|0[.]0[.]0[.]0|strong[.]test|ow[.]test|records[.]test|omron[.]test|test|x)'
+
+urls="$(rg -n -o "${excludes[@]}" 'https?://[A-Za-z0-9._-]+' . 2>/dev/null || true)"
+bad_urls="$(sort -u <<<"$urls" | grep -vE "://${public_hosts}\$" || true)"
+if [[ -n "$bad_urls" ]]; then
+  hits="$( { [[ -n "$hits" ]] && echo "$hits"; echo "$bad_urls"; } | sort -u )"
+fi
+
+# Host-specific terms - the owner's namespace, hostnames, personal names - live in
+# an untracked file: the public script must not name them. CI has no copy and
+# relies on the generic checks above; a local run catches the rest.
+terms=()
+if [[ -f scripts/pii_terms.local ]]; then
+  while IFS= read -r line; do
+    [[ -z "${line// }" ]] && continue
+    [[ "$line" == "#"* ]] && continue
+    terms+=(-e "$line")
+  done <scripts/pii_terms.local
+fi
+if ((${#terms[@]})); then
+  local_hits="$(rg -n -i "${excludes[@]}" "${terms[@]}" . 2>/dev/null || true)"
+  if [[ -n "$local_hits" ]]; then
+    hits="$( { [[ -n "$hits" ]] && echo "$hits"; echo "$local_hits"; } | sort -u )"
+  fi
+fi
+
 allowed=0
 
 if [[ -f scripts/pii_allowlist.txt ]]; then
@@ -63,6 +97,17 @@ if [[ -f scripts/pii_allowlist.txt ]]; then
       hits="$(printf '%s\n' "$hits" | grep -vE -- "$pattern" || true)"
     fi
   done < scripts/pii_allowlist.txt
+fi
+
+# The excluded paths must stay untracked, not merely be skipped: if one is ever
+# force-added, the scan would be quiet about exactly the files that matter.
+tracked_private="$(git ls-files -- planning scripts/pii_terms.local 2>/dev/null || true)"
+if [[ -n "$tracked_private" ]]; then
+  echo "pii_audit: FAIL — private path is tracked by git:" >&2
+  printf '%s
+' "$tracked_private" >&2
+  echo "Run: git rm --cached <path>  (the audit skips these paths on purpose)." >&2
+  exit 1
 fi
 
 if [[ -n "${hits//[[:space:]]/}" ]]; then

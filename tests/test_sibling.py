@@ -1,0 +1,149 @@
+"""The shared client for the sibling apps: envelope, paging, errors, windows."""
+
+from __future__ import annotations
+
+import asyncio
+
+import httpx
+import pytest
+
+from health_mcp.sibling import (
+    SiblingAuthError,
+    SiblingError,
+    SiblingNotFound,
+    SiblingValidationError,
+    page_count,
+    parse_major_minor,
+    windows,
+)
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+def client(handler, **kwargs):
+    from health_mcp.sibling import SiblingClient
+
+    defaults = {"transport": httpx.MockTransport(handler), "backoff": 0}
+    defaults.update(kwargs)
+    return SiblingClient("records", "https://records.test", "token", **defaults)
+
+
+def body(**values):
+    return {"contract_version": "1.0", "generated_at": "2026-12-01T00:00:00Z", **values}
+
+
+def test_windows_split_at_the_upstream_span_cap():
+    parts = windows("2020-01-01", "2026-12-01")
+    assert len(parts) == 2
+    assert parts[0][0] == "2020-01-01"
+    assert parts[1][1] == "2026-12-01"
+    assert parts[0][1] < parts[1][0]
+    assert windows("2026-01-01", "2026-01-31") == [("2026-01-01", "2026-01-31")]
+
+
+def test_windows_reject_a_reversed_range():
+    with pytest.raises(ValueError, match="after"):
+        windows("2026-02-01", "2026-01-01")
+
+
+def test_parse_major_minor_tolerates_a_bare_major():
+    assert parse_major_minor("1.0") == (1, 0)
+    assert parse_major_minor("2") == (2, 0)
+    with pytest.raises(ValueError):
+        parse_major_minor("x")
+
+
+def test_a_missing_envelope_is_an_error_not_a_payload():
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"items": []})
+
+    with pytest.raises(SiblingError, match="envelope"):
+        run(client(handler).get("doses"))
+
+
+def test_a_contract_mismatch_warns_once_and_keeps_the_reading():
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=body(contract_version="2.0", items=[]))
+
+    reader = client(handler)
+    payload = run(reader.get("doses"))
+    assert payload["items"] == []
+    assert reader.contract_degraded is True
+    assert "does not match" in (reader.contract_warning or "")
+
+
+def test_registry_version_is_remembered():
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=body(registry_version=1))
+
+    reader = client(handler)
+    run(reader.get("person"))
+    assert reader.registry_version == 1
+
+
+def test_status_codes_map_to_the_error_a_caller_can_act_on():
+    def make(status: int):
+        def handler(_: httpx.Request) -> httpx.Response:
+            return httpx.Response(status, json=body(error={"code": "x", "message": "detail"}))
+
+        return handler
+
+    with pytest.raises(SiblingAuthError):
+        run(client(make(401)).get("doses"))
+    with pytest.raises(SiblingNotFound):
+        run(client(make(404)).get("doses"))
+    with pytest.raises(SiblingValidationError):
+        run(client(make(422)).get("doses"))
+
+
+def test_paging_follows_has_more_and_stops_at_the_cap():
+    pages = [
+        [{"id": 1}, {"id": 2}],
+        [{"id": 3}, {"id": 4}],
+        [{"id": 5}],
+    ]
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        offset = int(request.url.params.get("offset", "0"))
+        index = offset // 2
+        calls.append(str(offset))
+        page = pages[index]
+        more = index < len(pages) - 1
+        return httpx.Response(
+            200,
+            json=body(items=page, count=5, has_more=more, next=None, previous=None),
+        )
+
+    reader = client(handler)
+    items, truncated = run(reader.pages("doses", {}, page_size=2))
+    assert [row["id"] for row in items] == [1, 2, 3, 4, 5]
+    assert truncated is False
+    assert calls == ["0", "2", "4"]
+
+    capped, truncated = run(client(handler).pages("doses", {}, page_size=2, max_pages=1))
+    assert len(capped) == 2
+    assert truncated is True
+
+
+def test_a_transient_503_is_retried_then_succeeds():
+    attempts = {"count": 0}
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            return httpx.Response(503, json=body(error={"code": "service_unavailable"}))
+        return httpx.Response(200, json=body(items=[{"id": 1}]))
+
+    payload = run(client(handler).get("doses"))
+    assert payload["items"] == [{"id": 1}]
+    assert attempts["count"] == 2
+
+
+def test_page_count_clamps_to_the_upstream_cap():
+    assert page_count(None, 50) == 50
+    assert page_count(5, 50) == 5
+    assert page_count(5000, 50) == 1000
+    assert page_count(0, 50) == 1

@@ -33,13 +33,13 @@ def test_validate_range_rejects_reversed_and_too_long():
 
 def test_date_only_values_are_not_shifted_by_tz():
     values = pd.Series(["2026-01-01", "2026-01-02"])
-    local = to_local_dates(values, "Europe/Stockholm")
+    local = to_local_dates(values, "Europe/Berlin")
     assert [str(value)[:10] for value in local] == ["2026-01-01", "2026-01-02"]
 
 
 def test_utc_timestamp_is_truncated_after_tz_conversion():
     # 23:30 UTC on Jan 30 is 00:30 local on Jan 31 (D13).
-    local = to_local_dates(pd.Series(["2026-01-30T23:30:00Z"]), "Europe/Stockholm")
+    local = to_local_dates(pd.Series(["2026-01-30T23:30:00Z"]), "Europe/Berlin")
     assert str(local.iloc[0])[:10] == "2026-01-31"
 
 
@@ -62,8 +62,10 @@ def test_filter_range_uses_local_date_for_late_utc_records():
     frame = pd.DataFrame(
         {"recorded_at": ["2026-01-30T23:30:00Z"], "value": [7]},
     )
-    assert filter_range(frame, "recorded_at", "2026-01-31", "2026-01-31")["value"].tolist() == [7]
-    assert filter_range(frame, "recorded_at", "2026-01-30", "2026-01-30").empty
+    tz = "Europe/Berlin"  # any zone east of UTC: 23:30Z is 00:30 the next day
+    late = filter_range(frame, "recorded_at", "2026-01-31", "2026-01-31", tz)
+    assert late["value"].tolist() == [7]
+    assert filter_range(frame, "recorded_at", "2026-01-30", "2026-01-30", tz).empty
 
 
 def test_filter_range_returns_empty_frame_with_same_columns():

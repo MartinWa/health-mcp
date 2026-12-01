@@ -18,28 +18,32 @@ designed to run locally (stdio) or as a container behind a reverse proxy
 | --- | --- | --- |
 | [Open Wearables](https://openwearables.io) | sleep, weight, activity, recovery, workouts, health scores, time series, identity/body data | `OW_API_KEY`, `OW_USER_ID`, `OW_BASE_URL` |
 | [strong-data](https://github.com/MartinWa/strong-data) | lifting sessions, sets, volume, records, yearly progress | `STRONG_API_URL`, `STRONG_API_TOKEN` |
-| Profile files | goals, constraints, regimen, event log | `PROFILE_DIR` (`profile.yaml`, `events.csv`), read-only to the server |
+| health-info | authored context: person, goals, programme, conditions, injuries, regimen, doses, measurements, symptoms, check-ins, notes, labs | `RECORDS_API_URL`, `RECORDS_API_TOKEN` |
 
-Every source is optional: enable it by setting its credentials (or, for a
-file-backed source, by providing its files), or restrict the set explicitly with
-`SOURCES`. With no source configured the server refuses to start; with one
-configured the other's tools are simply not registered and composites report it
-in `missing`. Enabling a source is a new module under `sources/` only.
+Every source is optional: enable it by setting its credentials, or restrict the
+set explicitly with `SOURCES`. With no source configured the server refuses to
+start; with one configured the others' tools are simply not registered and
+composites report them in `missing`. Enabling a source is a new module under
+`sources/` only.
+
+The server is read-only by construction, not by trust: `sources/` issues GET only
+and `tests/test_sources_readonly.py` fails the build if that changes. Two of the
+APIs reject a non-GET themselves; `health-info` does not, which is exactly why the
+rule lives in this repository.
 
 The set is resolved once, at startup. One `INFO` line and `get_status.skipped`
 name what is live and why the rest is missing:
 
 ```json
 {"message": "sources", "enabled": ["openwearables", "strong"],
- "skipped": {"events": "no events.csv at /app/data/profile/events.csv"}}
+ "skipped": {"records": "RECORDS_API_URL and RECORDS_API_TOKEN must both be set"}}
 ```
 
-Adding a file the deployment expects therefore needs a restart, not a
-`refresh_cache` call; editing an existing file is re-read on the next call. A
-source that `SOURCES` lists but that is not configured is logged as a warning.
+A source that `SOURCES` lists but that is not configured is logged as a warning,
+and `refresh_cache` clears one namespace without touching the others.
 
 Everything the server reads is read-only: the upstream APIs and, when mounted,
-the profile directory. It has no write path to a source or to the profile and no
+any source. It has no write path to a source and no
 database access, and it does no lifting CSV parsing — `strong-data` imports the
 Strong export, and this server only reads its API.
 
@@ -51,9 +55,9 @@ uv sync
 ```
 
 Dates: every date crossing the tool boundary is `YYYY-MM-DD` and is an
-installation-local calendar date (`TZ`, default `Europe/Stockholm`). Open
-Wearables UTC timestamps are converted to `TZ` before truncation, never
-formatted from UTC.
+installation-local calendar date (`TZ`; UTC is the neutral default, and a
+deployment sets its own zone). Open Wearables UTC timestamps are converted to
+`TZ` before truncation, never formatted from UTC.
 
 ## Run
 
@@ -101,13 +105,20 @@ type** in Open Wearables — `sleep` there is a 400, so use `get_sleep_summary` 
 | --- | --- |
 | Open Wearables | `get_weight_trend`, `get_sleep_summary`, `get_activity_summary`, `get_recovery_summary`, `get_workouts`, `get_health_scores`, `get_timeseries`, `get_body`, `get_data_sources`, `get_sleep_sessions`, `get_consistency` |
 | `strong-data` | `get_lifting_summary`, `get_lifting_trend`, `get_lifting_breakdown`, `get_lifting_sessions`, `get_exercise_detail`, `get_lifting_records`, `get_lifting_sets`, `get_yearly_progress` |
-| Profile files | `get_medicine_logs` |
+| `health-info` | `get_medicine_logs`, `get_labs`, `get_health_timeline` |
 | Composite | `get_overview`, `get_daily_checkin`, `get_sleep_training_correlation`, `get_profile`, `get_medication_adherence`, `get_goal_progress`, `get_readiness`, `get_workload`, `get_medicine_impact` |
 | Any source | `get_status`, `refresh_cache` |
 
 Open Wearables tools need the `OW_*` variables, the lifting tools need
-`STRONG_API_*`, and the composites use both. `get_status` and `refresh_cache` are
-registered whenever the server starts.
+`STRONG_API_*`, the context tools need `RECORDS_API_*`, and the composites use
+whichever of them are configured. `get_status` and `refresh_cache` are registered
+whenever the server starts.
+
+`get_profile` answers from `health-info`'s own `/summary`, so goals, programme,
+constraints and the list of what is *not* recorded yet all come from one call, and
+`get_medication_adherence` reports the numbers that service computes rather than
+re-deriving a second schedule grid. An empty window is reported with its source
+and period, never as a zero.
 
 `get_overview` and `get_daily_checkin` draw on both sources; without one they
 return the partial answer plus `"missing": [...]`, while
@@ -142,17 +153,16 @@ that the static fields carry no per-field timestamp upstream (`static_dating`;
 `get_data_sources` merges devices, connections and per-type counts,
 `get_sleep_sessions` summarises sessions and naps (at most 25 rows),
 `get_consistency` reports logging percentages, missing days and streaks,
-`get_medication_adherence` compares the planned regimen with logged doses —
-expected doses are counted on each plan row's own grid (its `started` date, else
-the period start), so a weekly course expects the same days its event rows count;
-`per_day` is `expected` spread over the requested period while
-`scheduled_per_day` is the regimen's own rate — and `get_goal_progress` reads its
-target from `profile.yaml` (an explicit `target` is labelled as an override),
+`get_medication_adherence` reports the adherence `health-info` computes for its
+own schedules (`expected`, `taken`, `skipped`, `unlogged`, `coverage`) rather than
+re-deriving the grid here, and `get_goal_progress` reads its target from
+`health-info`'s active goal for the metric (an explicit `target` is labelled as an
+override),
 `get_readiness` returns per-day inputs and no score,
 `get_workload` flags weekly volume against its 4-week ACWR baseline, and
 `get_medicine_impact` compares same-day metrics — an association, not causality.
-Goal targets come from `profile.yaml`: `kg` and `lb` are converted and any other
-weight unit is rejected. `get_activity_summary` reports totals and averages for
+Goal targets come from `health-info`, whose weight target is always kilograms and
+whose session target is a count. `get_activity_summary` reports totals and averages for
 active minutes, distance and floors alongside steps and calories; Workout counts also collapse the same
 session imported from two devices (identical type and start time to the minute),
 reported as `duplicates_collapsed` — Open Wearables stores one record per source,
@@ -194,112 +204,26 @@ composites and `get_profile` are on both; Tier B (lifting detail/records) is
 medicine, coaching composites) is `health-coach` only. The generated names, not
 this table, are authoritative.
 
-## Profile and event log
+## Authored context
 
-Goals, constraints and the regimen have no upstream source, so they are authored
-by hand as files in `PROFILE_DIR` (`data/profile/` locally). The server mounts
-that directory read-only and never writes it; `python -m health_mcp.profile` is
-the only writer, and it writes only there.
+Goals, environment, programme, constraints, the regimen, doses, measurements,
+symptoms, check-ins, notes, labs and memory are authored in `health-info`, a
+separate self-hosted service, and read here over its API. This server stores
+nothing and writes nothing: authoring is that service's own UI, and the token it
+issues for this server is used for GET only.
 
-```text
-data/profile/
-  profile.yaml   # updated:, plus intent / constraints / regimen / notes sections
-  events.csv     # date,time,kind,substance,dose,unit,reason,notes,end_date,every_days
-```
+`get_profile` is one call to its `/summary`, which returns the person block (age,
+sex, height — never the name or birth date), the goals, the programme, the
+constraints it holds, the active regimen and a computed `missing` list, so an
+answer can say "I do not have labs" instead of asking for something already
+recorded. `get_labs` returns analytes with the report's own reference bounds,
+never interpreted. `get_health_timeline` merges events, notes, symptoms, doses,
+appointments and vaccinations by local day.
 
-Each section carries its own `updated:` so `get_status` can report staleness
-(`oldest_section`). Birth date, sex, gender, height and body composition are
-**not** in the file: Open Wearables owns them, and `get_profile` reads them from
-there instead of asking.
-
-`intent.program` takes `name`, and optionally `phase`, `started`,
-`deload_every_weeks` (1–52), `sessions_per_week` (1–14), `progression` (free
-text) and `workout_types` (normalized Open Wearables types such as
-`strength_training`). Frequency and progression are authored intent, not something the tools
-compute: compare `sessions_per_week` with the observed rate from
-`get_lifting_summary.sessions_per_week`. (`get_consistency` counts distinct
-workout **days** per source, so two sessions on one day count once — it answers
-"how regular was I", not "how many sessions per week".)
-
-`workout_types` scopes a `workouts` goal: without it, `get_goal_progress` counts
-**every** workout type, so a 76-session lifting target is compared against walks
-as well. With it, only those types count and the response echoes `counted_types`.
-A goal that carries `by:` also reports `target_period` and `target_applies`, so a
-2025 window against a 2026 target says it does not measure that goal instead of
-returning 882%.
-
-`events.csv` rows are typed by `kind`:
-
-| kind | Needs | Meaning |
-| --- | --- | --- |
-| `medication` | `substance` | a dose; counted by adherence and medicine impact |
-| `supplement` | `substance` | a dose; same counting as medication |
-| `vaccination` | `substance` | a one-off; listed separately, never a dose |
-| `symptom` | — | free text, listed separately |
-| `note` | — | free text, listed separately |
-| `measurement` | — | a reading the sources do not carry |
-
-`dose` is a number and `unit` a separate string, so `50,µg` is a dose and a dose
-written as `50 µg` is a row error. The last two columns let one row stand for a
-regimen instead of one row per day:
-
-| column | Meaning |
-| --- | --- |
-| `end_date` | the row also covers up to this date, inclusive; empty means the row's own day, unless `every_days` says it is ongoing |
-| `every_days` | one dose every N days from `date` (1–366). With `end_date` it stops there; **without** one it is ongoing and covers through the end of whatever range you query. Only `medication`/`supplement` rows may be ongoing |
-
-```
-2024-09-05,08:00,medication,example-drug,50,µg,,,2026-09-30,1   # one dose daily, 757 days, then stopped
-2026-04-06,,medication,example-drug,1,dose,,,2026-09-28,7      # one dose weekly, 26 doses
-2025-01-01,,medication,example-drug,1,dose,,,,1               # ongoing: daily from 2025-01-01 on
-2025-01-01,,medication,example-drug,1,dose,,,,14              # ongoing: every 14 days from 2025-01-01 on```
-
-An ongoing row has no `end_date` and is never "closed" by the data: the dose-days
-it covers stop at the queried `end_date`, and `get_medicine_logs`, adherence and
-impact all treat the latest query window as its extent. There is no "today" in the
-file, so the same row means "still taken" until an `end_date` is added.
-
-A row with a window counts as one dose per covered day, not one dose: `count`
-in `get_medicine_logs` becomes a number of dose-days, `dose_total` sums
-dose × dose-days, adherence counts the covered days as logged, and medicine
-impact uses them as exposed days. The grid is anchored to the row's own `date`,
-so querying a window that starts mid-interval never shifts which days count.
-The header is exactly the ten columns listed above; a file missing one of them is
-rejected rather than guessed at.
-
-In `regimen`, `medications` and `supplements` accept optional `started` and
-`stopped` dates; adherence only expects doses between them, and a row whose
-interval misses the requested period is reported with `expected: 0` and a note
-instead of being counted as fully missed. `schedule` is read conservatively:
-`daily`, `weekly`, `Nx daily` and `every N days` are interpreted, and
-`every N weeks` is accepted as the same rate as `every 7N days` — the two are one
-schedule, so write whichever form your data already uses rather than duplicating
-a row.
-
-One invalid row makes the whole events source unusable, not just that row:
-`get_status.sources.events` drops to `ok: false` with the
-first message in `error` and the first five in `errors`, and the coaching tools
-that consume the log refuse their answers, returning the same block under
-`events` (which is also where `valid` appears — the per-source status block has
-`ok`, not `valid`). So check `get_status.sources.events.ok` after hand-editing
-the file.
-
-```bash
-uv run python -m health_mcp.profile validate            # dotted field paths, non-zero exit
-uv run python -m health_mcp.profile show                # print the parsed profile
-```
-
-If `profile.yaml` is missing or invalid the server still starts: the profile
-tools report `present: false` or `valid: false` plus the error path, `get_status`
-shows the same, and the API tools keep working. A broken file never loses the
-last valid copy, but answers that depend on it (adherence, goal progress,
-medicine impact) say so instead of guessing. Diagnostics carry field paths and
-positions only, never the file's content. The MCP instructions carry the
-profile's `intent` only — never `constraints` or `regimen`, which would be
-re-sent on every unrelated question.
-
-Creating either file after startup needs a restart; editing one is picked up on
-the next call.
+Because the API is force-English, response keys and metric codes are the stable
+identifiers; `error.message` and `warnings[]` are display text. Windows default to
+the last 30 days upstream, so every call sends an explicit range, and a range over
+1830 days is split into windows that the response reports.
 
 ## Container
 
@@ -308,7 +232,7 @@ docker build -t health-mcp:dev .
 ```
 
 The image runs as `1000:100`, exposes port 8000, writes only under the
-`CACHE_DIR` mount and treats a `PROFILE_DIR` mount as read-only. It disables
+`CACHE_DIR` mount and mounts no authored data at all. It disables
 FastMCP's update check and banner (`FASTMCP_CHECK_FOR_UPDATES=off`), so the
 service makes no egress beyond its configured upstream APIs. The build applies
 Debian point-release fixes and drops pip and the ensurepip wheels, because the

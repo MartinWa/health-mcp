@@ -17,7 +17,7 @@ import pandas as pd
 DATE_FMT = "%Y-%m-%d"
 HARD_MAX_POINTS = 1000
 MAX_RANGE_DAYS = 1830
-DEFAULT_TZ = "Europe/Stockholm"
+DEFAULT_TZ = "UTC"
 _DATE_ONLY = r"\d{4}-\d{2}-\d{2}"
 _STRICT_DATE = re.compile(rf"^{_DATE_ONLY}$")
 

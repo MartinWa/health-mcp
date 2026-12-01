@@ -273,9 +273,9 @@ class OpenWearablesSource:
             "logging": A.consistency(
                 days,
                 {
-                    "weight": _logged_days(weight_df, "date"),
-                    "sleep": _logged_days(sleep_df, "date"),
-                    "workout": _logged_days(workouts_df, "start_time"),
+                    "weight": _logged_days(weight_df, "date", self.tz),
+                    "sleep": _logged_days(sleep_df, "date", self.tz),
+                    "workout": _logged_days(workouts_df, "start_time", self.tz),
                 },
             ),
         }
@@ -383,7 +383,7 @@ class OpenWearablesSource:
         out["missing"] = missing
         if missing:
             out["note"] = (
-                f"Set {', '.join(missing)} in Open Wearables; profile.yaml does not duplicate "
+                f"Set {', '.join(missing)} in Open Wearables; health-info does not duplicate "
                 "fields another service owns."
             )
         return out
@@ -775,14 +775,14 @@ def _pick(block: dict[str, Any], *names: str) -> Any:
     return None
 
 
-def _logged_days(frame: pd.DataFrame, column: str) -> int:
+def _logged_days(frame: pd.DataFrame, column: str, tz: str | None = None) -> int:
     if frame is None or len(frame) == 0 or column not in frame.columns:
         return 0
     try:
         if "_local_date" in frame.columns:
             unique: Any = frame["_local_date"].nunique()
             return int(unique)
-        unique = to_local_dates(frame[column]).nunique()
+        unique = to_local_dates(frame[column], tz).nunique()
         return int(unique)
     except Exception:
         return 0

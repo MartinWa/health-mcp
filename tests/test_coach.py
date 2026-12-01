@@ -105,7 +105,7 @@ def test_data_sources_summary_counts_providers_and_caps():
 
 
 def test_sleep_session_stats_separates_naps_and_caps_rows():
-    out = A.sleep_session_stats(session_frame(), "Europe/Stockholm")
+    out = A.sleep_session_stats(session_frame(), "Europe/Berlin")
     assert out["count"] == 3
     assert out["main_sessions"] == 2
     assert out["naps"] == 1
@@ -117,10 +117,10 @@ def test_sleep_session_stats_separates_naps_and_caps_rows():
     assert out["truncated"] is False
     assert out["sessions"][-1]["is_nap"] is True
 
-    capped = A.sleep_session_stats(session_frame(), "Europe/Stockholm", max_sessions=1)
+    capped = A.sleep_session_stats(session_frame(), "Europe/Berlin", max_sessions=1)
     assert capped["returned"] == 1
     assert capped["truncated"] is True
-    assert A.sleep_session_stats(pd.DataFrame(), "Europe/Stockholm") == {
+    assert A.sleep_session_stats(pd.DataFrame(), "Europe/Berlin") == {
         "count": 0,
         "note": "no sleep sessions in this period",
     }
@@ -226,78 +226,6 @@ def test_workout_goal_progress_labels_the_override():
     assert out["progress_pct"] == 50.0
     assert out["remaining"] == 10.0
     assert out["target_source"] == "argument_override"
-
-
-def test_medicine_logs_separates_doses_symptoms_and_notes():
-    rows = [
-        {
-            "date": "2026-11-20",
-            "time": "08:00",
-            "kind": "medication",
-            "substance": "a",
-            "dose": 50,
-            "unit": "µg",
-        },
-        {
-            "date": "2026-11-21",
-            "time": "08:10",
-            "kind": "medication",
-            "substance": "a",
-            "dose": 50,
-            "unit": "µg",
-        },
-        {
-            "date": "2026-11-21",
-            "time": "21:00",
-            "kind": "supplement",
-            "substance": "b",
-            "dose": 5,
-            "unit": "g",
-        },
-        {"date": "2026-11-21", "time": "22:00", "kind": "symptom", "notes": "knee ache"},
-        {"date": "2026-11-22", "time": "09:00", "kind": "symptom", "notes": "headache"},
-        {"date": "2026-11-22", "time": "10:00", "kind": "note", "notes": "felt good"},
-    ]
-    out = A.medicine_logs(rows, "2026-11-20", "2026-11-22")
-    assert out["n"] == 6
-    assert [row["substance"] for row in out["doses"]] == ["a", "b"]
-    assert out["doses"][0]["count"] == 2
-    assert out["doses"][0]["dose_total"] == 100.0
-    assert out["doses"][0]["days_logged"] == 2
-    assert out["doses"][0]["times"] == ["08:00", "08:10"]
-    assert out["symptoms_count"] == 2
-    assert out["symptoms"][0]["notes"] == "knee ache"
-    assert out["notes_count"] == 1
-    assert "never" not in "".join(row["substance"] for row in out["doses"])
-
-
-def test_medicine_logs_lists_vaccinations_without_counting_them_as_doses():
-    rows = [
-        {
-            "date": "2026-11-20",
-            "time": "08:00",
-            "kind": "medication",
-            "substance": "a",
-            "dose": 50,
-            "unit": "µg",
-        },
-        {
-            "date": "2026-11-22",
-            "kind": "vaccination",
-            "substance": "influenza vaccine",
-            "dose": 1,
-            "unit": "dose",
-            "reason": "annual",
-            "notes": "left deltoid",
-        },
-    ]
-    out = A.medicine_logs(rows, "2026-11-20", "2026-11-22")
-    assert [row["substance"] for row in out["doses"]] == ["a"]
-    assert out["doses"][0]["count"] == 1
-    assert out["vaccinations_count"] == 1
-    assert out["vaccinations"][0]["substance"] == "influenza vaccine"
-    assert out["vaccinations"][0]["notes"] == "left deltoid"
-    assert "vaccinations" in out["definition"]
 
 
 def test_medicine_impact_compares_days_and_reports_insufficient_data():

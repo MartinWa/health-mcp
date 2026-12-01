@@ -16,14 +16,12 @@ from pydantic import Field
 
 from . import __version__
 from . import analysis as A
-from . import profile as P
 from . import sources as registry
 from .config import Settings
 from .log import configure_logging
 from .sources.base import AGENTS_ALL, DateStr, Source
-from .sources.events import EventsSource
 from .sources.openwearables import OpenWearablesSource
-from .sources.profile import ProfileSource
+from .sources.records import RecordsSource
 from .sources.strong import StrongSource
 from .store import CacheStore
 from .utils import parse_date, today_local, validate_range
@@ -44,11 +42,10 @@ COMPOSITE_EXPOSURE: dict[str, frozenset[str]] = {
     "get_medicine_impact": frozenset({"health-coach"}),
 }
 
-ProfileSection = Literal["intent", "constraints", "regimen", "notes"]
 GoalMetric = Literal["weight", "workouts"]
 GOAL_ALIASES: dict[str, frozenset[str]] = {
     "weight": frozenset({"bodyweight", "weight", "body_weight"}),
-    "workouts": frozenset({"workouts", "sessions", "training_days"}),
+    "workouts": frozenset({"workouts", "sessions", "training_days", "workout_sessions"}),
 }
 WEIGHT_UNITS: dict[str, float] = {
     "kg": 1.0,
@@ -73,11 +70,19 @@ INSTRUCTIONS = (
 )
 
 
-def instructions_for(names: list[str], intent: P.Intent | None = None) -> str:
+def instructions_for(names: list[str]) -> str:
+    """Static instructions: startup must not depend on an upstream call.
+
+    Goals, programme and what is missing are one call away in `get_profile`.
+    Putting them in the prompt would mean either a network call at construction
+    and a server that will not start when health-info is down, or a digest that
+    silently goes stale.
+    """
     live = ", ".join(names) if names else "none"
-    base = f"{INSTRUCTIONS} Live sources in this deployment: {live}."
-    digest = P.intent_digest(intent)
-    return f"{base}\n\n{digest}" if digest else base
+    return (
+        f"{INSTRUCTIONS} Live sources in this deployment: {live}. "
+        "Call get_profile for goals, programme, constraints and what is not recorded yet."
+    )
 
 
 class ToolLogMiddleware(Middleware):
@@ -103,6 +108,12 @@ class ToolLogMiddleware(Middleware):
                     }
                 },
             )
+
+
+def _summary_block(payload: dict[str, Any]) -> dict[str, Any]:
+    """`/summary` returns its bundle under `summary`; tolerate a flat body too."""
+    inner = payload.get("summary")
+    return inner if isinstance(inner, dict) else dict(payload)
 
 
 async def _call(source: Source, method: str, *args: Any) -> dict[str, Any]:
@@ -225,90 +236,84 @@ async def compose_correlation(
     return out
 
 
-async def compose_profile(
-    sources: Mapping[str, Source], settings: Settings, section: str | None = None
-) -> dict[str, Any]:
+async def compose_profile(sources: Mapping[str, Source]) -> dict[str, Any]:
+    """Authored context from health-info, plus the identity block Open Wearables owns."""
     out: dict[str, Any] = {
         "person": {
             "available": False,
-            "note": (
-                "Open Wearables is not configured; birth date, sex, height and body "
-                "composition live there, not in profile.yaml."
-            ),
+            "note": "Open Wearables is not configured; its identity block is unavailable.",
         }
     }
     openwearables = sources.get("openwearables")
     if openwearables is not None:
         out["person"] = await _call(openwearables, "person")
-    profile = sources.get("profile")
-    if profile is None:
-        out["profile"] = {
-            "path": str(settings.profile_path),
-            "present": False,
-            "sections": {},
+    records = sources.get("records")
+    if not isinstance(records, RecordsSource):
+        out["context"] = {
+            "available": False,
             "note": (
-                "profile.yaml is not configured; author it and run "
-                "`python -m health_mcp.profile validate`."
+                "health-info is not configured; goals, constraints and regimen live there "
+                "(RECORDS_API_URL/RECORDS_API_TOKEN)."
             ),
         }
         return out
-    out["profile"] = await _call(profile, "block", section)
+    try:
+        payload = await records.summary()
+    except Exception as exc:
+        out["context"] = {"available": False, "error": str(exc), "source": "records"}
+        return out
+    out["context"] = {**_summary_block(payload), "available": True}
+    out["contract_version"] = payload.get("contract_version")
+    out["registry_version"] = payload.get("registry_version")
     return out
 
 
 async def compose_medication_adherence(
     sources: Mapping[str, Source], start_date: str, end_date: str
 ) -> dict[str, Any]:
+    """Adherence as the service that owns the schedule computes it, not a second grid."""
     try:
         validate_range(start_date, end_date)
     except ValueError as exc:
         return {"error": str(exc)}
-    missing = [name for name in ("profile", "events") if name not in sources]
-    if missing:
-        return {
-            "error": "get_medication_adherence needs both profile and events",
-            "missing": missing,
-        }
-    profile = sources["profile"]
-    events = sources["events"]
-    if not isinstance(profile, ProfileSource) or not isinstance(events, EventsSource):
-        return {"error": "profile and events must be the profile and events sources"}
-    profile_health = profile.health()
-    events_health = events.health()
-    if not profile_health["present"] or not profile_health["valid"]:
-        return {
-            "error": "the profile is unavailable or invalid, so the planned regimen is unknown",
-            "profile": profile_health,
-        }
-    if not events_health["present"]:
-        return {"error": "events.csv is not available", "events": events_health}
-    if not events_health["valid"]:
-        return {
-            "error": "events.csv could not be parsed, so missed doses cannot be distinguished",
-            "events": events_health,
-        }
-    planned = profile.regimen_plans()
-    if not planned:
-        return {
-            "error": "the profile regimen lists no medication or supplement rows",
-            "source": "profile",
-        }
-    doses = events.doses(start_date, end_date)
-    out = A.medication_adherence(planned, doses, start_date, end_date)
-    out["sources"] = {"profile": profile_health, "events": events_health}
+    records = sources.get("records")
+    if not isinstance(records, RecordsSource):
+        return {"error": "get_medication_adherence needs health-info", "missing": ["records"]}
+    try:
+        payload, _ = await records.adherence(start_date, end_date)
+        planned, truncated = await records.expected_doses(start_date, end_date)
+    except Exception as exc:
+        return {"error": str(exc), "source": "records"}
+    out: dict[str, Any] = {
+        key: payload.get(key) for key in ("expected", "taken", "skipped", "unlogged", "coverage")
+    }
+    out["period"] = {"start": start_date, "end": end_date}
+    out["source"] = "records"
+    out["expected_doses"] = len(planned)
+    out["contract_version"] = payload.get("contract_version")
+    if truncated:
+        out["fetch_truncated"] = {"expected_doses": True}
+        out["warning"] = "the expected-dose list hit the page ceiling; the count is a lower bound"
     return out
 
 
-def _profile_goal(profile: ProfileSource | None, metric: str) -> Any:
-    current = profile.current() if profile is not None else None
-    intent = current.intent if current is not None else None
-    if intent is None:
-        return None
+def _pick_goal(goals: list[dict[str, Any]], metric: str) -> dict[str, Any] | None:
+    """The active goal for a tool metric, lowest priority number first.
+
+    The registry codes belong to health-info (`body_weight`, `workout_sessions`);
+    the tool metric stays the question a person asks (`weight`, `workouts`).
+    """
     aliases = GOAL_ALIASES[metric]
-    for goal in intent.goals:
-        if str(goal.metric).strip().lower() in aliases:
-            return goal
-    return None
+    candidates = [
+        goal
+        for goal in goals
+        if str(goal.get("metric") or "").strip().lower() in aliases
+        and str(goal.get("status") or "active") == "active"
+    ]
+    if not candidates:
+        return None
+    candidates.sort(key=lambda goal: int(goal.get("priority") or 99))
+    return candidates[0]
 
 
 async def compose_goal_progress(
@@ -325,81 +330,60 @@ async def compose_goal_progress(
     openwearables = sources.get("openwearables")
     if not isinstance(openwearables, OpenWearablesSource):
         return {"error": "get_goal_progress needs openwearables", "missing": ["openwearables"]}
-    profile = sources.get("profile")
-    profile_source = profile if isinstance(profile, ProfileSource) else None
-    profile_health = profile_source.health() if profile_source is not None else None
-    goal = _profile_goal(profile_source, metric)
+    records = sources.get("records")
+    records_source = records if isinstance(records, RecordsSource) else None
+    goals: list[dict[str, Any]] = []
+    program: dict[str, Any] | None = None
+    if records_source is not None:
+        try:
+            goals = await records_source.goals()
+            bundle = await records_source.summary()
+        except Exception as exc:
+            return {"error": str(exc), "source": "records"}
+        block = _summary_block(bundle)
+        if isinstance(block.get("program"), dict):
+            program = block["program"]
+    goal = _pick_goal(goals, metric)
     warnings: list[str] = []
-    resolved: float | None
     target_original: dict[str, Any] | None = None
+    resolved: float | None
     if target is not None:
         resolved = float(target)
         target_source = "argument_override"
-    elif goal is not None:
-        target_source = "profile"
-        target_original = {"value": goal.target, "unit": goal.unit}
-        if metric == "weight":
-            unit = (goal.unit or "kg").strip().lower()
-            if unit not in WEIGHT_UNITS:
-                return {
-                    "error": f"unsupported weight unit {goal.unit!r} in the profile goal",
-                    "supported_units": sorted(WEIGHT_UNITS),
-                }
-            resolved = goal.target * WEIGHT_UNITS[unit]
-        else:
-            resolved = goal.target
-            if (goal.unit or "").strip().lower() not in WORKOUT_UNITS:
-                warnings.append(
-                    f"goal unit {goal.unit!r} is not a session count; the target is used as one"
-                )
+    elif goal is not None and goal.get("target") is not None:
+        resolved = float(goal["target"])
+        target_source = "health-info"
+        target_original = {
+            "value": goal.get("target"),
+            "unit": "kg" if metric == "weight" else "sessions",
+        }
     else:
         resolved = None
         target_source = "none"
     if resolved is None:
-        current = profile_source.current() if profile_source is not None else None
-        available = (
-            [item.metric for item in current.intent.goals]
-            if current is not None and current.intent is not None
-            else []
-        )
         return {
-            "error": f"no {metric} goal in the profile intent and no target override",
-            "available_metrics": available,
+            "error": f"no active {metric} goal in health-info and no target override",
+            "available_metrics": sorted({str(item.get("metric")) for item in goals}),
             "hint": "pass target= for an explicit override; the answer labels it as one",
         }
-    if target is None and profile_health is not None:
-        if not profile_health["present"]:
-            warnings.append("profile.yaml is missing; the goal comes from the last valid copy")
-        elif profile_health["stale"]:
-            warnings.append(
-                "the profile is currently invalid; the goal comes from the last valid copy"
-            )
-    deadline = goal.by.isoformat() if goal is not None and goal.by is not None else None
-    current = profile_source.current() if profile_source is not None else None
-    intent = current.intent if current is not None else None
-    program = intent.program if intent is not None else None
-    counted_types = program.workout_types if program is not None else None
+    deadline = str(goal["by"]) if goal is not None and goal.get("by") else None
+    counted_types = program.get("workout_types") if isinstance(program, dict) else None
     target_period: dict[str, Any] | None = None
     target_applies: bool | None = None
-    if goal is not None and goal.by is not None:
-        period_start = date(goal.by.year, 1, 1)
+    if deadline is not None:
+        deadline_day = parse_date(deadline)
+        period_start = date(deadline_day.year, 1, 1)
         target_period = {
             "start": period_start.isoformat(),
-            "end": goal.by.isoformat(),
-            "days": (goal.by - period_start).days + 1,
+            "end": deadline_day.isoformat(),
+            "days": (deadline_day - period_start).days + 1,
         }
         window_start, window_end = validate_range(start_date, end_date)
-        target_applies = window_start >= period_start and window_end <= goal.by
+        target_applies = window_start >= period_start and window_end <= deadline_day
         if not target_applies:
             warnings.append(
-                f"the profile goal applies to {target_period['start']}..{target_period['end']}; "
-                f"this window falls outside it, so progress_pct does not measure that goal"
-            )
-        elif (window_end - window_start).days + 1 < int(target_period["days"]):
-            warnings.append(
-                f"the goal target covers {target_period['days']} days "
-                f"({target_period['start']}..{target_period['end']}); this window covers "
-                f"{(window_end - window_start).days + 1} days"
+                f"the goal applies to {target_period['start']}..{target_period['end']}; "
+                "this window falls outside it, so progress_pct does not measure that goal"
             )
     try:
         if metric == "weight":
@@ -418,41 +402,42 @@ async def compose_goal_progress(
             )
             out["fetch_truncated"] = {"weight": False}
         else:
-            if metric == "workouts" and counted_types:
+            if counted_types:
                 warnings.append(
                     "sessions counts only the declared workout types "
-                    f"({', '.join(counted_types)}) from program.workout_types"
+                    f"({', '.join(counted_types)}) from the health-info programme"
                 )
-            elif metric == "workouts":
+            else:
                 warnings.append(
-                    "the profile program declares no workout_types, so every workout type "
-                    "counts against this target; set program.workout_types to scope it"
+                    "the programme declares no workout_types, so every workout type counts "
+                    "against this target"
                 )
             sessions, truncated = await openwearables.workout_count(
                 start_date, end_date, counted_types
             )
             out = A.workout_goal_progress(
-                sessions, resolved, target_source=target_source, deadline=deadline
+                sessions,
+                resolved,
+                target_source=target_source,
+                deadline=deadline,
+                counted_types=counted_types,
+                target_applies=target_applies,
+                target_period=target_period,
             )
-            if counted_types:
-                out["counted_types"] = list(counted_types)
             out["fetch_truncated"] = {"workouts": truncated}
+            out["exact"] = not truncated
             if truncated:
-                out["exact"] = False
                 warnings.append(
                     "the workout fetch hit the page ceiling; the session count is a lower bound"
                 )
-            else:
-                out["exact"] = True
     except Exception as exc:
         return {"error": str(exc), "source": "openwearables"}
-    out["profile_metric"] = goal.metric if goal is not None else None
+    out["goal_metric"] = goal.get("metric") if goal is not None else None
+    out["goal_direction"] = goal.get("direction") if goal is not None else None
     out["target_original"] = target_original
     if target_period is not None:
         out["target_period"] = target_period
         out["target_applies"] = target_applies
-    if profile_health is not None:
-        out["profile"] = profile_health
     out["period"] = {"start": start_date, "end": end_date}
     if warnings:
         out["warning"] = "; ".join(warnings)
@@ -542,29 +527,30 @@ async def compose_workload(
 async def compose_medicine_impact(
     sources: Mapping[str, Source], start_date: str, end_date: str
 ) -> dict[str, Any]:
+    """Dose days vs other days for sleep, recovery and resting HR."""
     try:
         validate_range(start_date, end_date)
     except ValueError as exc:
         return {"error": str(exc)}
-    missing = [name for name in ("events", "openwearables") if name not in sources]
+    missing = [name for name in ("records", "openwearables") if name not in sources]
     if missing:
-        return {"error": "get_medicine_impact needs events and openwearables", "missing": missing}
-    events = sources["events"]
-    openwearables = sources["openwearables"]
-    if not isinstance(events, EventsSource) or not isinstance(openwearables, OpenWearablesSource):
-        return {"error": "get_medicine_impact needs the events and openwearables sources"}
-    events_health = events.health()
-    if not events_health["present"] or not events_health["valid"]:
         return {
-            "error": "events.csv is unavailable or unreadable, so doses cannot be compared",
-            "events": events_health,
+            "error": "get_medicine_impact needs health-info and openwearables",
+            "missing": missing,
         }
-    doses = events.doses(start_date, end_date)
+    records = sources.get("records")
+    openwearables = sources.get("openwearables")
+    if not isinstance(records, RecordsSource) or not isinstance(openwearables, OpenWearablesSource):
+        return {"error": "get_medicine_impact needs the records and openwearables sources"}
+    try:
+        doses, doses_truncated = await records.dose_rows(start_date, end_date)
+    except Exception as exc:
+        return {"error": str(exc), "source": "records"}
     if not doses:
         return {
-            "error": "no medication or supplement rows logged in this period",
-            "source": "events",
-            "events": events_health,
+            "error": "no doses logged in this period",
+            "source": "records",
+            "period": {"start": start_date, "end": end_date},
         }
     try:
         metrics, truncated = await openwearables.daily_metrics(start_date, end_date)
@@ -575,12 +561,13 @@ async def compose_medicine_impact(
         for key in ("sleep_efficiency_pct", "recovery_score", "resting_heart_rate_bpm")
     }
     out = A.medicine_impact(doses, series, start_date, end_date)
-    out["events"] = events_health
-    out["fetch_truncated"] = truncated
-    out["complete"] = not any(truncated.values())
-    if any(truncated.values()):
+    out["period"] = {"start": start_date, "end": end_date}
+    out["fetch_truncated"] = {**truncated, "doses": doses_truncated}
+    out["complete"] = not any(truncated.values()) and not doses_truncated
+    if not out["complete"]:
         out["warning"] = (
-            "Sleep or recovery hit the page ceiling; the comparison uses a subset of days."
+            "Sleep, recovery or the dose list hit the page ceiling; the comparison uses "
+            "a subset of days."
         )
     return out
 
@@ -601,11 +588,20 @@ async def compose_status(
             per_source[name] = {"ok": False, "error": str(result)}
         else:
             per_source[name] = result
-    if "profile" in sources:
-        profile_block = await _call(sources["profile"], "state")
-    else:
-        today = date.fromisoformat(today_local(settings.tz))
-        profile_block = P.state(settings.profile_path, today)
+    context: dict[str, Any] | None = None
+    records = sources.get("records")
+    if isinstance(records, RecordsSource):
+        try:
+            bundle = await records.summary()
+        except Exception as exc:
+            context = {"available": False, "error": str(exc)}
+        else:
+            block = _summary_block(bundle)
+            context = {
+                "available": True,
+                "missing": block.get("missing"),
+                "registry_version": bundle.get("registry_version"),
+            }
     return {
         "today": today_local(settings.tz),
         "timezone": settings.tz,
@@ -614,7 +610,7 @@ async def compose_status(
         "sources": per_source,
         "skipped": dict(skipped or {}),
         "cache": cache.info(),
-        "profile": profile_block,
+        "context": context,
     }
 
 
@@ -659,11 +655,9 @@ def create_server(
                 except Exception:
                     pass
 
-    profile_source = built.get("profile")
-    intent = profile_source.intent() if isinstance(profile_source, ProfileSource) else None
     mcp = FastMCP(
         "health",
-        instructions=instructions_for(sorted(built), intent),
+        instructions=instructions_for(sorted(built)),
         lifespan=lifespan,
     )
     mcp.add_middleware(ToolLogMiddleware())
@@ -690,14 +684,9 @@ def create_server(
         return await compose_correlation(built, start_date, end_date, lag_days)
 
     @mcp.tool
-    async def get_profile(
-        section: Annotated[
-            ProfileSection | None,
-            Field(description="Return one section only: intent | constraints | regimen | notes"),
-        ] = None,
-    ) -> dict[str, Any]:
-        """Authored personal context (goals, constraints, regimen) plus OW-owned identity."""
-        return await compose_profile(built, settings, section)
+    async def get_profile() -> dict[str, Any]:
+        """Authored context: person, goals, programme, constraints, regimen, gaps + OW identity."""
+        return await compose_profile(built)
 
     @mcp.tool
     async def get_medication_adherence(start_date: DateStr, end_date: DateStr) -> dict[str, Any]:
@@ -716,7 +705,7 @@ def create_server(
             Field(description="Explicit target override; the response labels it as an override"),
         ] = None,
     ) -> dict[str, Any]:
-        """Progress toward the profile goal (or an explicit target) for weight or workouts."""
+        """Progress toward the health-info goal (or an explicit target) for weight or workouts."""
         return await compose_goal_progress(built, start_date, end_date, metric, target)
 
     @mcp.tool
@@ -736,7 +725,7 @@ def create_server(
 
     @mcp.tool
     async def get_status() -> dict[str, Any]:
-        """Server status: today, enabled and skipped sources, cache age, profile."""
+        """Server status: today, enabled and skipped sources, cache age, context gaps."""
         return await compose_status(
             built, cache_store, settings, len(await mcp.list_tools()), skipped
         )

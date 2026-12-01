@@ -1,12 +1,14 @@
 """Opt-in contract and parity checks against the live strong-data API.
 
-Skipped unless STRONG_API_URL and STRONG_API_TOKEN are present (env or .env).
-Run these before a deploy; they are not part of the offline suite.
+Skipped unless `HEALTH_MCP_LIVE=1` is set, and skipped again unless
+STRONG_API_URL and STRONG_API_TOKEN are present (env or .env). Run them before a
+deploy; the offline suite must never touch the network.
 """
 
 from __future__ import annotations
 
 import asyncio
+import os
 from datetime import date, timedelta
 
 import pytest
@@ -19,6 +21,8 @@ pytestmark = pytest.mark.live
 
 def live_settings() -> Settings:
     settings = Settings()
+    if os.environ.get("HEALTH_MCP_LIVE") != "1":
+        pytest.skip("set HEALTH_MCP_LIVE=1 to run the live contract checks")
     if not (settings.strong_api_url and settings.strong_api_token):
         pytest.skip("needs STRONG_API_URL and STRONG_API_TOKEN")
     return settings

@@ -39,7 +39,7 @@ reportMissingTypeStubs = false
 [tool.pytest.ini_options]
 pythonpath = [".", "src", "tests"]
 testpaths = ["tests"]
-markers = ["live: hits the live upstream APIs (skipped without credentials)"]
+markers = ["live: hits the live upstream APIs (needs HEALTH_MCP_LIVE=1 and credentials)"]
 
 [build-system]
 requires = ["hatchling"]
