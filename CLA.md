@@ -127,9 +127,8 @@ is not a waiver of it.
 
 ## 11. Governing law and jurisdiction
 
-This Agreement is governed by the laws of the country in which the Licensor
-resides, and the courts of that country have exclusive jurisdiction, without
-regard to conflict-of-law rules.
+This Agreement is governed by the laws of Sweden, and the courts of Sweden have
+exclusive jurisdiction, without regard to conflict-of-law rules.
 
 ## 12. How to sign
 

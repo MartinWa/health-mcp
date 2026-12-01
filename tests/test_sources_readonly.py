@@ -2,8 +2,8 @@
 
 `health-info` accepts writes from the same bearer token the server uses, so the
 guarantee cannot come from the upstream API. It comes from this repository: no
-module under `sources/` may build a non-GET request, and the shared client may not
-grow a write helper.
+module under `src/health_mcp/` may build a non-GET request, and the shared client
+may not grow a write helper.
 """
 
 from __future__ import annotations
@@ -12,14 +12,19 @@ import re
 from pathlib import Path
 
 SRC = Path(__file__).resolve().parent.parent / "src" / "health_mcp"
-WRITE_VERBS = re.compile(r"""["'](POST|PUT|PATCH|DELETE)["']|\.(post|put|patch|delete)\(""")
+# Verb case and the generic request entry points both matter: `_client.request("post", ...)`
+# reaches httpx without naming an HTTP method and without adding a method to SiblingClient.
+WRITE_VERBS = re.compile(
+    r"""["'](POST|PUT|PATCH|DELETE)["']|\.(post|put|patch|delete|request|send|stream)\(""",
+    re.IGNORECASE,
+)
+WRITE_ATTRIBUTES = frozenset({"post", "put", "patch", "delete", "request", "send", "stream"})
 
 
 def read_only_sources() -> list[tuple[str, int, str]]:
     hits: list[tuple[str, int, str]] = []
-    for path in sorted((SRC / "sources").glob("*.py")):
+    for path in sorted(SRC.rglob("*.py")):
         hits.extend(_scan(path))
-    hits.extend(_scan(SRC / "sibling.py"))
     return hits
 
 
@@ -30,7 +35,7 @@ def _scan(path: Path) -> list[tuple[str, int, str]]:
         if stripped.startswith("#"):
             continue
         if WRITE_VERBS.search(line):
-            out.append((path.name, number, stripped))
+            out.append((path.relative_to(SRC).as_posix(), number, stripped))
     return out
 
 
@@ -44,7 +49,7 @@ def test_the_shared_client_only_exposes_get():
     client = sibling.SiblingClient("records", "https://records.test", "token")
     public = {name for name in dir(client) if not name.startswith("_")}
     assert "get" in public
-    assert not {name for name in public if name in {"post", "put", "patch", "delete"}}
+    assert not public & WRITE_ATTRIBUTES
 
 
 def test_write_refusal_is_reported_with_somewhere_to_look():

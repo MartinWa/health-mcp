@@ -1,10 +1,11 @@
 """Shared client for the sibling health apps.
 
-`strong-data`, `omron-data` and `health-info` are the same shape of service: one
-SQLite file, a bearer-token read API under `/api/v1`, an envelope carrying
-`contract_version` and `generated_at` (plus `registry_version` on `health-info`),
-and offset paging with `items`/`count`/`has_more`. This module transports that
-shape once so a source module only declares paths and parameters.
+The sibling services share one shape: one SQLite file, a bearer-token read API
+under `/api/v1`, an envelope carrying `contract_version` and `generated_at` (plus
+`registry_version` on `health-info`), and offset paging with
+`items`/`count`/`has_more`. `strong-data` and `health-info` are wired today;
+`omron-data` is the same shape and gets a source once it is reachable. This module
+transports that shape once so a source module only declares paths and parameters.
 
 Nothing here writes: every method issues GET. That is a property of the code, not
 of the upstream API — `health-info` accepts writes from the same token.
@@ -14,13 +15,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import math
-from datetime import date, timedelta
 from typing import Any
 
 import httpx
-
-from .utils import MAX_RANGE_DAYS, parse_date
 
 log = logging.getLogger(__name__)
 
@@ -71,24 +68,6 @@ def parse_major_minor(version: str) -> tuple[int, int]:
     except (IndexError, ValueError) as exc:
         raise ValueError(f"Unparseable contract_version {version!r}") from exc
     return major, minor
-
-
-def windows(start: str, end: str) -> list[tuple[str, str]]:
-    """Split a range into upstream-sized windows, inclusive at both ends.
-
-    All three APIs cap a window at 1830 days. Splitting here means a model asking
-    for "everything" gets an answer that says so, instead of an upstream 422.
-    """
-    first, last = parse_date(start), parse_date(end)
-    if first > last:
-        raise ValueError(f"start_date {start} is after end_date {end}")
-    out: list[tuple[str, str]] = []
-    cursor = first
-    while cursor <= last:
-        stop = min(cursor + timedelta(days=MAX_RANGE_DAYS - 1), last)
-        out.append((cursor.isoformat(), stop.isoformat()))
-        cursor = stop + timedelta(days=1)
-    return out
 
 
 class SiblingClient:
@@ -152,10 +131,17 @@ class SiblingClient:
             )
         try:
             actual = parse_major_minor(version)
-        except ValueError:
-            actual = (0, 0)
+        except ValueError as exc:
+            raise SiblingError(
+                f"{self.name} returned an unparseable contract_version {version!r}"
+            ) from exc
+        expected = ".".join(str(part) for part in self.contract)
+        if actual[0] != self.contract[0]:
+            raise SiblingError(
+                f"{self.name} contract_version {version} is a different major "
+                f"to expected {expected}"
+            )
         if actual != self.contract and not self.contract_degraded:
-            expected = ".".join(str(part) for part in self.contract)
             self.contract_degraded = True
             self.contract_warning = (
                 f"{self.name} contract_version {version} does not match expected {expected}"
@@ -216,7 +202,12 @@ class SiblingClient:
                     timeout=min(self.timeout, remaining),
                 )
                 response.raise_for_status()
-                payload = response.json()
+                try:
+                    payload = response.json()
+                except ValueError as exc:
+                    raise SiblingUnavailable(
+                        f"{self.name} returned a body that is not JSON from /{path}"
+                    ) from exc
                 if not isinstance(payload, dict):
                     raise SiblingError(f"Unexpected response envelope from {self.name}")
                 self.check_envelope(payload)
@@ -228,7 +219,7 @@ class SiblingClient:
                     raise error from exc
                 attempt += 1
                 await self._sleep(attempt, stop)
-            except (httpx.ConnectError, httpx.ReadError, httpx.TimeoutException) as exc:
+            except httpx.HTTPError as exc:
                 if attempt < self.max_retries:
                     attempt += 1
                     await self._sleep(attempt, stop)
@@ -245,8 +236,9 @@ class SiblingClient:
     ) -> tuple[list[dict[str, Any]], bool]:
         """Read a collection to exhaustion or to the cap.
 
-        Returns `(items, truncated)`. A page that fails keeps what was already read
-        and raises nothing, so a long range still answers with `truncated: true`.
+        Returns `(items, truncated)`. A page that fails raises, so a caller sees the
+        error rather than a short list; `truncated` is true when the cap or an
+        unusable `has_more` left the read unfinished.
         """
         items: list[dict[str, Any]] = []
         offset = 0
@@ -260,7 +252,10 @@ class SiblingClient:
             count = payload.get("count")
             has_more = payload.get("has_more")
             if not isinstance(has_more, bool):
-                has_more = isinstance(count, int) and offset + len(page) < count
+                if isinstance(count, int):
+                    has_more = offset + len(page) < count
+                else:
+                    has_more = len(page) == size
             if not has_more or not page:
                 return items, False
             offset += len(page)
@@ -272,12 +267,3 @@ def page_count(limit: int | None, default: int) -> int:
     if limit is None:
         return default
     return max(1, min(int(limit), MAX_PAGE_SIZE))
-
-
-def split_days(start: str, end: str) -> int:
-    return (date.fromisoformat(end) - date.fromisoformat(start)).days + 1
-
-
-def pages_needed(start: str, end: str) -> int:
-    days = split_days(start, end)
-    return max(1, math.ceil(days / MAX_RANGE_DAYS))

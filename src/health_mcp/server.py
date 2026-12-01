@@ -238,34 +238,46 @@ async def compose_correlation(
 
 async def compose_profile(sources: Mapping[str, Source]) -> dict[str, Any]:
     """Authored context from health-info, plus the identity block Open Wearables owns."""
-    out: dict[str, Any] = {
-        "person": {
-            "available": False,
-            "note": "Open Wearables is not configured; its identity block is unavailable.",
-        }
-    }
-    openwearables = sources.get("openwearables")
-    if openwearables is not None:
-        out["person"] = await _call(openwearables, "person")
     records = sources.get("records")
-    if not isinstance(records, RecordsSource):
-        out["context"] = {
+    context: dict[str, Any]
+    versions: dict[str, Any] = {}
+    if isinstance(records, RecordsSource):
+        try:
+            payload = await records.summary()
+        except Exception as exc:
+            context = {"available": False, "error": str(exc), "source": "records"}
+        else:
+            context = {**_summary_block(payload), "available": True}
+            versions = {
+                "contract_version": payload.get("contract_version"),
+                "registry_version": payload.get("registry_version"),
+            }
+    else:
+        context = {
             "available": False,
             "note": (
                 "health-info is not configured; goals, constraints and regimen live there "
                 "(RECORDS_API_URL/RECORDS_API_TOKEN)."
             ),
         }
-        return out
-    try:
-        payload = await records.summary()
-    except Exception as exc:
-        out["context"] = {"available": False, "error": str(exc), "source": "records"}
-        return out
-    out["context"] = {**_summary_block(payload), "available": True}
-    out["contract_version"] = payload.get("contract_version")
-    out["registry_version"] = payload.get("registry_version")
-    return out
+    openwearables = sources.get("openwearables")
+    if openwearables is not None:
+        person: dict[str, Any] = await _call(openwearables, "person")
+    else:
+        authored = context.get("person")
+        person = (
+            {
+                "available": True,
+                "authored": authored,
+                "note": "health-info supplies this; Open Wearables is not configured.",
+            }
+            if isinstance(authored, dict)
+            else {
+                "available": False,
+                "note": "No Open Wearables identity block and no person block in health-info.",
+            }
+        )
+    return {"person": person, "context": context, **versions}
 
 
 async def compose_medication_adherence(
@@ -281,7 +293,6 @@ async def compose_medication_adherence(
         return {"error": "get_medication_adherence needs health-info", "missing": ["records"]}
     try:
         payload, _ = await records.adherence(start_date, end_date)
-        planned, truncated = await records.expected_doses(start_date, end_date)
     except Exception as exc:
         return {"error": str(exc), "source": "records"}
     out: dict[str, Any] = {
@@ -289,12 +300,16 @@ async def compose_medication_adherence(
     }
     out["period"] = {"start": start_date, "end": end_date}
     out["source"] = "records"
-    out["expected_doses"] = len(planned)
     out["contract_version"] = payload.get("contract_version")
-    if truncated:
-        out["fetch_truncated"] = {"expected_doses": True}
-        out["warning"] = "the expected-dose list hit the page ceiling; the count is a lower bound"
     return out
+
+
+def _priority_rank(goal: dict[str, Any]) -> tuple[int, int]:
+    """A goal with an unreadable priority sorts last; `sort` keeps upstream order among equals."""
+    try:
+        return (0, int(goal.get("priority") or 99))
+    except (TypeError, ValueError):
+        return (1, 99)
 
 
 def _pick_goal(goals: list[dict[str, Any]], metric: str) -> dict[str, Any] | None:
@@ -312,7 +327,7 @@ def _pick_goal(goals: list[dict[str, Any]], metric: str) -> dict[str, Any] | Non
     ]
     if not candidates:
         return None
-    candidates.sort(key=lambda goal: int(goal.get("priority") or 99))
+    candidates.sort(key=_priority_rank)
     return candidates[0]
 
 
@@ -332,34 +347,33 @@ async def compose_goal_progress(
         return {"error": "get_goal_progress needs openwearables", "missing": ["openwearables"]}
     records = sources.get("records")
     records_source = records if isinstance(records, RecordsSource) else None
-    goals: list[dict[str, Any]] = []
-    program: dict[str, Any] | None = None
-    if records_source is not None:
-        try:
-            goals = await records_source.goals()
-            bundle = await records_source.summary()
-        except Exception as exc:
-            return {"error": str(exc), "source": "records"}
-        block = _summary_block(bundle)
-        if isinstance(block.get("program"), dict):
-            program = block["program"]
-    goal = _pick_goal(goals, metric)
     warnings: list[str] = []
+    goals: list[dict[str, Any]] = []
+    goal: dict[str, Any] | None = None
+    resolved: float | None = None
+    target_source = "none"
     target_original: dict[str, Any] | None = None
-    resolved: float | None
-    if target is not None:
-        resolved = float(target)
-        target_source = "argument_override"
-    elif goal is not None and goal.get("target") is not None:
-        resolved = float(goal["target"])
-        target_source = "health-info"
-        target_original = {
-            "value": goal.get("target"),
-            "unit": "kg" if metric == "weight" else "sessions",
-        }
-    else:
-        resolved = None
-        target_source = "none"
+    try:
+        if target is not None:
+            resolved = float(target)
+            target_source = "argument_override"
+        elif records_source is None:
+            return {
+                "error": "get_goal_progress needs a target or a configured health-info",
+                "missing": ["records"],
+            }
+        else:
+            goals = await records_source.goals()
+            goal = _pick_goal(goals, metric)
+            if goal is not None and goal.get("target") is not None:
+                resolved = float(goal["target"])
+                target_source = "health-info"
+                target_original = {
+                    "value": goal.get("target"),
+                    "unit": "kg" if metric == "weight" else "sessions",
+                }
+    except Exception as exc:
+        return {"error": str(exc), "source": "records"}
     if resolved is None:
         return {
             "error": f"no active {metric} goal in health-info and no target override",
@@ -367,24 +381,43 @@ async def compose_goal_progress(
             "hint": "pass target= for an explicit override; the answer labels it as one",
         }
     deadline = str(goal["by"]) if goal is not None and goal.get("by") else None
-    counted_types = program.get("workout_types") if isinstance(program, dict) else None
     target_period: dict[str, Any] | None = None
     target_applies: bool | None = None
     if deadline is not None:
-        deadline_day = parse_date(deadline)
-        period_start = date(deadline_day.year, 1, 1)
+        try:
+            deadline_day = parse_date(deadline)
+            period_start = date(deadline_day.year, 1, 1)
+            window_start, window_end = validate_range(start_date, end_date)
+        except ValueError as exc:
+            return {"error": str(exc), "source": "records"}
         target_period = {
             "start": period_start.isoformat(),
             "end": deadline_day.isoformat(),
             "days": (deadline_day - period_start).days + 1,
         }
-        window_start, window_end = validate_range(start_date, end_date)
         target_applies = window_start >= period_start and window_end <= deadline_day
         if not target_applies:
             warnings.append(
                 f"the goal applies to {target_period['start']}..{target_period['end']}; "
                 "this window falls outside it, so progress_pct does not measure that goal"
             )
+    counted_types: list[str] | None = None
+    programme_state = "missing"
+    if metric != "weight" and records_source is not None:
+        try:
+            block = _summary_block(await records_source.summary())
+        except Exception as exc:
+            programme_state = "failed"
+            warnings.append(
+                f"the health-info programme could not be read ({exc}), so every workout "
+                "type counts against this target"
+            )
+        else:
+            programme_state = "read"
+            program = block.get("program")
+            declared = program.get("workout_types") if isinstance(program, dict) else None
+            if isinstance(declared, list):
+                counted_types = [str(item) for item in declared]
     try:
         if metric == "weight":
             points, truncated = await openwearables.weight_points(start_date, end_date)
@@ -407,9 +440,14 @@ async def compose_goal_progress(
                     "sessions counts only the declared workout types "
                     f"({', '.join(counted_types)}) from the health-info programme"
                 )
-            else:
+            elif programme_state == "read":
                 warnings.append(
                     "the programme declares no workout_types, so every workout type counts "
+                    "against this target"
+                )
+            elif programme_state == "missing":
+                warnings.append(
+                    "no programme is available from health-info, so every workout type counts "
                     "against this target"
                 )
             sessions, truncated = await openwearables.workout_count(
@@ -591,17 +629,21 @@ async def compose_status(
     context: dict[str, Any] | None = None
     records = sources.get("records")
     if isinstance(records, RecordsSource):
-        try:
-            bundle = await records.summary()
-        except Exception as exc:
-            context = {"available": False, "error": str(exc)}
+        status = per_source.get("records") or {}
+        if status.get("ok") is False:
+            context = {"available": False, "error": status.get("error")}
         else:
-            block = _summary_block(bundle)
-            context = {
-                "available": True,
-                "missing": block.get("missing"),
-                "registry_version": bundle.get("registry_version"),
-            }
+            try:
+                bundle = await records.summary()
+            except Exception as exc:
+                context = {"available": False, "error": str(exc)}
+            else:
+                block = _summary_block(bundle)
+                context = {
+                    "available": True,
+                    "missing": block.get("missing"),
+                    "registry_version": bundle.get("registry_version"),
+                }
     return {
         "today": today_local(settings.tz),
         "timezone": settings.tz,

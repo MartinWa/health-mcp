@@ -6,7 +6,7 @@ import asyncio
 from typing import Any
 
 import httpx
-from helpers import all_settings, both_settings, ow_client, page, records_source
+from helpers import all_settings, both_settings, ow_client, page, records_settings, records_source
 
 from health_mcp import sources as registry
 from health_mcp import tools as tools_module
@@ -381,6 +381,106 @@ def test_goal_progress_without_a_matching_goal_explains_itself(tmp_path):
     assert "target=" in out["hint"]
 
 
+def test_goal_progress_survives_a_goal_with_an_unreadable_priority(tmp_path):
+    goals = [
+        {"metric": "workout_sessions", "direction": "increase", "target": 30, "priority": "high"},
+        {"metric": "workout_sessions", "direction": "increase", "target": 40},
+        {"metric": "workout_sessions", "direction": "increase", "target": 20, "priority": 2},
+    ]
+    sources = sources_with_context(tmp_path, routes={"goals": goals})
+    sources["openwearables"].workout_count = async_return((10, False))  # type: ignore[method-assign]
+    out = run(compose_goal_progress(sources, "2026-11-01", "2026-11-30", "workouts"))
+    assert "error" not in out
+    assert out["target"] == 20
+    assert out["progress_pct"] == 50.0
+
+
+def test_goal_progress_reports_a_non_numeric_goal_target_as_an_error(tmp_path):
+    from fastmcp import Client
+
+    goals = [
+        {
+            "metric": "body_weight",
+            "direction": "decrease",
+            "target": "78 kg",
+            "by": "2027-03-01",
+            "priority": 1,
+        }
+    ]
+    sources = sources_with_context(tmp_path, routes={"goals": goals})
+    mcp = create_server(sources=sources)
+
+    async def go():
+        async with Client(mcp) as client:
+            return await client.call_tool(
+                "get_goal_progress",
+                {"start_date": "2026-11-01", "end_date": "2026-11-30", "metric": "weight"},
+            )
+
+    out = run(go()).data
+    assert out["source"] == "records"
+    assert "78 kg" in out["error"]
+
+
+def test_goal_progress_reports_a_timestamp_deadline_as_an_error(tmp_path):
+    from fastmcp import Client
+
+    goals = [
+        {
+            "metric": "body_weight",
+            "direction": "decrease",
+            "target": 78.0,
+            "by": "2027-03-01T00:00:00Z",
+            "priority": 1,
+        }
+    ]
+    sources = sources_with_context(tmp_path, routes={"goals": goals})
+    mcp = create_server(sources=sources)
+
+    async def go():
+        async with Client(mcp) as client:
+            return await client.call_tool(
+                "get_goal_progress",
+                {"start_date": "2026-11-01", "end_date": "2026-11-30", "metric": "weight"},
+            )
+
+    out = run(go()).data
+    assert out["source"] == "records"
+    assert "expected YYYY-MM-DD" in out["error"]
+
+
+def test_goal_progress_warns_and_counts_every_type_when_the_programme_is_unreadable(tmp_path):
+    from fastmcp import Client
+
+    sources = sources_with_context(tmp_path)
+    calls: list[list[str] | None] = []
+
+    async def failing_summary():
+        raise RuntimeError("summary timed out")
+
+    async def count(start, end, types=None):
+        calls.append(types)
+        return 10, False
+
+    sources["records"].summary = failing_summary  # type: ignore[method-assign]
+    sources["openwearables"].workout_count = count  # type: ignore[method-assign]
+    mcp = create_server(sources=sources)
+
+    async def go():
+        async with Client(mcp) as client:
+            return await client.call_tool(
+                "get_goal_progress",
+                {"start_date": "2026-11-01", "end_date": "2026-11-30", "metric": "workouts"},
+            )
+
+    out = run(go()).data
+    assert "error" not in out
+    assert out["sessions"] == 10
+    assert out["progress_pct"] == 50.0
+    assert calls == [None]
+    assert "programme could not be read (summary timed out)" in out["warning"]
+
+
 def test_readiness_shows_inputs_and_prior_day_volume(tmp_path):
     settings = all_settings(tmp_path)
     sources = sources_with_context(tmp_path, settings=settings)
@@ -513,10 +613,6 @@ def test_medicine_logs_is_callable_through_the_mcp_server(tmp_path):
     assert out["symptoms"][0]["name"] == "headache"
 
 
-def replace_profile(tmp_path, text: str) -> None:
-    (tmp_path / "profile" / "profile.yaml").write_text(text, encoding="utf-8")
-
-
 def test_readiness_flags_truncated_inputs(tmp_path):
     settings = all_settings(tmp_path)
     sources = sources_with_context(tmp_path, settings=settings)
@@ -555,3 +651,109 @@ def test_medicine_impact_flags_truncated_metrics(tmp_path):
     assert out["complete"] is False
     assert out["fetch_truncated"] == {"recovery": True, "sleep": False, "doses": False}
     assert "page ceiling" in out["warning"]
+
+
+def test_medication_adherence_maps_the_fields_the_service_returns(tmp_path):
+    from fastmcp import Client
+
+    adherence = {"expected": 28, "taken": 25, "skipped": 1, "unlogged": 2, "coverage": 0.89}
+    sources = sources_with_context(tmp_path, routes={"adherence": adherence})
+    mcp = create_server(sources=sources)
+
+    async def go():
+        async with Client(mcp) as client:
+            return await client.call_tool(
+                "get_medication_adherence",
+                {"start_date": "2026-11-01", "end_date": "2026-11-30"},
+            )
+
+    out = run(go()).data
+    assert out == {
+        **adherence,
+        "period": {"start": "2026-11-01", "end": "2026-11-30"},
+        "source": "records",
+        "contract_version": "1.0",
+    }
+
+
+def test_profile_merges_health_info_context_and_keeps_the_versions(tmp_path):
+    from fastmcp import Client
+
+    sources = sources_with_context(tmp_path, context=BLANK_CONTEXT)
+    sources["openwearables"].person = async_return(  # type: ignore[method-assign]
+        {"available": True, "source": "openwearables"}
+    )
+    mcp = create_server(sources=sources)
+
+    async def go():
+        async with Client(mcp) as client:
+            return await client.call_tool("get_profile", {})
+
+    out = run(go()).data
+    assert out["context"]["available"] is True
+    assert out["context"]["goals"] == GOALS
+    assert out["context"]["regimen"] == {"active_medications": 1, "indication_recorded": True}
+    assert out["context"]["missing"] == ["labs"]
+    assert out["contract_version"] == "1.0"
+    assert out["registry_version"] == 1
+    assert out["person"] == {"available": True, "source": "openwearables"}
+
+
+def test_profile_uses_the_authored_person_block_when_openwearables_is_absent(tmp_path):
+    from fastmcp import Client
+
+    settings = records_settings(tmp_path)
+    sources = sources_with_context(tmp_path, settings=settings)
+    assert "openwearables" not in sources
+    mcp = create_server(settings, sources=sources)
+
+    async def go():
+        async with Client(mcp) as client:
+            return await client.call_tool("get_profile", {})
+
+    person = run(go()).data["person"]
+    assert person["available"] is True
+    assert person["authored"] == BLANK_CONTEXT["person"]
+    assert "Open Wearables is not configured" in person["note"]
+
+
+def call_profile_and_adherence(sources):
+    from fastmcp import Client
+
+    mcp = create_server(sources=sources)
+
+    async def go():
+        async with Client(mcp) as client:
+            profile = await client.call_tool("get_profile", {})
+            adherence = await client.call_tool(
+                "get_medication_adherence",
+                {"start_date": "2026-11-01", "end_date": "2026-11-30"},
+            )
+            return profile.data, adherence.data
+
+    return run(go())
+
+
+def test_profile_and_adherence_report_a_missing_or_failing_health_info(tmp_path):
+    absent = sources_with_context(tmp_path)
+    del absent["records"]
+    absent["openwearables"].person = async_return(  # type: ignore[method-assign]
+        {"available": True, "source": "openwearables"}
+    )
+    profile, adherence = call_profile_and_adherence(absent)
+    assert profile["context"]["available"] is False
+    assert "health-info is not configured" in profile["context"]["note"]
+    assert adherence["error"] == "get_medication_adherence needs health-info"
+    assert adherence["missing"] == ["records"]
+
+    failing = sources_with_context(tmp_path)
+    failing["records"] = records_source(tmp_path, {})
+    failing["openwearables"].person = async_return(  # type: ignore[method-assign]
+        {"available": True, "source": "openwearables"}
+    )
+    profile, adherence = call_profile_and_adherence(failing)
+    assert profile["context"]["available"] is False
+    assert profile["context"]["error"] == "no route"
+    assert profile["context"]["source"] == "records"
+    assert adherence["error"] == "no route"
+    assert adherence["source"] == "records"

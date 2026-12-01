@@ -21,7 +21,6 @@ def make_settings(tmp_path: Any, **overrides: Any) -> Settings:
         "cache_ttl_hours": 24,
         "strong_cache_ttl_hours": 6,
         "records_cache_ttl_hours": 1,
-        "omron_cache_ttl_hours": 24,
         "tz": "Europe/Berlin",
         "default_max_points": 200,
         "default_page_limit": 50,
@@ -160,7 +159,7 @@ def records_envelope(**values: Any) -> dict[str, Any]:
 
 
 def all_settings(tmp_path: Any, **overrides: Any) -> Settings:
-    """Open Wearables, strong-data and health-info configured; omron left out."""
+    """Open Wearables, strong-data and health-info configured."""
     return make_settings(
         tmp_path,
         ow_api_key="ow-key",

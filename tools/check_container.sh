@@ -25,12 +25,13 @@ container=$(
     --cap-drop ALL --security-opt no-new-privileges:true \
     --tmpfs /tmp:rw,noexec,nosuid \
     --env CACHE_DIR=/tmp/cache \
-    --env PROFILE_DIR=/tmp/profile \
     --env MCP_TRANSPORT=http \
     --env MCP_BEARER_TOKEN=synthetic-ci-token-never-used-for-runtime \
     --env OW_API_KEY=synthetic-ci-key \
     --env OW_USER_ID=synthetic-ci-user \
     --env OW_BASE_URL=http://127.0.0.1:9 \
+    --env RECORDS_API_URL=http://127.0.0.1:9 \
+    --env RECORDS_API_TOKEN=synthetic-ci-token-never-used-for-runtime \
     "$image"
 )
 

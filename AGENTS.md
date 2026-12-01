@@ -59,7 +59,7 @@ uv run python -m health_mcp.server
 - `src/health_mcp/client.py` — Open Wearables API client
 - `src/health_mcp/strong_client.py` — `strong-data` API client
 - `src/health_mcp/sibling.py` — shared read client for the sibling apps
-  (envelope, paging, window splitting, GET only)
+  (envelope, paging, GET only)
 - `src/health_mcp/store.py` — cache primitives (paths, TTL, bounded sweep)
 - `src/health_mcp/analysis.py` — pure shaping/statistics, no I/O
 - `src/health_mcp/utils.py` — date validation, filtering, caps

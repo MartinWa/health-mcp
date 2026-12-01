@@ -11,9 +11,8 @@ issue first.
 ## Rules
 
 - The MCP service stays read-only: no write paths to Open Wearables, `strong-data` or
-  the profile directory, and no outbound calls beyond the configured sources. Any
-  authoring path (host-side tooling, or a separate editor entrypoint if one is built)
-  writes only under `data/profile/` and is never exposed through the MCP service.
+  `health-info`, and no outbound calls beyond the configured sources. Authored context
+  is written in `health-info`'s own UI, so this repository has no authoring path at all.
 - Dates crossing the tool boundary are `YYYY-MM-DD` and validated once in
   `health_mcp.utils`; installation-local calendar dates (`TZ`), never UTC-truncated.
 - New behaviour needs a test, existing tool names and result fields do not change

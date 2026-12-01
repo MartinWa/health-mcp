@@ -14,7 +14,6 @@ def test_settings_construct_without_any_source_credentials(tmp_path):
     assert settings.source_allowlist() is None
     assert settings.bearer_digests() == {}
     assert settings.records_api_url is None
-    assert settings.omron_api_url is None
     assert settings.records_cache_ttl_hours == 1
 
 

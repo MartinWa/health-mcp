@@ -8,7 +8,7 @@ not the server.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from datetime import date, timedelta
+from datetime import timedelta
 from typing import Any
 
 import pandas as pd
@@ -798,58 +798,6 @@ def strong_curve(curve: Any, max_points: int) -> dict[str, Any]:
         "truncated": truncated,
         "points": points,
     }
-
-
-# -- profile and events ---------------------------------------------------
-
-
-def _plan_bounds(plan: Mapping[str, Any], start: date, end: date) -> tuple[date, date] | None:
-    """The first and last day one regimen row is in force inside the range."""
-    low, high = start, end
-    if plan.get("started"):
-        low = max(low, parse_date(str(plan["started"])))
-    if plan.get("stopped"):
-        high = min(high, parse_date(str(plan["stopped"])))
-    if low > high:
-        return None
-    return low, high
-
-
-def _expected_doses(
-    plan: Mapping[str, Any], start: date, end: date, step: int | None, per_day: float
-) -> float:
-    """Doses one plan row expects inside the query window.
-
-    A single-dose-per-interval schedule is counted on the row's own anchored grid
-    (its `started` date, else the window's first day), because that is exactly how
-    the event rows are counted. Counting it as rate x days instead made a bounded
-    weekly course read above 100% whenever its last dose landed on the stop date.
-    """
-    bounds = _plan_bounds(plan, start, end)
-    if bounds is None:
-        return 0.0
-    low, high = bounds
-    if step is None:
-        return per_day * ((high - low).days + 1)
-    anchor = parse_date(str(plan["started"])) if plan.get("started") else low
-    offset = max((low - anchor).days, 0)
-    first = anchor + timedelta(days=offset - offset % step)
-    if first < low:
-        # The grid cell at or before `low` is outside the window;`event_days` skips
-        # it for logged rows, so the count has to skip it too.
-        first += timedelta(days=step)
-    if first > high:
-        return 0.0
-    return float((high - first).days // step + 1)
-
-
-def _plan_window(plan: Mapping[str, Any], start: date, end: date) -> set[str]:
-    """The days one regimen row is in force inside the queried range."""
-    bounds = _plan_bounds(plan, start, end)
-    if bounds is None:
-        return set()
-    low, high = bounds
-    return {(low + timedelta(days=offset)).isoformat() for offset in range((high - low).days + 1)}
 
 
 def body_summary(payload: Any) -> dict[str, Any]:

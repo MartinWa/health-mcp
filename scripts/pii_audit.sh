@@ -42,7 +42,7 @@ personal=(
   -e '/volume[0-9]+/'
   -e '192\.168\.'
   -e '-----BEGIN [A-Z ]*PRIVATE KEY-----'
-  -e '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+'
+  -e '[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+\.)+[A-Za-z]{2,}'
 )
 
 secrets=(
@@ -52,15 +52,15 @@ secrets=(
 
 hits="$(
   {
-    rg -n -i "${excludes[@]}" "${personal[@]}" . 2>/dev/null || true
-    rg -n "${excludes[@]}" "${secrets[@]}" . 2>/dev/null || true
+    rg -n --hidden -i "${excludes[@]}" "${personal[@]}" . 2>/dev/null || true
+    rg -n --hidden "${excludes[@]}" "${secrets[@]}" . 2>/dev/null || true
   } | sort -u
 )"
 # Any URL whose host is not a known public host fails the audit, so a private
 # domain cannot be added by habit.
-public_hosts='(files[.]pythonhosted[.]org|pypi[.]org|github[.]com|raw[.]githubusercontent[.]com|img[.]shields[.]io|ghcr[.]io|openwearables[.]io|modelcontextprotocol[.]io|polyformproject[.]org|cla-assistant[.]io|www[.]harmonyagreements[.]org|([A-Za-z0-9-]+[.])?example[.]com|([A-Za-z0-9-]+[.])?example[.]org|localhost|127[.]0[.]0[.]1|0[.]0[.]0[.]0|strong[.]test|ow[.]test|records[.]test|omron[.]test|test|x)'
+public_hosts='(files[.]pythonhosted[.]org|pypi[.]org|github[.]com|raw[.]githubusercontent[.]com|img[.]shields[.]io|ghcr[.]io|openwearables[.]io|modelcontextprotocol[.]io|polyformproject[.]org|cla-assistant[.]io|www[.]harmonyagreements[.]org|([A-Za-z0-9-]+[.])?example[.]com|([A-Za-z0-9-]+[.])?example[.]org|localhost|127[.]0[.]0[.]1|0[.]0[.]0[.]0|strong[.]test|ow[.]test|records[.]test|test|x)'
 
-urls="$(rg -n -o "${excludes[@]}" 'https?://[A-Za-z0-9._-]+' . 2>/dev/null || true)"
+urls="$(rg -n --hidden -o "${excludes[@]}" 'https?://[A-Za-z0-9._-]+' . 2>/dev/null || true)"
 bad_urls="$(sort -u <<<"$urls" | grep -vE "://${public_hosts}\$" || true)"
 if [[ -n "$bad_urls" ]]; then
   hits="$( { [[ -n "$hits" ]] && echo "$hits"; echo "$bad_urls"; } | sort -u )"
@@ -72,13 +72,14 @@ fi
 terms=()
 if [[ -f scripts/pii_terms.local ]]; then
   while IFS= read -r line; do
+    line=${line%$'\r'}
     [[ -z "${line// }" ]] && continue
     [[ "$line" == "#"* ]] && continue
     terms+=(-e "$line")
   done <scripts/pii_terms.local
 fi
 if ((${#terms[@]})); then
-  local_hits="$(rg -n -i "${excludes[@]}" "${terms[@]}" . 2>/dev/null || true)"
+  local_hits="$(rg -n --hidden -i "${excludes[@]}" "${terms[@]}" . 2>/dev/null || true)"
   if [[ -n "$local_hits" ]]; then
     hits="$( { [[ -n "$hits" ]] && echo "$hits"; echo "$local_hits"; } | sort -u )"
   fi

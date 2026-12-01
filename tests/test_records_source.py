@@ -7,11 +7,23 @@ import asyncio
 import pytest
 from helpers import make_settings, records_source
 
+from health_mcp.sibling import MAX_PAGE_SIZE
 from health_mcp.sources import records as records_module
 
 
 def run(coro):
     return asyncio.run(coro)
+
+
+def local_zone_source(tmp_path, routes, tz="Europe/Berlin"):
+    """A source installed in `tz`, by default a zone east of UTC where 23:30Z is tomorrow."""
+    settings = make_settings(
+        tmp_path,
+        tz=tz,
+        records_api_url="https://records.test",
+        records_api_token="records-token",
+    )
+    return records_source(tmp_path, routes, settings=settings)
 
 
 def test_configured_needs_both_url_and_token(tmp_path):
@@ -101,6 +113,50 @@ def test_labs_can_be_filtered_by_analyte(tmp_path):
     assert list(out["panels"]) == ["metabolic"]
 
 
+def paged_labs(rows):
+    """A labs route that pages like the real one: offset/limit plus `has_more`."""
+
+    def handler(request):
+        offset = int(request.url.params["offset"])
+        limit = int(request.url.params["limit"])
+        page = rows[offset : offset + limit]
+        return {"items": page, "count": len(rows), "has_more": offset + len(page) < len(rows)}
+
+    return handler
+
+
+def marker_rows(count):
+    return [
+        {"panel": "metabolic", "analyte": f"marker-{index}", "value": 1.0} for index in range(count)
+    ]
+
+
+def test_labs_find_a_match_beyond_the_first_page(tmp_path):
+    rows = marker_rows(260)
+    rows[250] = {"panel": "lipids", "analyte": "LDL cholesterol", "value": 3.1}
+    source = records_source(tmp_path, {"labs": paged_labs(rows)})
+    out = run(source.get_labs(analyte="ldl"))
+    assert out["count"] == 1
+    assert list(out["panels"]) == ["lipids"]
+    assert out["truncated"] is False
+
+
+def test_labs_honour_the_row_cap_the_limit_promises(tmp_path):
+    rows = marker_rows(120)
+    source = records_source(tmp_path, {"labs": paged_labs(rows)})
+    out = run(source.get_labs(limit=10))
+    assert out["count"] == 10
+    assert out["truncated"] is True
+
+
+def test_labs_say_so_when_paging_stops_short_of_the_end(tmp_path):
+    rows = marker_rows(1200)
+    source = records_source(tmp_path, {"labs": paged_labs(rows)})
+    out = run(source.get_labs())
+    assert out["truncated"] is True
+    assert out["count"] < len(rows)
+
+
 def test_timeline_merges_entities_and_counts_each(tmp_path):
     source = records_source(
         tmp_path,
@@ -182,16 +238,9 @@ def test_medicine_logs_counts_only_taken_doses(tmp_path):
 def test_dose_rows_land_on_the_local_day(tmp_path):
     # 23:30Z is the next day in a zone east of UTC, which is what the impact
     # analysis compares against.
-    settings = make_settings(
-        tmp_path,
-        tz="Europe/Berlin",
-        records_api_url="https://records.test",
-        records_api_token="records-token",
-    )
-    source = records_source(
+    source = local_zone_source(
         tmp_path,
         {"doses": [{"substance": "example-med", "status": "taken", "at": "2026-11-01T23:30:00Z"}]},
-        settings=settings,
     )
     rows, truncated = run(source.dose_rows("2026-11-01", "2026-11-03"))
     assert rows == [
@@ -206,18 +255,67 @@ def test_dose_rows_land_on_the_local_day(tmp_path):
     assert truncated is False
 
 
-def test_a_window_longer_than_the_upstream_cap_is_split(tmp_path):
-    seen: list[tuple[str, str]] = []
+def test_dose_rows_keep_a_date_only_dose_in_a_zone_west_of_utc(tmp_path):
+    # A timestamp in the same batch must not drag a date-only dose back a day.
+    source = local_zone_source(
+        tmp_path,
+        {
+            "doses": [
+                {"substance": "example-med", "status": "taken", "at": "2026-11-02"},
+                {"substance": "example-med", "status": "taken", "at": "2026-11-03T02:00:00Z"},
+            ]
+        },
+        tz="America/New_York",
+    )
+    rows, _ = run(source.dose_rows("2026-11-01", "2026-11-05"))
+    assert [row["date"] for row in rows] == ["2026-11-02", "2026-11-02"]
+
+
+def test_timeline_puts_a_late_utc_dose_on_the_same_day_as_dose_rows(tmp_path):
+    routes = {
+        "doses": [{"substance": "example-med", "status": "taken", "at": "2026-11-01T23:30:00Z"}],
+        "symptoms": [],
+        "notes": [],
+        "events": [],
+        "appointments": [],
+        "vaccinations": [],
+    }
+    source = local_zone_source(tmp_path, routes)
+    out = run(source.get_health_timeline("2026-11-01", "2026-11-03"))
+    assert list(out["days"]) == ["2026-11-02"]
+    rows, _ = run(source.dose_rows("2026-11-01", "2026-11-03"))
+    assert rows[0]["date"] == "2026-11-02"
+
+
+def test_timeline_filters_vaccinations_on_the_local_day(tmp_path):
+    routes = {
+        "doses": [],
+        "symptoms": [],
+        "notes": [],
+        "events": [],
+        "appointments": [],
+        "vaccinations": [
+            {"vaccine": "example", "at": "2026-11-01T23:30:00Z"},
+            {"vaccine": "later", "at": "2026-11-04T00:30:00Z"},
+        ],
+    }
+    source = local_zone_source(tmp_path, routes)
+    out = run(source.get_health_timeline("2026-11-02", "2026-11-03"))
+    assert out["counts"]["vaccinations"] == 1
+    assert list(out["days"]) == ["2026-11-02"]
+
+
+def test_a_long_window_is_read_in_one_request_at_the_upstream_page_size(tmp_path):
+    seen: list[tuple[str, str, str]] = []
 
     def doses(request):
-        seen.append((request.url.params["start"], request.url.params["end"]))
+        params = request.url.params
+        seen.append((params["start"], params["end"], params["limit"]))
         return []
 
     source = records_source(tmp_path, {"doses": doses})
     run(source.doses("2018-01-01", "2026-12-01"))
-    assert len(seen) == 2
-    assert seen[0][0] == "2018-01-01"
-    assert seen[-1][1] == "2026-12-01"
+    assert seen == [("2018-01-01", "2026-12-01", str(MAX_PAGE_SIZE))]
 
 
 def test_the_context_bundle_is_returned_flat_for_composites(tmp_path):

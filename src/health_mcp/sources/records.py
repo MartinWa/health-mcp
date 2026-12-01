@@ -6,9 +6,8 @@ service, behind `/api/v1`. This module reads them and never writes: its method
 list is GET only, and `tests/test_sources_readonly.py` fails the build if that
 stops being true.
 
-The scheduling grid for expected doses and adherence also lives there now, so
-`utils.event_days` and the local grid are gone: one service owns the schedule, and
-asking it is cheaper than re-deriving a second answer.
+The scheduling grid for expected doses and adherence lives there too, so this
+module asks that service instead of re-deriving a second answer.
 """
 
 from __future__ import annotations
@@ -21,9 +20,9 @@ from typing import Any, ClassVar
 import pandas as pd
 
 from ..config import Settings
-from ..sibling import SiblingClient, SiblingError, page_count, windows
+from ..sibling import MAX_PAGE_SIZE, SiblingClient, SiblingError, page_count
 from ..store import CacheStore
-from ..utils import to_local_dates, validate_range
+from ..utils import parse_date, to_local_dates, validate_range
 from .base import AGENTS_ALL, DateStr, PageLimit
 
 NAME = "records"
@@ -113,19 +112,9 @@ class RecordsSource:
         )
         return payload
 
-    async def _collect(
-        self, path: str, start: str, end: str, *, limit: int | None = None
-    ) -> tuple[list[dict[str, Any]], bool]:
-        """Every row in a window, split to the upstream span cap."""
-        items: list[dict[str, Any]] = []
-        truncated = False
-        for lo, hi in windows(start, end):
-            page, more = await self._client.pages(
-                path, {"start": lo, "end": hi}, page_size=page_count(limit, 200)
-            )
-            items.extend(page)
-            truncated = truncated or more
-        return items, truncated
+    async def _collect(self, path: str, start: str, end: str) -> tuple[list[dict[str, Any]], bool]:
+        """Every row in a window, read at the upstream maximum page size."""
+        return await self._client.pages(path, {"start": start, "end": end}, page_size=MAX_PAGE_SIZE)
 
     async def status(self) -> dict[str, Any]:
         started = time.perf_counter()
@@ -157,16 +146,8 @@ class RecordsSource:
         """The one-call context bundle: person, goals, programme, constraints, gaps."""
         return await self._get("summary")
 
-    async def person(self) -> dict[str, Any]:
-        return await self._get("person")
-
     async def goals(self) -> list[dict[str, Any]]:
         payload = await self._get("goals")
-        items = payload.get("items")
-        return [row for row in items if isinstance(row, dict)] if isinstance(items, list) else []
-
-    async def programs(self) -> list[dict[str, Any]]:
-        payload = await self._get("programs")
         items = payload.get("items")
         return [row for row in items if isinstance(row, dict)] if isinstance(items, list) else []
 
@@ -175,17 +156,11 @@ class RecordsSource:
         payload = await self._get("adherence", {"start": start, "end": end})
         return payload, False
 
-    async def expected_doses(self, start: str, end: str) -> tuple[list[dict[str, Any]], bool]:
-        return await self._collect("expected-doses", start, end)
-
     async def doses(self, start: str, end: str) -> tuple[list[dict[str, Any]], bool]:
         return await self._collect("doses", start, end)
 
     async def symptoms(self, start: str, end: str) -> tuple[list[dict[str, Any]], bool]:
         return await self._collect("symptoms", start, end)
-
-    async def checkins(self, start: str, end: str) -> tuple[list[dict[str, Any]], bool]:
-        return await self._collect("checkins", start, end)
 
     async def notes(self, start: str, end: str) -> tuple[list[dict[str, Any]], bool]:
         return await self._collect("notes", start, end)
@@ -200,33 +175,31 @@ class RecordsSource:
         """Not windowed upstream: this collection takes no `start`/`end`."""
         return await self._client.pages("vaccinations", {})
 
-    async def measurements(self, start: str, end: str) -> tuple[list[dict[str, Any]], bool]:
-        return await self._collect("measurements", start, end)
-
     async def dose_rows(self, start: str, end: str) -> tuple[list[dict[str, Any]], bool]:
         """Taken doses as one row per local day: the shape the impact analysis reads.
 
         A dose event is a point in time, so each taken dose becomes its own day row.
-        Converting the timestamp here keeps the UTC-to-local rule in one place.
+        The stamps resolve through `_local_days`, the same rule the timeline groups on,
+        so a dose late in the UTC evening is the next local day in both tools.
         """
         doses, truncated = await self.doses(start, end)
-        rows: list[dict[str, Any]] = []
+        taken: list[tuple[dict[str, Any], str]] = []
         for dose in doses:
-            if str(dose.get("status") or "") != "taken":
-                continue
             stamp = str(dose.get("at") or dose.get("scheduled_for") or "")
-            if not stamp:
+            if str(dose.get("status") or "") != "taken" or not stamp:
                 continue
-            day = str(to_local_dates(pd.Series([stamp]), self.tz).iloc[0])[:10]
-            rows.append(
-                {
-                    "substance": dose.get("substance"),
-                    "kind": "medication",
-                    "date": day,
-                    "end_date": day,
-                    "every_days": None,
-                }
-            )
+            taken.append((dose, stamp))
+        days = _local_days([{"at": stamp} for _dose, stamp in taken], self.tz)
+        rows: list[dict[str, Any]] = [
+            {
+                "substance": dose.get("substance"),
+                "kind": "medication",
+                "date": day,
+                "end_date": day,
+                "every_days": None,
+            }
+            for (dose, _stamp), day in zip(taken, days, strict=True)
+        ]
         return rows, truncated
 
     # -- tools ------------------------------------------------------------
@@ -279,34 +252,46 @@ class RecordsSource:
         limit: PageLimit = None,
     ) -> dict[str, Any]:
         """Lab analytes as recorded, with the report's own reference bounds."""
+        cap = page_count(limit, self.settings.default_page_limit)
         try:
-            params: dict[str, Any] = {"limit": page_count(limit, 200)}
-            payload = await self._client.get("labs", params)
+            rows, more = await self._client.pages("labs", {}, page_size=MAX_PAGE_SIZE)
         except Exception as exc:
             return self._error(exc)
-        items = payload.get("items")
-        rows = [row for row in items if isinstance(row, dict)] if isinstance(items, list) else []
         if analyte:
             wanted = analyte.strip().casefold()
             rows = [row for row in rows if wanted in str(row.get("analyte") or "").casefold()]
+        truncated = more or len(rows) > cap
+        rows = rows[:cap]
         panels: dict[str, list[dict[str, Any]]] = {}
         for row in rows:
             panels.setdefault(str(row.get("panel") or "unpanelled"), []).append(row)
-        last = max(
-            (str(row.get("collected_at") or "") for row in rows),
-            default=None,
+        collected = pd.to_datetime(
+            pd.Series(
+                [str(row.get("collected_at") or "") for row in rows],
+                dtype="string",
+            ),
+            utc=True,
+            errors="coerce",
         )
+        last: str | None = None
+        newest: Any = None
+        for row, instant in zip(rows, collected, strict=True):
+            if pd.isna(instant) or (newest is not None and instant <= newest):
+                continue
+            newest = instant
+            last = str(row.get("collected_at") or "") or None
         return {
             "source": self.NAME,
             "count": len(rows),
             "panels": panels,
-            "last_collected_at": last or None,
+            "last_collected_at": last,
+            "truncated": truncated,
             "narrative": (
                 "Values are returned exactly as recorded, with the report's own reference "
                 "bounds. Nothing here is interpreted, graded or compared to a range."
             ),
-            "contract_version": payload.get("contract_version"),
-            "registry_version": payload.get("registry_version"),
+            "contract_version": self._client.contract_version,
+            "registry_version": self._client.registry_version,
         }
 
     async def get_health_timeline(
@@ -320,7 +305,7 @@ class RecordsSource:
             validate_range(start_date, end_date)
         except ValueError as exc:
             return {"error": str(exc)}
-        cap = page_count(limit, 100)
+        cap = page_count(limit, self.settings.default_page_limit)
         fetched: dict[str, tuple[list[dict[str, Any]], bool]] = {}
         try:
             fetched["doses"] = await self.doses(start_date, end_date)
@@ -330,7 +315,11 @@ class RecordsSource:
             fetched["appointments"] = await self.appointments(start_date, end_date)
             shots, shots_more = await self.vaccinations()
             fetched["vaccinations"] = (
-                [row for row in shots if start_date <= str(row.get("at") or "")[:10] <= end_date],
+                [
+                    shot
+                    for shot, day in zip(shots, _local_days(shots, self.tz), strict=True)
+                    if start_date <= day <= end_date
+                ],
                 shots_more,
             )
         except Exception as exc:
@@ -352,9 +341,10 @@ class RecordsSource:
                 )
         rows.sort(key=lambda row: str(row.get("at") or ""), reverse=True)
         truncated = len(rows) > cap
+        shown = rows[:cap]
         days: dict[str, list[dict[str, Any]]] = {}
-        for row in rows[:cap]:
-            days.setdefault(str(row.get("date") or str(row.get("at") or "")[:10]), []).append(row)
+        for row, day in zip(shown, _local_days(shown, self.tz), strict=True):
+            days.setdefault(day, []).append(row)
         return {
             "period": {"start": start_date, "end": end_date},
             "source": self.NAME,
@@ -369,6 +359,30 @@ class RecordsSource:
         return [self.get_medicine_logs, self.get_labs, self.get_health_timeline]
 
 
+def _local_days(rows: list[dict[str, Any]], tz: str) -> list[str]:
+    """The installation-local calendar day each row happened on.
+
+    A date-only value is already a local date; a timestamp is converted to `tz`
+    before truncation, so a dose late in the UTC evening lands on the next day.
+    """
+    stamps = [str(row.get("date") or row.get("at") or "") for row in rows]
+    days: list[str] = []
+    timestamped: list[int] = []
+    for index, stamp in enumerate(stamps):
+        if not stamp:
+            days.append("")
+            continue
+        try:
+            days.append(parse_date(stamp).isoformat())
+        except ValueError:
+            days.append("")
+            timestamped.append(index)
+    converted = to_local_dates(pd.Series([stamps[index] for index in timestamped]), tz)
+    for index, converted_day in zip(timestamped, converted, strict=True):
+        days[index] = str(converted_day)[:10]
+    return days
+
+
 def _label(entity: str, row: dict[str, Any]) -> str:
     for key in ("name", "substance", "vaccine", "reason", "kind", "notes"):
         value = row.get(key)
@@ -381,7 +395,6 @@ def _detail(entity: str, row: dict[str, Any]) -> dict[str, Any]:
     keep = {
         "doses": ("status", "substance", "dose", "scheduled_for", "reason"),
         "symptoms": ("severity", "interference", "body_area", "trigger"),
-        "checkins": ("energy", "mood", "hunger", "soreness", "sleep_quality", "stress"),
         "notes": ("tags", "body"),
         "events": ("kind", "start", "end", "note"),
     }.get(entity, tuple(row.keys()))

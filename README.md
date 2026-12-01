@@ -42,10 +42,10 @@ name what is live and why the rest is missing:
 A source that `SOURCES` lists but that is not configured is logged as a warning,
 and `refresh_cache` clears one namespace without touching the others.
 
-Everything the server reads is read-only: the upstream APIs and, when mounted,
-any source. It has no write path to a source and no
-database access, and it does no lifting CSV parsing — `strong-data` imports the
-Strong export, and this server only reads its API.
+Everything the server reads is read-only: the upstream APIs and any source. It has
+no write path to a source and no database access, and it does no lifting CSV
+parsing — `strong-data` imports the Strong export, and this server only reads its
+API.
 
 ## Setup
 
@@ -123,10 +123,10 @@ and period, never as a zero.
 `get_overview` and `get_daily_checkin` draw on both sources; without one they
 return the partial answer plus `"missing": [...]`, while
 `get_sleep_training_correlation` returns an error naming the missing source.
-A locally rejected argument (a reversed range, a range over 1830 days, an unknown
-`section`) answers `source: "local"` with a hint that no upstream call was made,
-and its message names both the requested span and the cap — an upstream failure
-keeps `source: openwearables`/`strong` and its `cache_age_hours`. In
+A locally rejected argument (a reversed range, a range over 1830 days) answers
+`source: "local"` with a hint that no upstream call was made, and its message names
+both the requested span and the cap — an upstream failure keeps
+`source: openwearables`/`strong` and its `cache_age_hours`. In
 `get_status`, `cache_age_hours: null` means nothing is cached yet and the source
 block says so with `cache_empty: true`.
 A single Open Wearables block that fails (for example an upstream 500 on activity)
@@ -168,8 +168,8 @@ session imported from two devices (identical type and start time to the minute),
 reported as `duplicates_collapsed` — Open Wearables stores one record per source,
 so an uncollapsed count double-counts a synced session. `weekly_volume`
 in `get_lifting_summary` marks weeks the requested range clipped (`partial`), so
-a short first or last week is not read as a real drop. When a local file is
-unreadable or missing, or an upstream fetch hits the page ceiling, the affected answer returns an error or an
+a short first or last week is not read as a real drop. When a source is unavailable
+or an upstream fetch hits the page ceiling, the affected answer returns an error or an
 `exact: false` warning instead of a quiet subset.
 
 Open Wearables answers a repeated cursor with `500` on some summary endpoints
@@ -222,8 +222,9 @@ appointments and vaccinations by local day.
 
 Because the API is force-English, response keys and metric codes are the stable
 identifiers; `error.message` and `warnings[]` are display text. Windows default to
-the last 30 days upstream, so every call sends an explicit range, and a range over
-1830 days is split into windows that the response reports.
+the last 30 days upstream, so every call sends an explicit range, and the 1830-day
+cap is enforced once, up front, in `health_mcp.utils.validate_range`: an over-long
+range is refused rather than split into windows.
 
 ## Container
 

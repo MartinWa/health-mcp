@@ -1,4 +1,4 @@
-"""The shared client for the sibling apps: envelope, paging, errors, windows."""
+"""The shared client for the sibling apps: envelope, paging, errors."""
 
 from __future__ import annotations
 
@@ -11,10 +11,10 @@ from health_mcp.sibling import (
     SiblingAuthError,
     SiblingError,
     SiblingNotFound,
+    SiblingUnavailable,
     SiblingValidationError,
     page_count,
     parse_major_minor,
-    windows,
 )
 
 
@@ -34,20 +34,6 @@ def body(**values):
     return {"contract_version": "1.0", "generated_at": "2026-12-01T00:00:00Z", **values}
 
 
-def test_windows_split_at_the_upstream_span_cap():
-    parts = windows("2020-01-01", "2026-12-01")
-    assert len(parts) == 2
-    assert parts[0][0] == "2020-01-01"
-    assert parts[1][1] == "2026-12-01"
-    assert parts[0][1] < parts[1][0]
-    assert windows("2026-01-01", "2026-01-31") == [("2026-01-01", "2026-01-31")]
-
-
-def test_windows_reject_a_reversed_range():
-    with pytest.raises(ValueError, match="after"):
-        windows("2026-02-01", "2026-01-01")
-
-
 def test_parse_major_minor_tolerates_a_bare_major():
     assert parse_major_minor("1.0") == (1, 0)
     assert parse_major_minor("2") == (2, 0)
@@ -63,15 +49,35 @@ def test_a_missing_envelope_is_an_error_not_a_payload():
         run(client(handler).get("doses"))
 
 
-def test_a_contract_mismatch_warns_once_and_keeps_the_reading():
+def test_a_contract_minor_mismatch_warns_once_and_keeps_the_reading():
     def handler(_: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json=body(contract_version="2.0", items=[]))
+        return httpx.Response(200, json=body(contract_version="1.2", items=[]))
 
     reader = client(handler)
     payload = run(reader.get("doses"))
     assert payload["items"] == []
     assert reader.contract_degraded is True
     assert "does not match" in (reader.contract_warning or "")
+
+
+def test_a_contract_major_mismatch_is_an_error_not_a_payload():
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=body(contract_version="2.0", items=[]))
+
+    with pytest.raises(SiblingError, match="different major"):
+        run(client(handler).get("doses"))
+
+
+def test_a_body_that_is_not_json_is_an_unavailable_sibling():
+    attempts = {"count": 0}
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        attempts["count"] += 1
+        return httpx.Response(200, text="<html><body>proxy</body></html>")
+
+    with pytest.raises(SiblingUnavailable, match="not JSON"):
+        run(client(handler).get("doses"))
+    assert attempts["count"] == 1
 
 
 def test_registry_version_is_remembered():
@@ -140,6 +146,25 @@ def test_a_transient_503_is_retried_then_succeeds():
     payload = run(client(handler).get("doses"))
     assert payload["items"] == [{"id": 1}]
     assert attempts["count"] == 2
+
+
+def test_paging_reports_truncation_when_has_more_is_unusable():
+    def full_page(request: httpx.Request) -> httpx.Response:
+        offset = int(request.url.params.get("offset", "0"))
+        return httpx.Response(200, json=body(items=[{"id": offset}, {"id": offset + 1}]))
+
+    items, truncated = run(client(full_page).pages("doses", {}, page_size=2, max_pages=2))
+    assert len(items) == 4
+    assert truncated is True
+
+    def last_short_page(request: httpx.Request) -> httpx.Response:
+        offset = int(request.url.params.get("offset", "0"))
+        page = [{"id": offset}] if offset == 2 else [{"id": offset}, {"id": offset + 1}]
+        return httpx.Response(200, json=body(items=page))
+
+    items, truncated = run(client(last_short_page).pages("doses", {}, page_size=2))
+    assert len(items) == 3
+    assert truncated is False
 
 
 def test_page_count_clamps_to_the_upstream_cap():

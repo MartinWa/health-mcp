@@ -30,10 +30,6 @@ class Settings(BaseSettings):
     strong_cache_ttl_hours: int = 6
     strong_owner_id: str | None = None
 
-    omron_api_url: str | None = None
-    omron_api_token: SecretStr | None = None
-    omron_cache_ttl_hours: int = 24
-
     records_api_url: str | None = None
     records_api_token: SecretStr | None = None
     records_cache_ttl_hours: int = 1
