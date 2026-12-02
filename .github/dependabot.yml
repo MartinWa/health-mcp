@@ -29,6 +29,7 @@ updates:
       interval: daily
     open-pull-requests-limit: 1
     cooldown:
+      default-days: 7
       exclude: ["python"]
     ignore:
       - dependency-name: ghcr.io/astral-sh/uv
