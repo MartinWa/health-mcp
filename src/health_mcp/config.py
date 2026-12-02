@@ -49,6 +49,7 @@ class Settings(BaseSettings):
 
     default_max_points: int = 200
     default_page_limit: int = 50
+    sibling_deadline: float = 25.0
     log_level: str = "INFO"
 
     @field_validator("tz")

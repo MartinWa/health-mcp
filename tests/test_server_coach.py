@@ -565,7 +565,22 @@ def test_medicine_impact_compares_doses_and_daily_metrics(tmp_path):
 def test_medicine_impact_without_logged_doses_says_so(tmp_path):
     sources = sources_with_context(tmp_path, routes={"doses": []})
     out = run(compose_medicine_impact(sources, "2026-11-01", "2026-11-06"))
-    assert "no doses logged" in out["error"]
+    assert "no taken doses logged" in out["error"]
+
+
+def test_medicine_impact_does_not_claim_nothing_was_logged_when_doses_were_skipped(tmp_path):
+    """A skipped dose is a logged dose with no exposure; it is not an empty window."""
+    sources = sources_with_context(
+        tmp_path,
+        routes={
+            "doses": [
+                {"substance": "example-med", "status": "skipped", "at": "2026-11-02T08:00:00Z"},
+            ]
+        },
+    )
+    out = run(compose_medicine_impact(sources, "2026-11-01", "2026-11-06"))
+    assert "no taken doses logged" in out["error"]
+    assert "no doses logged" not in out["error"]
 
 
 def test_tier_c_and_d_are_registered_on_the_coach_agent_only(tmp_path):

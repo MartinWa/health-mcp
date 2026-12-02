@@ -170,5 +170,73 @@ def test_paging_reports_truncation_when_has_more_is_unusable():
 def test_page_count_clamps_to_the_upstream_cap():
     assert page_count(None, 50) == 50
     assert page_count(5, 50) == 5
-    assert page_count(5000, 50) == 1000
+    assert page_count(5000, 50) == 500
     assert page_count(0, 50) == 1
+
+
+def test_a_contract_mismatch_clears_when_the_version_returns():
+    versions = iter(["1.2", "1.0"])
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=body(contract_version=next(versions), items=[]))
+
+    reader = client(handler)
+    run(reader.get("doses"))
+    assert reader.contract_degraded is True
+    run(reader.get("doses"))
+    assert reader.contract_degraded is False
+    assert reader.contract_warning is None
+
+
+def test_page_count_clamps_the_default_as_well_as_an_explicit_limit():
+    assert page_count(None, 5000) == 500
+
+
+def test_paging_stops_when_the_total_deadline_is_gone():
+    calls = {"count": 0}
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        calls["count"] += 1
+        return httpx.Response(200, json=body(items=[{"id": 1}], has_more=True))
+
+    items, truncated = run(client(handler, deadline=0).pages("doses", {}, page_size=1))
+    assert items == []
+    assert truncated is True
+    assert calls["count"] == 0
+
+
+def test_paging_holds_one_budget_across_pages_not_one_per_page():
+    import time
+
+    calls = {"count": 0}
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        calls["count"] += 1
+        time.sleep(0.06)
+        return httpx.Response(200, json=body(items=[{"id": calls["count"]}], has_more=True))
+
+    items, truncated = run(
+        client(handler, deadline=0.1).pages("doses", {}, page_size=1, max_pages=50)
+    )
+    assert truncated is True
+    assert len(items) == calls["count"]
+    assert calls["count"] < 50
+
+
+def test_the_client_ignores_ambient_proxy_settings():
+    """The bearer token can write upstream, so it must not follow HTTP_PROXY."""
+    reader = client(lambda _: httpx.Response(200, json=body(items=[])))
+    assert reader._client.trust_env is False
+    run(reader.aclose())
+
+
+def test_every_outbound_client_ignores_ambient_proxy_settings():
+    """Each of these carries a credential, and health-info accepts writes with ours."""
+    from tests.helpers import ow_client, strong_client
+
+    records = client(lambda _: httpx.Response(200, json=body(items=[])))
+    assert records._client.trust_env is False
+    assert ow_client(lambda _: httpx.Response(200, json={}))._client.trust_env is False
+    assert strong_client(lambda _: httpx.Response(200, json={}))._client.trust_env is False
+    for reader in (records,):
+        run(reader.aclose())

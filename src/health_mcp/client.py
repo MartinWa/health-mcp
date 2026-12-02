@@ -66,6 +66,7 @@ class OpenWearablesClient:
             timeout=timeout,
             base_url=self.base_url,
             transport=transport,
+            trust_env=False,
         )
 
     async def aclose(self) -> None:

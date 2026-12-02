@@ -334,3 +334,46 @@ def test_an_unconfigured_source_does_not_construct_a_client(tmp_path):
 
     with pytest.raises(Exception, match="token"):
         records_module.build(settings, CacheStore(settings.cache_dir, {"records": 1}))
+
+
+def test_last_collected_at_covers_every_row_read_not_just_the_capped_slice(tmp_path):
+    rows = [
+        {
+            "panel": "metabolic",
+            "analyte": f"marker-{index}",
+            "value": 1.0,
+            "collected_at": f"2026-{1 + index // 28:02d}-{1 + index % 28:02d}T00:00:00Z",
+        }
+        for index in range(120)
+    ]
+    source = records_source(tmp_path, {"labs": paged_labs(rows)})
+    out = run(source.get_labs(limit=10))
+    assert out["count"] == 10
+    assert out["truncated"] is True
+    assert out["last_collected_at"] == "2026-05-08T00:00:00Z"
+
+
+def test_an_unparseable_date_is_dropped_rather_than_bucketed_as_nat(tmp_path):
+    routes = {
+        "doses": [{"substance": "example-med", "status": "taken", "at": "2026-02-30"}],
+        "symptoms": [],
+        "notes": [],
+        "events": [],
+        "appointments": [],
+        "vaccinations": [{"vaccine": "example", "at": "not-a-date"}],
+    }
+    source = local_zone_source(tmp_path, routes)
+    out = run(source.get_health_timeline("2026-02-01", "2026-03-01"))
+    assert "NaT" not in out["days"]
+    assert "" not in out["days"]
+    assert out["days"] == {}
+
+
+def test_a_dose_with_no_usable_day_is_not_reported_as_an_exposure(tmp_path):
+    source = local_zone_source(
+        tmp_path,
+        {"doses": [{"substance": "example-med", "status": "taken", "at": "2026-02-30"}]},
+    )
+    rows, truncated = run(source.dose_rows("2026-02-01", "2026-03-01"))
+    assert rows == []
+    assert truncated is False

@@ -16,6 +16,7 @@ import pandas as pd
 from .utils import (
     HARD_MAX_POINTS,
     event_days,
+    local_day_str,
     parse_date,
     safe_mean,
     to_local_dates,
@@ -263,7 +264,7 @@ def workout_stats(
     for _, row in page.iterrows():
         rows.append(
             {
-                "date": str(row["_day"])[:10],
+                "date": local_day_str(row["_day"]),
                 "start": str(row.get("start_time")),
                 "type": str(row.get("type", "?")),
                 "minutes": round(float(row.get("_minutes") or 0), 1),
@@ -975,7 +976,7 @@ def sleep_session_stats(df: pd.DataFrame, tz: str, *, max_sessions: int = 25) ->
     rows = []
     for _, row in shown.iterrows():
         entry: dict[str, Any] = {
-            "date": str(row["_day"])[:10],
+            "date": local_day_str(row["_day"]),
             "start": str(row.get("start_time")),
             "end": str(row.get("end_time")),
             "hours": round(float(row.get("_hours") or 0), 2),
@@ -1215,9 +1216,9 @@ def workout_goal_progress(
     if target_period is not None:
         out["target_period"] = dict(target_period)
     out["definition"] = (
-        "sessions counts the workout types the profile program declares "
+        "sessions counts the workout types the health-info programme declares "
         "(program.workout_types) when it declares any, and every workout type otherwise; "
-        "the target comes from the profile goal for the workouts metric (or an explicit "
+        "the target comes from the health-info goal for the workouts metric (or an explicit "
         "override). target_applies is false when the window falls outside the goal's "
         "period, so the percentage is not a measure of that goal."
     )

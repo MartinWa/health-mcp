@@ -23,6 +23,7 @@ log = logging.getLogger(__name__)
 
 RETRYABLE = frozenset({429, 500, 502, 503, 504})
 MAX_PAGE_SIZE = 1000
+MAX_TOOL_ROWS = 500
 
 
 class SiblingError(RuntimeError):
@@ -104,6 +105,7 @@ class SiblingClient:
             headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
             timeout=timeout,
             transport=transport,
+            trust_env=False,
         )
 
     async def aclose(self) -> None:
@@ -141,12 +143,16 @@ class SiblingClient:
                 f"{self.name} contract_version {version} is a different major "
                 f"to expected {expected}"
             )
-        if actual != self.contract and not self.contract_degraded:
-            self.contract_degraded = True
-            self.contract_warning = (
-                f"{self.name} contract_version {version} does not match expected {expected}"
-            )
-            log.warning(self.contract_warning)
+        if actual != self.contract:
+            if not self.contract_degraded:
+                self.contract_degraded = True
+                self.contract_warning = (
+                    f"{self.name} contract_version {version} does not match expected {expected}"
+                )
+                log.warning(self.contract_warning)
+        elif self.contract_degraded:
+            self.contract_degraded = False
+            self.contract_warning = None
 
     def _error(self, response: httpx.Response, path: str) -> SiblingError:
         try:
@@ -237,14 +243,23 @@ class SiblingClient:
         """Read a collection to exhaustion or to the cap.
 
         Returns `(items, truncated)`. A page that fails raises, so a caller sees the
-        error rather than a short list; `truncated` is true when the cap or an
-        unusable `has_more` left the read unfinished.
+        error rather than a short list; `truncated` is true when the cap, the total
+        deadline or an unusable `has_more` left the read unfinished.
         """
         items: list[dict[str, Any]] = []
         offset = 0
         size = max(1, min(page_size, MAX_PAGE_SIZE))
+        loop = asyncio.get_running_loop()
+        stop = loop.time() + self.deadline
         for _ in range(max_pages):
-            payload = await self.get(path, {**(params or {}), "limit": size, "offset": offset})
+            remaining = stop - loop.time()
+            if remaining <= 0:
+                return items, True
+            payload = await self.get(
+                path,
+                {**(params or {}), "limit": size, "offset": offset},
+                deadline=remaining,
+            )
             page = payload.get("items")
             if not isinstance(page, list):
                 raise SiblingError(f"{self.name} returned no items list at /{path}")
@@ -263,7 +278,5 @@ class SiblingClient:
 
 
 def page_count(limit: int | None, default: int) -> int:
-    """Clamp a tool-facing limit to what the upstream accepts."""
-    if limit is None:
-        return default
-    return max(1, min(int(limit), MAX_PAGE_SIZE))
+    """Clamp a tool-facing limit to the documented row ceiling."""
+    return max(1, min(int(default if limit is None else limit), MAX_TOOL_ROWS))

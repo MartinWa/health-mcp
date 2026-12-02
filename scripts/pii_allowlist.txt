@@ -2,9 +2,24 @@
 # Format: <extended-regex matched against the rg output line>|<reason>
 # Keep each entry as narrow as the placeholder it justifies. A blank line
 # after the pipe is a valid reason only if it is obvious from the regex.
+# A pattern may not contain `|`: the reader splits the line at the first pipe,
+# so an alternation would be truncated. Write one line per alternative, and
+# remember the match is case-sensitive while the scan itself is not.
 #
 # Each entry below is deliberately narrow and must stay that way.
 README\.md:.*github\.com/MartinWa/strong-data|public source repo of this project; the owner handle is the intentional public namespace
 README\.md:.*MartinWa/health-mcp|badges for this project; the owner handle is the intentional public namespace
 SECURITY\.md:.*MartinWa/health-mcp|private advisory reporting form for this project; the owner handle is the intentional public namespace
 CLA\.md:.*MartinWa/health-mcp|names the licensor repository; the owner handle is the intentional public namespace
+check_container\.sh:.*"synthetic-ci-token-never-used-for-runtime"|the container gate's own placeholder token, exercised only against the image healthcheck; never a credential
+test_pii_audit\.py:.*9f2c1d7e4b8a6c3f5e0d2b9a7c4f1e8d|synthetic fixture: this file exists to prove the audit rejects this value
+test_pii_audit\.py:.*nas\.lan|synthetic fixture: this file exists to prove the audit rejects this value
+test_pii_audit\.py:.*recorder\.local|synthetic fixture: this file exists to prove the audit rejects this value
+test_pii_audit\.py:.*vault\.internal|synthetic fixture: this file exists to prove the audit rejects this value
+test_pii_audit\.py:.*10\.0\.0\.5|synthetic fixture: this file exists to prove the audit rejects this value
+test_pii_audit\.py:.*172\.16\.4\.9|synthetic fixture: this file exists to prove the audit rejects this value
+test_pii_audit\.py:.*100\.101\.102\.103|synthetic fixture: this file exists to prove the audit rejects this value
+README\.md:.*MCP_BEARER_TOKENS="pi:|documented shell idiom that hashes a locally generated token; the value is a command, never a credential
+test_pii_audit\.py:.*C:/Users/someone|synthetic absolute path in the worktree .git fixture: this file exists to prove the audit rejects one
+test_pii_audit\.py:.*"token": "9f2c1d7e4b8a6c3f"|synthetic JSON body fixture: this file exists to prove the audit rejects one
+test_pii_audit\.py:.*hunter2hunter2|synthetic weak-password fixture: this file exists to prove the audit rejects one

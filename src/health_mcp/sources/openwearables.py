@@ -14,7 +14,14 @@ from .. import analysis as A
 from ..client import OpenWearablesClient, Page
 from ..config import Settings
 from ..store import CacheStore
-from ..utils import DATE_FMT, filter_range, to_local_dates, today_local, validate_range
+from ..utils import (
+    DATE_FMT,
+    filter_range,
+    local_day_str,
+    to_local_dates,
+    today_local,
+    validate_range,
+)
 from .base import AGENTS_ALL, DateStr, MaxPoints, PageLimit, SeriesFlag
 
 NAME = "openwearables"
@@ -805,7 +812,7 @@ def _sleep_hours(frame: pd.DataFrame) -> dict[str, float]:
 def _local_days(frame: pd.DataFrame, column: str, tz: str) -> list[str]:
     if frame is None or len(frame) == 0 or column not in frame.columns:
         return []
-    return [str(value)[:10] for value in to_local_dates(frame[column], tz).tolist()]
+    return [local_day_str(value) for value in to_local_dates(frame[column], tz).tolist()]
 
 
 def _by_day(
@@ -822,7 +829,7 @@ def _by_day(
     values: Any = pd.to_numeric(frame[value_column], errors="coerce")
     out: dict[str, float] = {}
     for day, value in zip(days, values.tolist(), strict=False):
-        if pd.notna(value):
+        if day and pd.notna(value):
             out[day] = round(float(value) * scale, 2)
     return out
 

@@ -47,18 +47,6 @@ GOAL_ALIASES: dict[str, frozenset[str]] = {
     "weight": frozenset({"bodyweight", "weight", "body_weight"}),
     "workouts": frozenset({"workouts", "sessions", "training_days", "workout_sessions"}),
 }
-WEIGHT_UNITS: dict[str, float] = {
-    "kg": 1.0,
-    "kgs": 1.0,
-    "kilogram": 1.0,
-    "kilograms": 1.0,
-    "lb": 0.45359237,
-    "lbs": 0.45359237,
-    "pound": 0.45359237,
-    "pounds": 0.45359237,
-}
-WORKOUT_UNITS = frozenset({"", "count", "counts", "session", "sessions", "workout", "workouts"})
-
 INSTRUCTIONS = (
     "You are a health data analyst, not a clinician. "
     "Call get_status first when a question uses a relative range; every date is a local "
@@ -292,7 +280,7 @@ async def compose_medication_adherence(
     if not isinstance(records, RecordsSource):
         return {"error": "get_medication_adherence needs health-info", "missing": ["records"]}
     try:
-        payload, _ = await records.adherence(start_date, end_date)
+        payload = await records.adherence(start_date, end_date)
     except Exception as exc:
         return {"error": str(exc), "source": "records"}
     out: dict[str, Any] = {
@@ -586,7 +574,7 @@ async def compose_medicine_impact(
         return {"error": str(exc), "source": "records"}
     if not doses:
         return {
-            "error": "no doses logged in this period",
+            "error": "no taken doses logged in this period",
             "source": "records",
             "period": {"start": start_date, "end": end_date},
         }
@@ -732,7 +720,7 @@ def create_server(
 
     @mcp.tool
     async def get_medication_adherence(start_date: DateStr, end_date: DateStr) -> dict[str, Any]:
-        """Planned regimen vs logged doses: expected, logged, missing days and n."""
+        """What health-info computes: expected, taken, skipped, unlogged and coverage."""
         return await compose_medication_adherence(built, start_date, end_date)
 
     @mcp.tool

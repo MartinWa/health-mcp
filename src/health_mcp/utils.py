@@ -61,18 +61,30 @@ def to_local_dates(values: Any, tz: str | None = None) -> pd.Series:
     """Normalise a column to tz-naive local midnight timestamps.
 
     Date-only strings are taken as dates; anything else is treated as a
-    timestamp and converted to `tz` before the time part is dropped.
+    timestamp and converted to `tz` before the time part is dropped. The choice
+    is per value, so one timestamp in a column does not turn the date-only
+    values into UTC instants and drag them back a day west of UTC.
     """
     series: Any = values if isinstance(values, pd.Series) else pd.Series(values)
     if len(series) == 0:
-        return pd.Series([], dtype="datetime64[ns]")
-    text: Any = series.dropna().astype("string")
-    date_only = bool(text.str.fullmatch(_DATE_ONLY).all()) if len(text) else True
-    if date_only:
-        parsed: Any = pd.to_datetime(series.astype("string"), format=DATE_FMT, errors="coerce")
-        return parsed.dt.normalize()
-    stamps: Any = pd.to_datetime(series, utc=True, errors="coerce")
-    return stamps.dt.tz_convert(tzinfo(tz)).dt.tz_localize(None).dt.normalize()
+        return pd.Series([], index=series.index, dtype="datetime64[ns]")
+    text: Any = series.astype("string")
+    as_date: Any = text.str.fullmatch(_DATE_ONLY).fillna(False).astype(bool)
+    out: Any = pd.Series(pd.NaT, index=series.index, dtype="datetime64[ns]")
+    if bool(as_date.any()):
+        dates: Any = pd.to_datetime(text.where(as_date), format=DATE_FMT, errors="coerce")
+        out = out.where(~as_date, dates.dt.normalize())
+    as_stamp: Any = ~as_date
+    if bool(as_stamp.any()):
+        stamps: Any = pd.to_datetime(text.where(as_stamp), utc=True, errors="coerce")
+        converted: Any = stamps.dt.tz_convert(tzinfo(tz)).dt.tz_localize(None).dt.normalize()
+        out = out.where(~as_stamp, converted)
+    return out
+
+
+def local_day_str(value: Any) -> str:
+    """`YYYY-MM-DD` for a normalised local timestamp, or "" when there is no day."""
+    return "" if pd.isna(value) else str(value)[:10]
 
 
 def filter_range(

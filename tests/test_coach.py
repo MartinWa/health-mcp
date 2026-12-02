@@ -203,7 +203,7 @@ def test_weight_goal_progress_projects_from_the_period_rate():
     out = A.weight_goal_progress(
         [("2026-11-01", 80.0), ("2026-11-15", 79.0)],
         78.0,
-        target_source="profile",
+        target_source="health-info",
         deadline="2027-01-01",
     )
     assert out["remaining_kg"] == 1.0
@@ -218,7 +218,9 @@ def test_weight_goal_progress_projects_from_the_period_rate():
     assert flat["progress_pct"] == 0.0
     assert flat["projected_date"] is None
     assert flat["on_track"] is None
-    assert "error" in A.weight_goal_progress([("2026-11-01", 80.0)], 78.0, target_source="profile")
+    assert "error" in A.weight_goal_progress(
+        [("2026-11-01", 80.0)], 78.0, target_source="health-info"
+    )
 
 
 def test_workout_goal_progress_labels_the_override():

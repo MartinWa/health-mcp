@@ -149,6 +149,7 @@ class StrongDataClient:
             headers={"Authorization": f"Bearer {token}"},
             timeout=timeout,
             transport=transport,
+            trust_env=False,
         )
 
     async def aclose(self) -> None:

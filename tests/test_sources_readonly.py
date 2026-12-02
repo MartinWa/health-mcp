@@ -11,11 +11,15 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import pytest
+
 SRC = Path(__file__).resolve().parent.parent / "src" / "health_mcp"
 # Verb case and the generic request entry points both matter: `_client.request("post", ...)`
-# reaches httpx without naming an HTTP method and without adding a method to SiblingClient.
+# reaches httpx without naming an HTTP method and without adding a method to SiblingClient,
+# and a saved bound method (`.put` with no call) or the stdlib (`urlopen`) skips both.
 WRITE_VERBS = re.compile(
-    r"""["'](POST|PUT|PATCH|DELETE)["']|\.(post|put|patch|delete|request|send|stream)\(""",
+    r"""["'](POST|PUT|PATCH|DELETE)["']|\.(post|put|patch|delete|request|send|stream)\b"""
+    r"""|urlopen|urllib\.request|http\.client|import socket""",
     re.IGNORECASE,
 )
 WRITE_ATTRIBUTES = frozenset({"post", "put", "patch", "delete", "request", "send", "stream"})
@@ -35,7 +39,8 @@ def _scan(path: Path) -> list[tuple[str, int, str]]:
         if stripped.startswith("#"):
             continue
         if WRITE_VERBS.search(line):
-            out.append((path.relative_to(SRC).as_posix(), number, stripped))
+            label = path.relative_to(SRC).as_posix() if path.is_relative_to(SRC) else path.name
+            out.append((label, number, stripped))
     return out
 
 
@@ -77,3 +82,28 @@ def test_write_refusal_is_reported_with_somewhere_to_look():
         error = exc
     assert error is not None
     assert "read-only" in str(error)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        'client.post("/api/v1/doses", json={})',
+        '_client.request("post", url)',
+        "put = client._client.put",
+        'urllib.request.urlopen(Request(url, data=b"{}"))',
+        "import http.client",
+        "import socket",
+    ],
+)
+def test_the_write_scan_catches_every_way_to_issue_one(tmp_path, line):
+    source = tmp_path / "module.py"
+    source.write_text(line + "\n", encoding="utf-8")
+    assert _scan(source)
+
+
+def test_the_write_scan_leaves_a_plain_get_and_urllib_parse_alone(tmp_path):
+    source = tmp_path / "module.py"
+    source.write_text(
+        "from urllib.parse import quote\n\nawait client.get(path, params)\n", encoding="utf-8"
+    )
+    assert _scan(source) == []

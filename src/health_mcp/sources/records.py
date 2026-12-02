@@ -22,7 +22,7 @@ import pandas as pd
 from ..config import Settings
 from ..sibling import MAX_PAGE_SIZE, SiblingClient, SiblingError, page_count
 from ..store import CacheStore
-from ..utils import parse_date, to_local_dates, validate_range
+from ..utils import local_day_str, to_local_dates, validate_range
 from .base import AGENTS_ALL, DateStr, PageLimit
 
 NAME = "records"
@@ -60,6 +60,7 @@ class RecordsSource:
             NAME,
             settings.records_api_url or "",
             settings.records_api_token.get_secret_value() if settings.records_api_token else "",
+            deadline=settings.sibling_deadline,
         )
         self._owns_client = client is None
 
@@ -152,9 +153,8 @@ class RecordsSource:
         return [row for row in items if isinstance(row, dict)] if isinstance(items, list) else []
 
     # -- logs -------------------------------------------------------------
-    async def adherence(self, start: str, end: str) -> tuple[dict[str, Any], bool]:
-        payload = await self._get("adherence", {"start": start, "end": end})
-        return payload, False
+    async def adherence(self, start: str, end: str) -> dict[str, Any]:
+        return await self._get("adherence", {"start": start, "end": end})
 
     async def doses(self, start: str, end: str) -> tuple[list[dict[str, Any]], bool]:
         return await self._collect("doses", start, end)
@@ -199,6 +199,7 @@ class RecordsSource:
                 "every_days": None,
             }
             for (dose, _stamp), day in zip(taken, days, strict=True)
+            if day
         ]
         return rows, truncated
 
@@ -212,7 +213,7 @@ class RecordsSource:
         try:
             doses, dose_more = await self.doses(start_date, end_date)
             symptoms, symptom_more = await self.symptoms(start_date, end_date)
-            adherence, _ = await self.adherence(start_date, end_date)
+            adherence = await self.adherence(start_date, end_date)
         except Exception as exc:
             return self._error(exc)
         by_substance: dict[str, dict[str, Any]] = {}
@@ -261,10 +262,6 @@ class RecordsSource:
             wanted = analyte.strip().casefold()
             rows = [row for row in rows if wanted in str(row.get("analyte") or "").casefold()]
         truncated = more or len(rows) > cap
-        rows = rows[:cap]
-        panels: dict[str, list[dict[str, Any]]] = {}
-        for row in rows:
-            panels.setdefault(str(row.get("panel") or "unpanelled"), []).append(row)
         collected = pd.to_datetime(
             pd.Series(
                 [str(row.get("collected_at") or "") for row in rows],
@@ -280,6 +277,10 @@ class RecordsSource:
                 continue
             newest = instant
             last = str(row.get("collected_at") or "") or None
+        rows = rows[:cap]
+        panels: dict[str, list[dict[str, Any]]] = {}
+        for row in rows:
+            panels.setdefault(str(row.get("panel") or "unpanelled"), []).append(row)
         return {
             "source": self.NAME,
             "count": len(rows),
@@ -344,7 +345,8 @@ class RecordsSource:
         shown = rows[:cap]
         days: dict[str, list[dict[str, Any]]] = {}
         for row, day in zip(shown, _local_days(shown, self.tz), strict=True):
-            days.setdefault(day, []).append(row)
+            if day:
+                days.setdefault(day, []).append(row)
         return {
             "period": {"start": start_date, "end": end_date},
             "source": self.NAME,
@@ -364,23 +366,12 @@ def _local_days(rows: list[dict[str, Any]], tz: str) -> list[str]:
 
     A date-only value is already a local date; a timestamp is converted to `tz`
     before truncation, so a dose late in the UTC evening lands on the next day.
+    A missing or unparseable stamp maps to `""`, which callers drop.
     """
-    stamps = [str(row.get("date") or row.get("at") or "") for row in rows]
-    days: list[str] = []
-    timestamped: list[int] = []
-    for index, stamp in enumerate(stamps):
-        if not stamp:
-            days.append("")
-            continue
-        try:
-            days.append(parse_date(stamp).isoformat())
-        except ValueError:
-            days.append("")
-            timestamped.append(index)
-    converted = to_local_dates(pd.Series([stamps[index] for index in timestamped]), tz)
-    for index, converted_day in zip(timestamped, converted, strict=True):
-        days[index] = str(converted_day)[:10]
-    return days
+    stamps = pd.Series(
+        [str(row.get("date") or row.get("at") or "") for row in rows], dtype="string"
+    )
+    return [local_day_str(day) for day in to_local_dates(stamps, tz)]
 
 
 def _label(entity: str, row: dict[str, Any]) -> str:
