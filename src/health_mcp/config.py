@@ -34,6 +34,10 @@ class Settings(BaseSettings):
     records_api_token: SecretStr | None = None
     records_cache_ttl_hours: int = 1
 
+    omron_api_url: str | None = None
+    omron_api_token: SecretStr | None = None
+    omron_cache_ttl_hours: int = 24
+
     cache_dir: str = "data/cache"
     cache_ttl_hours: int = 24
 

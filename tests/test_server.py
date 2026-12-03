@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import time
 
 import pytest
 from helpers import (
@@ -18,6 +20,7 @@ from health_mcp.server import (
     COMPOSITE_EXPOSURE,
     compose_checkin,
     compose_correlation,
+    compose_data_quality,
     compose_overview,
     compose_refresh,
     compose_status,
@@ -367,3 +370,59 @@ def test_status_names_the_sources_that_were_skipped(tmp_path):
     assert "records" in status.data["skipped"]
     assert "RECORDS_API_URL" in status.data["skipped"]["records"]
     assert status.data["server_version"] == __import__("health_mcp").__version__
+
+
+def test_data_quality_reports_the_cache_against_the_ttl_and_names_a_skipped_source(tmp_path):
+    cache = CacheStore(tmp_path / "cache", {"strong": 6, "records": 1})
+    settings = make_settings(tmp_path, sources="strong,records")
+    out = compose_data_quality(
+        {"strong": FakeSource("strong")},
+        cache,
+        settings,
+        {"records": "RECORDS_API_URL and RECORDS_API_TOKEN must both be set"},
+    )
+    assert out["sources"]["strong"] == {
+        "enabled": True,
+        "cache_age_hours": None,
+        "cache_empty": True,
+        "cache_ttl_hours": 6,
+        "refetch_on_next_call": True,
+    }
+    assert out["sources"]["records"] == {
+        "enabled": False,
+        "skip_reason": "RECORDS_API_URL and RECORDS_API_TOKEN must both be set",
+    }
+    assert out["timezone"] == "Europe/Berlin"
+
+
+def test_data_quality_flags_a_cache_entry_past_its_ttl(tmp_path):
+    cache = CacheStore(tmp_path / "cache", {"strong": 6})
+    cache.write_json("strong", "summary", {"payload": {}})
+    settings = make_settings(tmp_path)
+    sources = {"strong": FakeSource("strong")}
+    fresh = compose_data_quality(sources, cache, settings)
+    assert fresh["sources"]["strong"]["refetch_on_next_call"] is False
+    assert fresh["sources"]["strong"]["cache_age_hours"] < 6
+
+    old = time.time() - 7 * 3600
+    os.utime(tmp_path / "cache" / "strong" / "summary.json", (old, old))
+    stale = compose_data_quality(sources, cache, settings)
+    assert stale["sources"]["strong"]["cache_age_hours"] >= 6
+    assert stale["sources"]["strong"]["refetch_on_next_call"] is True
+
+
+def test_data_quality_answers_over_mcp_without_calling_a_source(tmp_path):
+    from fastmcp import Client
+
+    settings = both_settings(tmp_path)
+    mcp = create_server(settings)
+
+    async def go():
+        async with Client(mcp) as client:
+            return await client.call_tool("get_data_quality", {})
+
+    out = run(go()).data
+    assert out["sources"]["openwearables"]["enabled"] is True
+    assert out["sources"]["strong"]["cache_empty"] is True
+    assert out["sources"]["records"]["enabled"] is False
+    assert "RECORDS_API_URL" in out["sources"]["records"]["skip_reason"]

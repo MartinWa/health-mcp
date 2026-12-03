@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 
 from ..config import Settings
 from ..store import CacheStore
-from . import openwearables, records, strong
+from . import omron, openwearables, records, strong
 from .base import Source
 
 log = logging.getLogger(__name__)
@@ -37,6 +37,7 @@ MODULES: tuple[SourceSpec, ...] = (
     SourceSpec(
         records.NAME, records.EXPOSURE, records.configured, records.build, records.skip_reason
     ),
+    SourceSpec(omron.NAME, omron.EXPOSURE, omron.configured, omron.build, omron.skip_reason),
 )
 
 NAMES: tuple[str, ...] = tuple(spec.name for spec in MODULES)
@@ -101,6 +102,7 @@ def ttls(settings: Settings) -> dict[str, int]:
         "openwearables": settings.cache_ttl_hours,
         "strong": settings.strong_cache_ttl_hours,
         "records": settings.records_cache_ttl_hours,
+        "omron": settings.omron_cache_ttl_hours,
     }
 
 
@@ -112,7 +114,7 @@ def build_sources(
         raise RuntimeError(
             "No sources are configured. Set OW_API_KEY/OW_USER_ID/OW_BASE_URL and/or "
             "STRONG_API_URL/STRONG_API_TOKEN and/or RECORDS_API_URL/RECORDS_API_TOKEN "
-            "(see .env.example)."
+            "and/or OMRON_API_URL/OMRON_API_TOKEN (see .env.example)."
         )
     log_sources(plan, settings)
     return {spec.name: spec.build(settings, cache) for spec in plan.enabled}

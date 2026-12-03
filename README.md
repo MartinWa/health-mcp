@@ -19,6 +19,7 @@ designed to run locally (stdio) or as a container behind a reverse proxy
 | [Open Wearables](https://openwearables.io) | sleep, weight, activity, recovery, workouts, health scores, time series, identity/body data | `OW_API_KEY`, `OW_USER_ID`, `OW_BASE_URL` |
 | [strong-data](https://github.com/MartinWa/strong-data) | lifting sessions, sets, volume, records, yearly progress | `STRONG_API_URL`, `STRONG_API_TOKEN` |
 | health-info | authored context: person, goals, programme, conditions, injuries, regimen, doses, measurements, symptoms, check-ins, notes, labs | `RECORDS_API_URL`, `RECORDS_API_TOKEN` |
+| omron-data | blood pressure (systolic, diastolic, pulse) and body composition (weight, BMI, fat, muscle, water, visceral fat, metabolism, impedance, temperature) | `OMRON_API_URL`, `OMRON_API_TOKEN` |
 
 Every source is optional: enable it by setting its credentials, or restrict the
 set explicitly with `SOURCES`. With no source configured the server refuses to
@@ -106,12 +107,14 @@ type** in Open Wearables — `sleep` there is a 400, so use `get_sleep_summary` 
 | Open Wearables | `get_weight_trend`, `get_sleep_summary`, `get_activity_summary`, `get_recovery_summary`, `get_workouts`, `get_health_scores`, `get_timeseries`, `get_body`, `get_data_sources`, `get_sleep_sessions`, `get_consistency` |
 | `strong-data` | `get_lifting_summary`, `get_lifting_trend`, `get_lifting_breakdown`, `get_lifting_sessions`, `get_exercise_detail`, `get_lifting_records`, `get_lifting_sets`, `get_yearly_progress` |
 | `health-info` | `get_medicine_logs`, `get_labs`, `get_health_timeline` |
+| `omron-data` | `get_blood_pressure`, `get_body_composition` |
 | Composite | `get_overview`, `get_daily_checkin`, `get_sleep_training_correlation`, `get_profile`, `get_medication_adherence`, `get_goal_progress`, `get_readiness`, `get_workload`, `get_medicine_impact` |
-| Any source | `get_status`, `refresh_cache` |
+| Any source | `get_status`, `get_data_quality`, `refresh_cache` |
 
 Open Wearables tools need the `OW_*` variables, the lifting tools need
-`STRONG_API_*`, the context tools need `RECORDS_API_*`, and the composites use
-whichever of them are configured. `get_status` and `refresh_cache` are registered
+`STRONG_API_*`, the context tools need `RECORDS_API_*`, the blood-pressure and
+body tools need `OMRON_API_*`, and the composites use whichever of them are
+configured. `get_status` and `refresh_cache` are registered
 whenever the server starts.
 
 `get_profile` answers from `health-info`'s own `/summary`, so goals, programme,
@@ -128,7 +131,10 @@ A locally rejected argument (a reversed range, a range over 1830 days) answers
 both the requested span and the cap — an upstream failure keeps
 `source: openwearables`/`strong` and its `cache_age_hours`. In
 `get_status`, `cache_age_hours: null` means nothing is cached yet and the source
-block says so with `cache_empty: true`.
+block says so with `cache_empty: true`. `get_data_quality` answers the same
+question without calling upstream, so it replies with every source down: per
+source, the cache age against its TTL (`refetch_on_next_call`), and the
+`skip_reason` of a source this deployment does not serve.
 A single Open Wearables block that fails (for example an upstream 500 on activity)
 is named in `missing` as `openwearables.<block>` and carries the upstream message
 in its `error` field, so a broken source never reads as "no data". A block whose
@@ -145,6 +151,19 @@ untrained exercise), `get_lifting_records` ranks estimated
 1RM (Epley) or bodyweight sets, `get_lifting_sets` returns raw sets capped at 200
 rows, and `get_yearly_progress` takes `year`/`as_of` instead of a date range and
 only fetches the cumulative curve with `include_curve=true`.
+
+The omron-data tools are panel-aware. `get_blood_pressure` counts one reading per
+blood-pressure panel — its systolic, diastolic and pulse components are that one
+reading, never three — and reports the averages and min/max, AHA systolic bands,
+the morning/evening split, the first and last reading, the last seven days against
+the seven before them, and how many days of the window carry a reading. A window
+with no readings says `no readings in this range` and carries no averages instead
+of a row of zeros. `get_body_composition` reports the nine unambiguous body
+metrics the upstream registry lists, and says why `fat_mass`,
+`average_weight_reported` and `average_fat_mass` are skipped: that export's own
+labels are wrong about what those columns hold. A break of more than 45 days
+splits a metric into `parts`, each with its own first, last, change and weekly
+rate, so nothing is compared across the break and nothing is averaged.
 
 The coaching tools (Tier C/D) are stateless wrappers over the same data and say
 what they compute: `get_body` splits latest values from averaged vitals and says
@@ -201,7 +220,8 @@ uv run python -m health_mcp.tools --names --agent health-coach --prefix health__
 `--agent` selects the `health` or `health-coach` exposure set. Tier A, the core
 composites and `get_profile` are on both; Tier B (lifting detail/records) is
 `health` only, and Tier C/D (body, data sources, sleep sessions, consistency,
-medicine, coaching composites) is `health-coach` only. The generated names, not
+medicine, coaching composites) is `health-coach` only. The omron-data tools are
+on both: blood pressure and body composition are not lifted detail. The generated names, not
 this table, are authoritative.
 
 ## Authored context

@@ -248,3 +248,71 @@ def records_source(
         CacheStore(tmp_path / "cache", {"records": resolved.records_cache_ttl_hours}),
         client=records_client(handler, base_url=base_url, token=token),
     )
+
+
+def omron_settings(tmp_path: Any, **overrides: Any) -> Settings:
+    return make_settings(
+        tmp_path,
+        omron_api_url="https://omron.example.com",
+        omron_api_token="omron-token",
+        **overrides,
+    )
+
+
+def omron_source(
+    tmp_path: Any,
+    routes: dict[str, Any],
+    *,
+    settings: Settings | None = None,
+    calls: list[httpx.URL] | None = None,
+):
+    """An OmronSource answering from `routes` (path suffix -> body), contract 2.0.
+
+    A route value is a dict merged into the envelope, a list (becomes the `items`
+    page) or a callable taking the request. `calls` collects every request URL.
+    """
+    from health_mcp.sources.omron import OmronSource
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if calls is not None:
+            calls.append(request.url)
+        path = request.url.path.rstrip("/")
+        for suffix, body in routes.items():
+            if path.endswith(suffix):
+                value = body(request) if callable(body) else body
+                if isinstance(value, list):
+                    return httpx.Response(
+                        200,
+                        json=omron_envelope(
+                            items=value, count=len(value), next=None, previous=None, has_more=False
+                        ),
+                    )
+                return httpx.Response(200, json=omron_envelope(**dict(value)))
+        return httpx.Response(
+            404,
+            json=omron_envelope(error={"code": "not_found", "message": "no route"}),
+        )
+
+    resolved = settings or omron_settings(tmp_path)
+    return OmronSource(
+        resolved,
+        CacheStore(tmp_path / "cache", {"omron": resolved.omron_cache_ttl_hours}),
+        client=SiblingClient(
+            "omron",
+            "https://omron.example.com",
+            "omron-token",
+            contract=(2, 0),
+            transport=httpx.MockTransport(handler),
+            backoff=0,
+        ),
+    )
+
+
+OMRON_ENVELOPE: dict[str, Any] = {
+    "contract_version": "2.0",
+    "generated_at": "2026-12-01T00:00:00Z",
+}
+
+
+def omron_envelope(**values: Any) -> dict[str, Any]:
+    return {**OMRON_ENVELOPE, **values}

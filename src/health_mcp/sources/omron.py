@@ -1,0 +1,270 @@
+"""`omron-data` source: OMRON connect blood pressure and body composition.
+
+The sibling's read API at `/api/v1` stores one row per reading, and a blood
+pressure measurement is a panel: a `blood_pressure` row whose `value` is null
+plus `systolic_bp`, `diastolic_bp` (and sometimes `pulse`) children. A panel and
+its components are one reading, so this module asks for
+`level=panel&include=components` in a single call and counts panels only.
+
+Its `Z` timestamps came from a wall-clock CSV import, so they are absolute only
+relative to the installation's zone: every window here is built from local
+calendar dates, and every answer is grouped on the local day.
+
+GET only, like every source; `tests/test_sources_readonly.py` holds that line.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import time
+from datetime import datetime, timedelta
+from datetime import time as clock
+from typing import Any, ClassVar
+from zoneinfo import ZoneInfo
+
+from .. import analysis as A
+from ..config import Settings
+from ..sibling import MAX_PAGE_SIZE, SiblingClient, SiblingError
+from ..store import CacheStore
+from ..utils import tzinfo, validate_range
+from .base import AGENTS_ALL, DateStr, MaxPoints, SeriesFlag
+
+NAME = "omron"
+CACHE_NAMESPACE = "omron"
+
+EXPOSURE: dict[str, frozenset[str]] = {
+    "get_blood_pressure": AGENTS_ALL,
+    "get_body_composition": AGENTS_ALL,
+}
+
+# The nine body readings this server reports. The registry is read at call time,
+# so a code that upstream retires drops out instead of reading as empty.
+BODY_METRICS = frozenset(
+    {
+        "body_weight",
+        "bmi",
+        "body_fat_pct",
+        "skeletal_muscle_pct",
+        "body_water_pct",
+        "visceral_fat",
+        "resting_metabolism",
+        "impedance",
+        "body_temperature",
+    }
+)
+SKIPPED_METRICS: dict[str, str] = {
+    "fat_mass": (
+        "the export's 'Fettfri massa (kg)' column holds fat mass, not fat-free mass; "
+        "subtract it from body_weight for fat-free mass"
+    ),
+    "average_weight_reported": (
+        "the export's 'Genomsnittlig vikt (kg)' column can hold an average weight or a "
+        "weight change, so it is not an absolute weight"
+    ),
+    "average_fat_mass": "the export's average fat-mass column carries the fat_mass ambiguity",
+}
+
+
+def configured(settings: Settings) -> bool:
+    return bool(settings.omron_api_url and settings.omron_api_token)
+
+
+def skip_reason(settings: Settings) -> str:
+    return "OMRON_API_URL and OMRON_API_TOKEN must both be set"
+
+
+class OmronSource:
+    NAME: ClassVar[str] = NAME
+    cache_namespace: ClassVar[str] = CACHE_NAMESPACE
+
+    def __init__(
+        self,
+        settings: Settings,
+        cache: CacheStore,
+        client: SiblingClient | None = None,
+    ):
+        self.settings = settings
+        self.cache = cache
+        self.tz = settings.tz
+        self._client = client or SiblingClient(
+            NAME,
+            settings.omron_api_url or "",
+            settings.omron_api_token.get_secret_value() if settings.omron_api_token else "",
+            contract=(2, 0),
+            deadline=settings.sibling_deadline,
+        )
+        self._owns_client = client is None
+
+    async def close(self) -> None:
+        if self._owns_client:
+            await self._client.aclose()
+
+    def refresh(self) -> int:
+        return self.cache.refresh(self.cache_namespace)
+
+    def _error(self, exc: BaseException) -> dict[str, Any]:
+        age = self.cache.namespace_age_hours(self.cache_namespace)
+        return {
+            "error": str(exc),
+            "source": self.NAME,
+            "cache_age_hours": age,
+            "cache_empty": age is None,
+        }
+
+    def _key(self, path: str, params: dict[str, Any]) -> str:
+        """Scoped to the upstream and the credential: a window alone does not identify an owner."""
+        clean = {key: value for key, value in params.items() if value is not None}
+        material = "\x00".join(
+            (
+                self._client.base_url,
+                self._client.credential_fingerprint,
+                path,
+                json.dumps(clean, sort_keys=True, default=str),
+            )
+        )
+        digest = hashlib.sha256(material.encode("utf-8")).hexdigest()[:16]
+        slug = path.replace("/", "-")[:48] or "payload"
+        return f"{slug}-{digest}"
+
+    async def _get(self, path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        params = params or {}
+        key = self._key(path, params)
+        cached = self.cache.read_json(self.cache_namespace, key)
+        if cached is not None and isinstance(cached.get("payload"), dict):
+            try:
+                self._client.check_envelope(cached["payload"])
+            except SiblingError:
+                pass
+            else:
+                return cached["payload"]
+        payload = await self._client.get(path, params)
+        self.cache.write_json(
+            self.cache_namespace,
+            key,
+            {
+                "fetched_at": time.time(),
+                "contract_version": payload.get("contract_version"),
+                "payload": payload,
+            },
+        )
+        return payload
+
+    def _window(self, start_date: str, end_date: str) -> dict[str, str]:
+        """`since`/`until` as instants in the installation zone, covering both local days.
+
+        Upstream compares instants and includes `until`, so the last local day ends at
+        its own last instant rather than at UTC midnight, which would drop or add hours.
+        """
+        start, end = validate_range(start_date, end_date)
+        zone: ZoneInfo = tzinfo(self.tz)
+        since = datetime.combine(start, clock.min, tzinfo=zone)
+        until = datetime.combine(end + timedelta(days=1), clock.min, tzinfo=zone) - timedelta(
+            microseconds=1
+        )
+        return {"since": since.isoformat(), "until": until.isoformat()}
+
+    async def metrics(self) -> dict[str, dict[str, Any]]:
+        """The upstream metric registry: code to `unit` and `kind`."""
+        payload = await self._get("metrics")
+        registry: dict[str, dict[str, Any]] = {}
+        for item in payload.get("items") or []:
+            if isinstance(item, dict) and item.get("code"):
+                registry[str(item["code"])] = {
+                    "unit": item.get("unit"),
+                    "kind": item.get("kind"),
+                }
+        return registry
+
+    async def status(self) -> dict[str, Any]:
+        started = time.perf_counter()
+        out: dict[str, Any] = {
+            "source": self.NAME,
+            "base_url": self._client.base_url,
+            "cache_age_hours": self.cache.namespace_age_hours(self.cache_namespace),
+            "contract_degraded": self._client.contract_degraded,
+        }
+        try:
+            health = await self._client.get("healthz")
+        except Exception as exc:
+            out.update(
+                ok=False, error=str(exc), latency_ms=round((time.perf_counter() - started) * 1000)
+            )
+            return out
+        out.update(
+            ok=True,
+            latency_ms=round((time.perf_counter() - started) * 1000),
+            contract_version=health.get("contract_version"),
+            contract_warning=self._client.contract_warning,
+        )
+        return out
+
+    # -- tools ------------------------------------------------------------
+    async def get_blood_pressure(self, start_date: DateStr, end_date: DateStr) -> dict[str, Any]:
+        """Blood-pressure readings in a window: averages, range, AHA bands, morning vs evening."""
+        try:
+            window = self._window(start_date, end_date)
+        except ValueError as exc:
+            return {"error": str(exc)}
+        try:
+            panels, truncated = await self._client.pages(
+                "measurements",
+                {
+                    **window,
+                    "metric": "blood_pressure",
+                    "level": "panel",
+                    "include": "components",
+                },
+                page_size=MAX_PAGE_SIZE,
+            )
+        except Exception as exc:
+            return self._error(exc)
+        out = A.blood_pressure(panels, self.tz, start_date, end_date)
+        out["source"] = self.NAME
+        out["sources_used"] = [self.NAME]
+        out["fetch_truncated"] = truncated
+        out["contract_version"] = self._client.contract_version
+        return out
+
+    async def get_body_composition(
+        self,
+        start_date: DateStr,
+        end_date: DateStr,
+        include_series: SeriesFlag = False,
+        max_points: MaxPoints = None,
+    ) -> dict[str, Any]:
+        """Body weight, BMI, fat, muscle, water, visceral fat, metabolism, impedance, temp."""
+        try:
+            window = self._window(start_date, end_date)
+        except ValueError as exc:
+            return {"error": str(exc)}
+        try:
+            registry = await self.metrics()
+            rows, truncated = await self._client.pages(
+                "measurements", {**window, "level": "panel"}, page_size=MAX_PAGE_SIZE
+            )
+        except Exception as exc:
+            return self._error(exc)
+        codes = BODY_METRICS & set(registry)
+        readings = [row for row in rows if str(row.get("metric") or "") in codes]
+        out = A.body_composition(
+            readings,
+            {code: registry[code]["unit"] for code in codes},
+            self.tz,
+            include_series=include_series,
+            max_points=max_points or self.settings.default_max_points,
+        )
+        out["source"] = self.NAME
+        out["sources_used"] = [self.NAME]
+        out["skipped_metrics"] = SKIPPED_METRICS
+        out["period"] = {"start": start_date, "end": end_date}
+        out["fetch_truncated"] = truncated
+        out["contract_version"] = self._client.contract_version
+        return out
+
+    def tools(self) -> list[Any]:
+        return [self.get_blood_pressure, self.get_body_composition]
+
+
+def build(settings: Settings, cache: CacheStore) -> OmronSource:
+    return OmronSource(settings, cache)
