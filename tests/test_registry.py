@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import pytest
-from helpers import both_settings, make_settings, ow_settings, strong_settings
+from helpers import both_settings, make_settings, omron_settings, ow_settings, strong_settings
 
 from health_mcp import sources as registry
 
 
 def test_registry_names_and_exposure():
-    assert registry.NAMES == ("openwearables", "strong", "records")
+    assert registry.NAMES == ("openwearables", "strong", "records", "omron")
     assert registry.get("strong").name == "strong"
     merged: set[str] = set()
     for spec in registry.MODULES:
@@ -39,6 +39,14 @@ def test_both_sources(tmp_path):
     assert [module.name for module in modules] == ["openwearables", "strong"]
 
 
+def test_omron_is_enabled_by_its_url_and_token(tmp_path):
+    modules = registry.configured_modules(omron_settings(tmp_path))
+    assert [module.name for module in modules] == ["omron"]
+    plan = registry.plan_sources(make_settings(tmp_path, sources="omron"))
+    assert plan.names == []
+    assert "OMRON_API_URL" in plan.skipped["omron"]
+
+
 def test_sources_allowlist_restricts_enabled_modules(tmp_path):
     settings = both_settings(tmp_path, sources="strong")
     assert [module.name for module in registry.configured_modules(settings)] == ["strong"]
@@ -54,12 +62,17 @@ def test_unknown_source_in_the_allowlist_fails_loudly(tmp_path):
 
 def test_ttls_follow_the_configured_cache_hours(tmp_path):
     settings = both_settings(
-        tmp_path, cache_ttl_hours=12, strong_cache_ttl_hours=3, records_cache_ttl_hours=1
+        tmp_path,
+        cache_ttl_hours=12,
+        strong_cache_ttl_hours=3,
+        records_cache_ttl_hours=1,
+        omron_cache_ttl_hours=8,
     )
     assert registry.ttls(settings) == {
         "openwearables": 12,
         "strong": 3,
         "records": 1,
+        "omron": 8,
     }
 
 

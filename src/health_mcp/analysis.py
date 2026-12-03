@@ -21,6 +21,7 @@ from .utils import (
     safe_mean,
     to_local_dates,
     truncate_series,
+    tzinfo,
 )
 
 WEEKS_IN_YEAR = 52
@@ -1288,3 +1289,268 @@ def medicine_impact(
             "dose logged after the measurement still counts for that day."
         ),
     }
+
+
+BP_BANDS: tuple[tuple[str, float | None, float | None], ...] = (
+    ("normal", None, 120.0),
+    ("elevated", 120.0, 130.0),
+    ("stage_1", 130.0, 140.0),
+    ("stage_2", 140.0, None),
+)
+BODY_GAP_DAYS = 45
+
+
+def _omron_local(stamps: Sequence[Any], tz: str) -> list[Any]:
+    """Local instants for the upstream `Z` stamps, which came from a wall-clock import."""
+    series: Any = pd.Series(list(stamps), dtype="string")
+    local: Any = pd.to_datetime(series, format="ISO8601", utc=True, errors="coerce").dt.tz_convert(
+        tzinfo(tz)
+    )
+    return [None if pd.isna(stamp) else stamp for stamp in local]
+
+
+def _mean(values: Sequence[Any]) -> float | None:
+    clean = [float(value) for value in values if value is not None]
+    return round(sum(clean) / len(clean), 1) if clean else None
+
+
+def _stats(values: Sequence[Any]) -> dict[str, Any]:
+    clean = [float(value) for value in values if value is not None]
+    if not clean:
+        return {"n": 0}
+    return {
+        "n": len(clean),
+        "avg": _mean(clean),
+        "min": round(min(clean), 1),
+        "max": round(max(clean), 1),
+    }
+
+
+def _coverage(days: Sequence[str], start_date: str, end_date: str) -> dict[str, Any]:
+    span = (parse_date(end_date) - parse_date(start_date)).days + 1
+    covered = len({day for day in days if day})
+    return {
+        "days_in_range": span,
+        "days_with_readings": covered,
+        "pct": round(covered / span * 100, 1),
+    }
+
+
+def _band(systolic: float | None) -> str | None:
+    if systolic is None:
+        return None
+    for label, low, high in BP_BANDS:
+        if (low is None or systolic >= low) and (high is None or systolic < high):
+            return label
+    return None
+
+
+def _reading(row: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "date": row["date"],
+        "time": row["time"],
+        "systolic": row["systolic_bp"],
+        "diastolic": row["diastolic_bp"],
+        "pulse": row["pulse"],
+    }
+
+
+def _period_block(readings: Sequence[Mapping[str, Any]], part: str) -> dict[str, Any]:
+    rows = [row for row in readings if row["period_of_day"] == part]
+    return {
+        "n": len(rows),
+        "avg_systolic": _mean([row["systolic_bp"] for row in rows]),
+        "avg_diastolic": _mean([row["diastolic_bp"] for row in rows]),
+    }
+
+
+def _blood_pressure_delta(readings: Sequence[Mapping[str, Any]], end_date: str) -> dict[str, Any]:
+    """The window's last seven local days against the seven before them."""
+    end = parse_date(end_date)
+    recent_since = end - timedelta(days=6)
+    prior_since = end - timedelta(days=13)
+    prior_until = end - timedelta(days=7)
+    recent = [row for row in readings if row["date"] >= recent_since.isoformat()]
+    prior = [
+        row for row in readings if prior_since.isoformat() <= row["date"] <= prior_until.isoformat()
+    ]
+    block: dict[str, Any] = {
+        "days_each_side": 7,
+        "n_recent": len(recent),
+        "n_prior": len(prior),
+    }
+    if not recent or not prior:
+        block["note"] = "one of the two seven-day halves has no readings, so there is no delta"
+        return block
+    for key, code in (("systolic", "systolic_bp"), ("diastolic", "diastolic_bp")):
+        new = _mean([row[code] for row in recent])
+        old = _mean([row[code] for row in prior])
+        block[key] = None if new is None or old is None else round(new - old, 1)
+    return block
+
+
+def blood_pressure(
+    panels: Sequence[Mapping[str, Any]], tz: str, start_date: str, end_date: str
+) -> dict[str, Any]:
+    """One reading per panel: a `blood_pressure` row and its components are one measurement."""
+    readings: list[dict[str, Any]] = []
+    for panel in panels:
+        if not isinstance(panel, Mapping):
+            continue
+        values: dict[str, float | None] = {"systolic_bp": None, "diastolic_bp": None, "pulse": None}
+        for component in panel.get("components") or []:
+            if not isinstance(component, Mapping):
+                continue
+            code = str(component.get("metric") or "")
+            if code in values:
+                values[code] = _number(component.get("value"), 1)
+        if values["systolic_bp"] is None and values["diastolic_bp"] is None:
+            continue
+        readings.append({"at": str(panel.get("at") or ""), **values})
+    out: dict[str, Any] = {
+        "period": {"start": start_date, "end": end_date},
+        "readings": len(readings),
+        "partial_readings": sum(
+            1 for row in readings if row["systolic_bp"] is None or row["diastolic_bp"] is None
+        ),
+    }
+    if not readings:
+        out["note"] = (
+            "no readings in this range"
+            if not panels
+            else "the panels in this range carry no systolic and diastolic components"
+        )
+        out["coverage"] = _coverage([], start_date, end_date)
+        return out
+    readings.sort(key=lambda row: row["at"])
+    local = _omron_local([row["at"] for row in readings], tz)
+    for row, stamp in zip(readings, local, strict=True):
+        row["date"] = "" if stamp is None else str(stamp)[:10]
+        row["time"] = "" if stamp is None else stamp.strftime("%H:%M")
+        row["period_of_day"] = (
+            None if stamp is None else ("morning" if int(stamp.hour) < 12 else "evening")
+        )
+    systolic = [row["systolic_bp"] for row in readings]
+    out["systolic"] = _stats(systolic)
+    out["diastolic"] = _stats([row["diastolic_bp"] for row in readings])
+    out["pulse"] = _stats([row["pulse"] for row in readings])
+    categories = {label: 0 for label, _low, _high in BP_BANDS}
+    for value in systolic:
+        label = _band(value)
+        if label is not None:
+            categories[label] += 1
+    out["categories"] = categories
+    out["by_period_of_day"] = {
+        part: _period_block(readings, part) for part in ("morning", "evening")
+    }
+    out["first"] = _reading(readings[0])
+    out["last"] = _reading(readings[-1])
+    out["coverage"] = _coverage([row["date"] for row in readings], start_date, end_date)
+    out["seven_day_delta"] = _blood_pressure_delta(readings, end_date)
+    out["definition"] = (
+        "One reading per blood-pressure panel: its systolic, diastolic and pulse components are "
+        "one measurement, never three. A panel that arrives without one of the two pressures is "
+        "still one reading and its present values are averaged; `partial_readings` counts those. "
+        "Categories are AHA systolic bands (normal under 120, "
+        "elevated 120-129, stage 1 130-139, stage 2 140 and over) and are not a diagnosis. "
+        "Morning is before 12:00 in the installation time zone."
+    )
+    return out
+
+
+def _parts(
+    pairs: Sequence[tuple[str, float]], gap_days: int = BODY_GAP_DAYS
+) -> list[dict[str, Any]]:
+    """Split a metric into stretches that no reading gap of more than `gap_days` interrupts.
+
+    A change measured across a months-long break is not a change in the body, so
+    each part carries its own first, last, change and weekly rate.
+    """
+    groups: list[list[tuple[str, float]]] = [[pairs[0]]]
+    for previous, current in zip(pairs, pairs[1:], strict=False):
+        if (parse_date(current[0]) - parse_date(previous[0])).days > gap_days:
+            groups.append([])
+        groups[-1].append(current)
+    parts: list[dict[str, Any]] = []
+    for group in groups:
+        first_day, first_value = group[0]
+        last_day, last_value = group[-1]
+        span = (parse_date(last_day) - parse_date(first_day)).days
+        change = round(last_value - first_value, 2) if len(group) > 1 else None
+        parts.append(
+            {
+                "start": first_day,
+                "end": last_day,
+                "n": len(group),
+                "first": first_value,
+                "last": last_value,
+                "change": change,
+                "per_week": round(change / span * 7, 2) if change is not None and span else None,
+            }
+        )
+    return parts
+
+
+def body_composition(
+    rows: Sequence[Mapping[str, Any]],
+    units: Mapping[str, str | None],
+    tz: str,
+    *,
+    include_series: bool = False,
+    max_points: int = 200,
+    gap_days: int = BODY_GAP_DAYS,
+) -> dict[str, Any]:
+    """Per metric: n, first, last, and a change per uninterrupted stretch of readings."""
+    collected: dict[str, list[tuple[str, float]]] = {}
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        code = str(row.get("metric") or "")
+        value = _number(row.get("value"), 2)
+        if not code or value is None:
+            continue
+        collected.setdefault(code, []).append((str(row.get("at") or ""), value))
+    metrics: dict[str, Any] = {}
+    for code in sorted(collected):
+        points = sorted(collected[code])
+        stamps = [stamp for stamp, _value in points]
+        local = _omron_local(stamps, tz)
+        pairs = [
+            ("" if stamp is None else str(stamp)[:10], value)
+            for stamp, (_at, value) in zip(local, points, strict=True)
+        ]
+        pairs = [(day, value) for day, value in pairs if day]
+        if not pairs:
+            continue
+        parts = _parts(pairs, gap_days)
+        entry: dict[str, Any] = {
+            "unit": units.get(code),
+            "n": len(pairs),
+            "first": {"date": pairs[0][0], "value": pairs[0][1]},
+            "last": {"date": pairs[-1][0], "value": pairs[-1][1]},
+            "parts": parts,
+        }
+        if len(parts) == 1:
+            entry["change"] = parts[0]["change"]
+            entry["per_week"] = parts[0]["per_week"]
+        if include_series:
+            dates, values, total, truncated = truncate_series(
+                [day for day, _value in pairs], [value for _day, value in pairs], max_points
+            )
+            entry["series"] = {
+                "dates": dates,
+                "values": values,
+                "total_points": total,
+                "truncated": truncated,
+            }
+        metrics[code] = entry
+    out: dict[str, Any] = {"metrics": metrics}
+    if not metrics:
+        out["note"] = "no readings in this range"
+    out["definition"] = (
+        "Each metric reports the readings it has: first, last and the change between them. A "
+        f"break of more than {gap_days} days splits a metric into parts that each carry their "
+        "own change and weekly rate, so nothing is compared across the break. Values stay as "
+        "recorded upstream and are never averaged."
+    )
+    return out

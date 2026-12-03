@@ -33,6 +33,7 @@ COMPOSITE_EXPOSURE: dict[str, frozenset[str]] = {
     "get_daily_checkin": AGENTS_ALL,
     "get_sleep_training_correlation": AGENTS_ALL,
     "get_status": AGENTS_ALL,
+    "get_data_quality": AGENTS_ALL,
     "refresh_cache": AGENTS_ALL,
     "get_profile": AGENTS_ALL,
     "get_medication_adherence": frozenset({"health-coach"}),
@@ -675,6 +676,43 @@ async def compose_status(
     }
 
 
+def compose_data_quality(
+    sources: Mapping[str, Source],
+    cache: CacheStore,
+    settings: Settings,
+    skipped: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Per source: how old the data it will serve is, and why one is not served.
+
+    Local only, so it answers with every source down: `get_status` adds the
+    upstream liveness probe this deliberately leaves out. The cache is keyed by
+    query, so a fresh entry says nothing about another range; the age is the
+    newest entry this source holds, not a promise about the next call.
+    """
+    cached = cache.info()["namespaces"]
+    per_source: dict[str, Any] = {}
+    for name in sorted(set(sources) | set(skipped or {})):
+        if name not in sources:
+            per_source[name] = {"enabled": False, "skip_reason": (skipped or {}).get(name)}
+            continue
+        block = cached.get(name) or {}
+        per_source[name] = {
+            "enabled": True,
+            "cache_entries": block.get("files", 0),
+            "newest_entry_age_hours": block.get("newest_age_hours"),
+            "cache_ttl_hours": cache.ttl_hours(name),
+        }
+    return {
+        "today": today_local(settings.tz),
+        "timezone": settings.tz,
+        "note": (
+            "newest_entry_age_hours describes the newest entry this source has cached, which is "
+            "not the age of the entry a particular query will read"
+        ),
+        "sources": per_source,
+    }
+
+
 def compose_refresh(sources: Mapping[str, Source], source: str = "all") -> dict[str, Any]:
     allowed = set(sources) | {"all"}
     if source not in allowed:
@@ -790,6 +828,11 @@ def create_server(
         return await compose_status(
             built, cache_store, settings, len(await mcp.list_tools()), skipped
         )
+
+    @mcp.tool
+    async def get_data_quality() -> dict[str, Any]:
+        """Per source: cache age against its TTL, and why a skipped source is missing."""
+        return compose_data_quality(built, cache_store, settings, skipped)
 
     @mcp.tool
     async def refresh_cache(
