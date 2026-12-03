@@ -381,16 +381,20 @@ def test_goal_progress_counts_only_the_declared_workout_types(tmp_path):
 
 
 def test_goal_progress_takes_workout_types_from_programs_not_the_summary_block(tmp_path):
-    """`/summary` carries name, phase and sessions_per_week only: the types live on /programs."""
+    """/summary carries name, phase and sessions_per_week only: the types live on /programs."""
     context = dict(BLANK_CONTEXT)
     context["program"] = {"name": "Weight lifting", "phase": "base", "sessions_per_week": 3}
     sources = sources_with_context(tmp_path, context=context, routes={"programs": [PROGRAM]})
     calls: list[list[str] | None] = []
 
+    async def must_not_read_summary():
+        raise AssertionError("workout types must come from /programs")
+
     async def count(start, end, types=None):
         calls.append(types)
         return 26, False
 
+    sources["records"].summary = must_not_read_summary  # type: ignore[method-assign]
     sources["openwearables"].workout_count = count  # type: ignore[method-assign]
     out = run(compose_goal_progress(sources, "2026-11-01", "2026-11-30", "workouts"))
     assert out["counted_types"] == ["strength_training"]
@@ -403,8 +407,11 @@ def test_goal_progress_takes_workout_types_from_programs_not_the_summary_block(t
 
 
 def test_goal_progress_says_a_programme_without_types_counts_every_type(tmp_path):
+    """The summary's own programme types are ignored: the list comes from /programs."""
+    context = dict(BLANK_CONTEXT)
+    context["program"] = {"name": "Weight lifting", "phase": "base", "sessions_per_week": 3}
     program = {**PROGRAM, "workout_types": []}
-    sources = sources_with_context(tmp_path, routes={"programs": [program]})
+    sources = sources_with_context(tmp_path, context=context, routes={"programs": [program]})
     sources["openwearables"].workout_count = async_return((10, False))  # type: ignore[method-assign]
     out = run(compose_goal_progress(sources, "2026-11-01", "2026-11-30", "workouts"))
     assert "counted_types" not in out
@@ -557,6 +564,19 @@ def test_goal_progress_finds_the_active_goal_on_a_later_goals_page(tmp_path):
     assert "error" not in out
     assert out["target"] == 20
     assert out["progress_pct"] == 50.0
+
+
+def test_goal_progress_refuses_to_pick_a_target_from_a_short_goals_read(tmp_path):
+    def endless_goals(request):
+        offset = int(request.url.params.get("offset", 0))
+        row = {"id": offset + 1, "metric": "body_weight", "status": "paused"}
+        return {"items": [row], "count": 10_000, "has_more": True}
+
+    sources = sources_with_context(tmp_path, routes={"goals": endless_goals})
+    out = run(compose_goal_progress(sources, "2026-11-01", "2026-11-30", "weight"))
+    assert "page ceiling" in out["error"]
+    assert out["fetch_truncated"] == {"goals": True}
+    assert out["source"] == "records"
 
 
 def test_readiness_shows_inputs_and_prior_day_volume(tmp_path):

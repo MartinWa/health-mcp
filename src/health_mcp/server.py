@@ -364,7 +364,17 @@ async def compose_goal_progress(
                 "missing": ["records"],
             }
         else:
-            goals = await records_source.goals()
+            goals, goals_more = await records_source.goals()
+            if goals_more:
+                return {
+                    "error": (
+                        "the goals read hit the page ceiling, so the active target is not "
+                        "known; no progress is produced"
+                    ),
+                    "source": "records",
+                    "fetch_truncated": {"goals": True},
+                    "period": {"start": start_date, "end": end_date},
+                }
             goal = _pick_goal(goals, metric)
             if goal is not None and goal.get("target") is not None:
                 resolved = float(goal["target"])
@@ -406,7 +416,7 @@ async def compose_goal_progress(
     programme_state = "missing"
     if metric != "weight" and records_source is not None:
         try:
-            program = _current_program(await records_source.programs())
+            programs, programs_more = await records_source.programs()
         except Exception as exc:
             programme_state = "failed"
             warnings.append(
@@ -414,11 +424,19 @@ async def compose_goal_progress(
                 "type counts against this target"
             )
         else:
-            declared = program.get("workout_types") if isinstance(program, dict) else None
-            if isinstance(program, dict):
-                programme_state = "read"
-            if isinstance(declared, list) and declared:
-                counted_types = [str(item) for item in declared]
+            if programs_more:
+                programme_state = "truncated"
+                warnings.append(
+                    "the health-info programme list was cut short by the page ceiling, so "
+                    "every workout type counts against this target"
+                )
+            else:
+                program = _current_program(programs)
+                declared = program.get("workout_types") if isinstance(program, dict) else None
+                if isinstance(program, dict):
+                    programme_state = "read"
+                if isinstance(declared, list) and declared:
+                    counted_types = [str(item) for item in declared]
     try:
         if metric == "weight":
             points, truncated = await openwearables.weight_points(start_date, end_date)

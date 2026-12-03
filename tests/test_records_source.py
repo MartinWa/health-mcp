@@ -366,6 +366,44 @@ def test_timeline_filters_vaccinations_on_the_local_day(tmp_path):
     assert list(out["days"]) == ["2026-11-02"]
 
 
+def test_timeline_reports_a_short_medication_read_on_the_dose_rows(tmp_path):
+    def endless_medications(request):
+        return {"items": MEDICATIONS, "count": 5000, "has_more": True}
+
+    routes = {
+        "doses": [{"medication_id": 7, "status": "taken", "at": "2026-11-02T08:00:00Z"}],
+        "medications": endless_medications,
+        "symptoms": [],
+        "notes": [],
+        "events": [],
+        "appointments": [],
+        "vaccinations": [],
+    }
+    source = local_zone_source(tmp_path, routes)
+    out = run(source.get_health_timeline("2026-11-01", "2026-11-30"))
+    assert out["fetch_truncated"] == {"doses": True}
+
+
+def test_timeline_orders_by_parsed_time_before_applying_the_limit(tmp_path):
+    """The newer stamp is a fractional second, which sorts before `Z` as text."""
+    routes = {
+        "doses": [
+            {"medication_id": 7, "status": "taken", "at": "2026-11-02T12:00:00Z"},
+            {"medication_id": 7, "status": "taken", "at": "2026-11-02T12:00:00.500Z"},
+        ],
+        "medications": MEDICATIONS,
+        "symptoms": [],
+        "notes": [],
+        "events": [],
+        "appointments": [],
+        "vaccinations": [],
+    }
+    source = local_zone_source(tmp_path, routes)
+    out = run(source.get_health_timeline("2026-11-01", "2026-11-30", limit=1))
+    shown = out["days"]["2026-11-02"]
+    assert [row["at"] for row in shown] == ["2026-11-02T12:00:00.500Z"]
+
+
 def test_a_long_window_is_read_in_one_request_at_the_upstream_page_size(tmp_path):
     seen: list[tuple[str, str, str]] = []
 
@@ -411,9 +449,22 @@ def test_goals_read_a_goal_that_is_only_on_a_later_page(tmp_path):
         "status": "active",
     }
     source = records_source(tmp_path, {"goals": paged(inactive + [active], 60)})
-    goals = run(source.goals())
+    goals, truncated = run(source.goals())
+    assert truncated is False
     assert len(goals) == 61
     assert [goal for goal in goals if goal["status"] == "active"] == [active]
+
+
+def test_goals_report_a_read_that_stopped_before_the_end(tmp_path):
+    def endless(request):
+        offset = int(request.url.params.get("offset", 0))
+        row = {"id": offset + 1, "metric": "body_weight", "status": "paused"}
+        return {"items": [row], "count": 10_000, "has_more": True}
+
+    source = records_source(tmp_path, {"goals": endless})
+    goals, truncated = run(source.goals())
+    assert truncated is True
+    assert len(goals) < 10_000
 
 
 def test_two_upstreams_sharing_a_cache_directory_do_not_share_a_cached_payload(tmp_path):

@@ -157,15 +157,13 @@ class RecordsSource:
         """The one-call context bundle: person, goals, programme, constraints, gaps."""
         return await self._get("summary")
 
-    async def goals(self) -> list[dict[str, Any]]:
+    async def goals(self) -> tuple[list[dict[str, Any]], bool]:
         """Every goal, inactive ones included: upstream pages this list and sorts by id."""
-        items, _truncated = await self._client.pages("goals", {})
-        return items
+        return await self._client.pages("goals", {})
 
-    async def programs(self) -> list[dict[str, Any]]:
+    async def programs(self) -> tuple[list[dict[str, Any]], bool]:
         """Every training block; `/summary` carries the current one without its workout types."""
-        items, _truncated = await self._client.pages("programs", {})
-        return items
+        return await self._client.pages("programs", {})
 
     # -- logs -------------------------------------------------------------
     async def adherence(self, start: str, end: str) -> dict[str, Any]:
@@ -243,7 +241,10 @@ class RecordsSource:
         try:
             doses, dose_more = await self.doses(start_date, end_date)
             symptoms, symptom_more = await self.symptoms(start_date, end_date)
-            names, names_more = await self.medications()
+            names: dict[int, str] = {}
+            names_more = False
+            if doses:
+                names, names_more = await self.medications()
             adherence = await self.adherence(start_date, end_date)
         except Exception as exc:
             return self._error(exc)
@@ -346,8 +347,11 @@ class RecordsSource:
         fetched: dict[str, tuple[list[dict[str, Any]], bool]] = {}
         try:
             doses, doses_more = await self.doses(start_date, end_date)
-            names, _names_more = await self.medications()
-            fetched["doses"] = (_named(doses, names), doses_more)
+            names: dict[int, str] = {}
+            names_more = False
+            if doses:
+                names, names_more = await self.medications()
+            fetched["doses"] = (_named(doses, names), doses_more or names_more)
             fetched["symptoms"] = await self.symptoms(start_date, end_date)
             fetched["notes"] = await self.notes(start_date, end_date)
             fetched["events"] = await self.events(start_date, end_date)
@@ -378,7 +382,7 @@ class RecordsSource:
                         "detail": _detail(entity, item),
                     }
                 )
-        rows.sort(key=lambda row: str(row.get("at") or ""), reverse=True)
+        rows = _newest_first(rows)
         truncated = len(rows) > cap
         shown = rows[:cap]
         days: dict[str, list[dict[str, Any]]] = {}
@@ -408,6 +412,29 @@ def _substance(row: dict[str, Any], names: dict[int, str]) -> str | None:
 def _named(doses: list[dict[str, Any]], names: dict[int, str]) -> list[dict[str, Any]]:
     """Dose rows carrying the substance of the medication course they reference."""
     return [{**dose, "substance": _substance(dose, names)} for dose in doses]
+
+
+def _newest_first(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Newest first by parsed instant: an offset or a fractional second sorts wrong as text.
+
+    A row whose stamp cannot be parsed keeps its place at the end rather than
+    competing with the ones that can.
+    """
+    stamps = pd.to_datetime(
+        pd.Series([str(row.get("at") or row.get("date") or "") for row in rows], dtype="string"),
+        format="ISO8601",
+        utc=True,
+        errors="coerce",
+    )
+    dated: list[tuple[Any, int, dict[str, Any]]] = []
+    undated: list[dict[str, Any]] = []
+    for index, (row, stamp) in enumerate(zip(rows, stamps, strict=True)):
+        if pd.isna(stamp):
+            undated.append(row)
+        else:
+            dated.append((stamp, index, row))
+    dated.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [row for _stamp, _index, row in dated] + undated
 
 
 def _local_days(rows: list[dict[str, Any]], tz: str) -> list[str]:
