@@ -475,9 +475,15 @@ def test_two_upstreams_sharing_a_cache_directory_do_not_share_a_cached_payload(t
         base_url="https://records.example.com",
         token="other-token",
     )
+    other_url = records_source(
+        tmp_path, {"adherence": {"expected": 27}}, base_url="https://records.example.com"
+    )
+    other_token = records_source(tmp_path, {"adherence": {"expected": 11}}, token="other-token")
     same_upstream = records_source(tmp_path, {"adherence": {"expected": 99}})
     assert run(first.adherence("2026-11-01", "2026-11-30"))["expected"] == 3
     assert run(second.adherence("2026-11-01", "2026-11-30"))["expected"] == 9
+    assert run(other_url.adherence("2026-11-01", "2026-11-30"))["expected"] == 27
+    assert run(other_token.adherence("2026-11-01", "2026-11-30"))["expected"] == 11
     assert run(same_upstream.adherence("2026-11-01", "2026-11-30"))["expected"] == 3
 
 
