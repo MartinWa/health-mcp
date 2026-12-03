@@ -706,8 +706,8 @@ def compose_data_quality(
         "today": today_local(settings.tz),
         "timezone": settings.tz,
         "note": (
-            "cache_entries counts the cached queries this source holds; each is keyed by its "
-            "window, so a different range refetches even when the newest entry is fresh"
+            "newest_entry_age_hours describes the newest entry this source has cached, which is "
+            "not the age of the entry a particular query will read"
         ),
         "sources": per_source,
     }

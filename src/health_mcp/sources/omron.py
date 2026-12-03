@@ -35,7 +35,8 @@ CACHE_NAMESPACE = "omron"
 
 CLAMP_NOTE = (
     "the upstream caps a request at 1830 days of elapsed time and this window crosses a clock "
-    "change, so the last hour of the final local day is not requested"
+    "change, so the request stops at window_clamped.until instead of the last instant of the "
+    "final local day"
 )
 
 EXPOSURE: dict[str, frozenset[str]] = {
@@ -235,7 +236,7 @@ class OmronSource:
             return self._error(exc)
         out = A.blood_pressure(panels, self.tz, start_date, end_date)
         if clamped:
-            out["window_clamped"] = True
+            out["window_clamped"] = {"until": window["until"]}
             out["warning"] = CLAMP_NOTE
         out["source"] = self.NAME
         out["sources_used"] = [self.NAME]
@@ -272,7 +273,7 @@ class OmronSource:
             max_points=max_points or self.settings.default_max_points,
         )
         if clamped:
-            out["window_clamped"] = True
+            out["window_clamped"] = {"until": window["until"]}
             out["warning"] = CLAMP_NOTE
         out["source"] = self.NAME
         out["sources_used"] = [self.NAME]

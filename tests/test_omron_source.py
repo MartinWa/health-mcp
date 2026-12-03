@@ -127,14 +127,25 @@ def test_a_panel_with_neither_pressure_is_not_a_reading(tmp_path):
     assert "no systolic and diastolic components" in out["note"]
 
 
-def test_a_full_window_that_crosses_a_clock_change_is_trimmed_to_the_cap(tmp_path):
+def test_a_full_window_that_crosses_a_clock_change_reports_the_cutoff(tmp_path):
     calls: list = []
     source = omron_source(tmp_path, {"metrics": registry(), "measurements": []}, calls=calls)
     out = run(source.get_blood_pressure("2024-10-25", "2029-10-28"))
     query = dict(calls[0].params)
     assert query["until"] == "2029-10-28T22:59:59.999999+01:00"
-    assert out["window_clamped"] is True
-    assert "last hour of the final local day" in out["warning"]
+    assert out["window_clamped"] == {"until": query["until"]}
+    assert "window_clamped.until" in out["warning"]
+
+
+def test_a_two_hour_clock_change_reports_the_two_hours_it_lost(tmp_path):
+    calls: list = []
+    settings = omron_settings(tmp_path, tz="Antarctica/Troll")
+    source = omron_source(
+        tmp_path, {"metrics": registry(), "measurements": []}, calls=calls, settings=settings
+    )
+    out = run(source.get_blood_pressure("2024-10-25", "2029-10-28"))
+    assert dict(calls[0].params)["until"] == "2029-10-28T21:59:59.999999+00:00"
+    assert out["window_clamped"] == {"until": "2029-10-28T21:59:59.999999+00:00"}
 
 
 def test_a_window_inside_the_cap_is_not_trimmed(tmp_path):

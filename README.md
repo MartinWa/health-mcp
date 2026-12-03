@@ -164,14 +164,13 @@ values are averaged, `partial_readings` counts those, and a panel with neither i
 not a reading at all. A window with no readings says `no readings in this range`
 and carries no averages instead of a row of zeros. Upstream caps a request at
 1830 days of *elapsed* time, so a maximal window that crosses a clock change is
-trimmed by that hour and answers `window_clamped: true` with a `warning` naming
-what fell outside the request. `get_body_composition` reports the nine
-unambiguous body
-metrics the upstream registry lists, and says why `fat_mass`,
-`average_weight_reported` and `average_fat_mass` are skipped: that export's own
-labels are wrong about what those columns hold. A break of more than 45 days
-splits a metric into `parts`, each with its own first, last, change and weekly
-rate, so nothing is compared across the break and nothing is averaged.
+trimmed to the cap: `window_clamped.until` reports the instant the request really
+stops, and a `warning` says the final local day was cut. `get_body_composition`
+reports the nine unambiguous body metrics the upstream registry lists, and says
+why `fat_mass`, `average_weight_reported` and `average_fat_mass` are skipped:
+that export's own labels are wrong about what those columns hold. A break of more
+than 45 days splits a metric into `parts`, each with its own first, last, change
+and weekly rate, so nothing is compared across the break and nothing is averaged.
 
 The coaching tools (Tier C/D) are stateless wrappers over the same data and say
 what they compute: `get_body` splits latest values from averaged vitals and says

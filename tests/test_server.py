@@ -392,7 +392,7 @@ def test_data_quality_reports_the_cache_and_names_a_skipped_source(tmp_path):
         "skip_reason": "RECORDS_API_URL and RECORDS_API_TOKEN must both be set",
     }
     assert out["timezone"] == "Europe/Berlin"
-    assert "keyed by its window" in out["note"]
+    assert "not the age of the entry a particular query will read" in out["note"]
 
 
 def test_data_quality_counts_the_entries_and_ages_the_newest(tmp_path):
