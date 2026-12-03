@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 
 import pytest
-from helpers import make_settings, records_source
+from helpers import make_settings, paged, records_source
 
 from health_mcp.sibling import MAX_PAGE_SIZE
 from health_mcp.sources import records as records_module
@@ -13,6 +13,10 @@ from health_mcp.sources import records as records_module
 
 def run(coro):
     return asyncio.run(coro)
+
+
+# A dose row names its course by id; the substance lives on the medication row.
+MEDICATIONS = [{"id": 7, "substance": "example-med"}]
 
 
 def local_zone_source(tmp_path, routes, tz="Europe/Berlin"):
@@ -163,11 +167,12 @@ def test_timeline_merges_entities_and_counts_each(tmp_path):
         {
             "doses": [
                 {
-                    "substance": "example-med",
+                    "medication_id": 7,
                     "status": "taken",
                     "at": "2026-11-02T08:00:00+01:00",
                 }
             ],
+            "medications": MEDICATIONS,
             "symptoms": [
                 {
                     "name": "headache",
@@ -215,9 +220,10 @@ def test_medicine_logs_counts_only_taken_doses(tmp_path):
         tmp_path,
         {
             "doses": [
-                {"substance": "example-med", "status": "taken", "at": "2026-11-01T08:00:00Z"},
-                {"substance": "example-med", "status": "skipped", "at": "2026-11-02T08:00:00Z"},
+                {"medication_id": 7, "status": "taken", "at": "2026-11-01T08:00:00Z"},
+                {"medication_id": 7, "status": "skipped", "at": "2026-11-02T08:00:00Z"},
             ],
+            "medications": MEDICATIONS,
             "symptoms": [],
             "adherence": {
                 "expected": 2,
@@ -235,12 +241,51 @@ def test_medicine_logs_counts_only_taken_doses(tmp_path):
     assert out["symptoms"] == []
 
 
+def test_medicine_logs_resolve_each_dose_through_its_medication_row(tmp_path):
+    """A dose carries only `medication_id`, and an ended course still owns its doses."""
+    source = records_source(
+        tmp_path,
+        {
+            "doses": [
+                {"medication_id": 7, "status": "taken", "at": "2026-11-01T08:00:00Z"},
+                {"medication_id": 8, "status": "taken", "at": "2026-11-01T09:00:00Z"},
+                {"medication_id": 8, "status": "skipped", "at": "2026-11-02T09:00:00Z"},
+            ],
+            "medications": [
+                {"id": 7, "kind": "medication", "substance": "example-med", "stopped": None},
+                {
+                    "id": 8,
+                    "kind": "supplement",
+                    "substance": "example-supplement",
+                    "stopped": "2026-10-15",
+                },
+            ],
+            "symptoms": [],
+            "adherence": {
+                "expected": 3,
+                "taken": 2,
+                "skipped": 1,
+                "unlogged": 0,
+                "coverage": 1.0,
+            },
+        },
+    )
+    out = run(source.get_medicine_logs("2026-11-01", "2026-11-30"))
+    assert out["by_substance"]["example-med"] == {"logged": 1, "taken": 1, "skipped": 0}
+    assert out["by_substance"]["example-supplement"] == {"logged": 2, "taken": 1, "skipped": 1}
+    assert "unknown" not in out["by_substance"]
+    assert out["truncated"] == {"doses": False, "symptoms": False, "medications": False}
+
+
 def test_dose_rows_land_on_the_local_day(tmp_path):
     # 23:30Z is the next day in a zone east of UTC, which is what the impact
     # analysis compares against.
     source = local_zone_source(
         tmp_path,
-        {"doses": [{"substance": "example-med", "status": "taken", "at": "2026-11-01T23:30:00Z"}]},
+        {
+            "doses": [{"medication_id": 7, "status": "taken", "at": "2026-11-01T23:30:00Z"}],
+            "medications": MEDICATIONS,
+        },
     )
     rows, truncated = run(source.dose_rows("2026-11-01", "2026-11-03"))
     assert rows == [
@@ -255,15 +300,29 @@ def test_dose_rows_land_on_the_local_day(tmp_path):
     assert truncated is False
 
 
+def test_dose_rows_take_the_substance_from_the_medication_row(tmp_path):
+    source = local_zone_source(
+        tmp_path,
+        {
+            "doses": [{"medication_id": 7, "status": "taken", "at": "2026-11-01T08:00:00Z"}],
+            "medications": [{"id": 7, "substance": "example-med"}],
+        },
+    )
+    rows, truncated = run(source.dose_rows("2026-11-01", "2026-11-03"))
+    assert [row["substance"] for row in rows] == ["example-med"]
+    assert truncated is False
+
+
 def test_dose_rows_keep_a_date_only_dose_in_a_zone_west_of_utc(tmp_path):
     # A timestamp in the same batch must not drag a date-only dose back a day.
     source = local_zone_source(
         tmp_path,
         {
             "doses": [
-                {"substance": "example-med", "status": "taken", "at": "2026-11-02"},
-                {"substance": "example-med", "status": "taken", "at": "2026-11-03T02:00:00Z"},
-            ]
+                {"medication_id": 7, "status": "taken", "at": "2026-11-02"},
+                {"medication_id": 7, "status": "taken", "at": "2026-11-03T02:00:00Z"},
+            ],
+            "medications": MEDICATIONS,
         },
         tz="America/New_York",
     )
@@ -273,7 +332,8 @@ def test_dose_rows_keep_a_date_only_dose_in_a_zone_west_of_utc(tmp_path):
 
 def test_timeline_puts_a_late_utc_dose_on_the_same_day_as_dose_rows(tmp_path):
     routes = {
-        "doses": [{"substance": "example-med", "status": "taken", "at": "2026-11-01T23:30:00Z"}],
+        "doses": [{"medication_id": 7, "status": "taken", "at": "2026-11-01T23:30:00Z"}],
+        "medications": MEDICATIONS,
         "symptoms": [],
         "notes": [],
         "events": [],
@@ -290,6 +350,7 @@ def test_timeline_puts_a_late_utc_dose_on_the_same_day_as_dose_rows(tmp_path):
 def test_timeline_filters_vaccinations_on_the_local_day(tmp_path):
     routes = {
         "doses": [],
+        "medications": [],
         "symptoms": [],
         "notes": [],
         "events": [],
@@ -328,6 +389,47 @@ def test_the_context_bundle_is_returned_flat_for_composites(tmp_path):
     assert payload["registry_version"] == 1
 
 
+def test_goals_read_a_goal_that_is_only_on_a_later_page(tmp_path):
+    """Upstream pages goals by limit/offset, sorted by id, and keeps inactive goals."""
+    inactive = [
+        {
+            "id": index,
+            "metric": "workout_sessions",
+            "direction": "increase",
+            "target": 99,
+            "priority": 1,
+            "status": "paused",
+        }
+        for index in range(1, 61)
+    ]
+    active = {
+        "id": 99,
+        "metric": "workout_sessions",
+        "direction": "increase",
+        "target": 20,
+        "priority": 1,
+        "status": "active",
+    }
+    source = records_source(tmp_path, {"goals": paged(inactive + [active], 60)})
+    goals = run(source.goals())
+    assert len(goals) == 61
+    assert [goal for goal in goals if goal["status"] == "active"] == [active]
+
+
+def test_two_upstreams_sharing_a_cache_directory_do_not_share_a_cached_payload(tmp_path):
+    first = records_source(tmp_path, {"adherence": {"expected": 3}})
+    second = records_source(
+        tmp_path,
+        {"adherence": {"expected": 9}},
+        base_url="https://records.example.com",
+        token="other-token",
+    )
+    same_upstream = records_source(tmp_path, {"adherence": {"expected": 99}})
+    assert run(first.adherence("2026-11-01", "2026-11-30"))["expected"] == 3
+    assert run(second.adherence("2026-11-01", "2026-11-30"))["expected"] == 9
+    assert run(same_upstream.adherence("2026-11-01", "2026-11-30"))["expected"] == 3
+
+
 def test_an_unconfigured_source_does_not_construct_a_client(tmp_path):
     settings = make_settings(tmp_path)
     from health_mcp.store import CacheStore
@@ -353,9 +455,30 @@ def test_last_collected_at_covers_every_row_read_not_just_the_capped_slice(tmp_p
     assert out["last_collected_at"] == "2026-05-08T00:00:00Z"
 
 
+def test_last_collected_at_reads_a_fractional_second_stamp_beside_a_whole_second_one(tmp_path):
+    rows = [
+        {
+            "panel": "metabolic",
+            "analyte": "HbA1c",
+            "value": 5.2,
+            "collected_at": "2026-10-01T08:00:00+02:00",
+        },
+        {
+            "panel": "lipids",
+            "analyte": "LDL cholesterol",
+            "value": 3.1,
+            "collected_at": "2026-10-01T08:00:00.500+02:00",
+        },
+    ]
+    source = records_source(tmp_path, {"labs": rows})
+    out = run(source.get_labs())
+    assert out["last_collected_at"] == "2026-10-01T08:00:00.500+02:00"
+
+
 def test_an_unparseable_date_is_dropped_rather_than_bucketed_as_nat(tmp_path):
     routes = {
-        "doses": [{"substance": "example-med", "status": "taken", "at": "2026-02-30"}],
+        "doses": [{"medication_id": 7, "status": "taken", "at": "2026-02-30"}],
+        "medications": MEDICATIONS,
         "symptoms": [],
         "notes": [],
         "events": [],
@@ -372,7 +495,10 @@ def test_an_unparseable_date_is_dropped_rather_than_bucketed_as_nat(tmp_path):
 def test_a_dose_with_no_usable_day_is_not_reported_as_an_exposure(tmp_path):
     source = local_zone_source(
         tmp_path,
-        {"doses": [{"substance": "example-med", "status": "taken", "at": "2026-02-30"}]},
+        {
+            "doses": [{"medication_id": 7, "status": "taken", "at": "2026-02-30"}],
+            "medications": MEDICATIONS,
+        },
     )
     rows, truncated = run(source.dose_rows("2026-02-01", "2026-03-01"))
     assert rows == []

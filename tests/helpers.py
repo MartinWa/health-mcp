@@ -182,14 +182,31 @@ def records_settings(tmp_path: Any, **overrides: Any) -> Settings:
     )
 
 
-def records_client(handler: Any) -> SiblingClient:
+def records_client(
+    handler: Any, *, base_url: str = "https://records.test", token: str = "records-token"
+) -> SiblingClient:
     return SiblingClient(
         "records",
-        "https://records.test",
-        "records-token",
+        base_url,
+        token,
         transport=httpx.MockTransport(handler),
         backoff=0,
     )
+
+
+def paged(rows: list[dict[str, Any]], page_size: int):
+    """A route that pages like the real collections: limit/offset plus count/has_more.
+
+    A request that names no `limit` gets `page_size`, as the upstream default does.
+    """
+
+    def handler(request: httpx.Request) -> dict[str, Any]:
+        offset = int(request.url.params.get("offset", 0))
+        limit = min(int(request.url.params.get("limit", page_size)), page_size)
+        page = rows[offset : offset + limit]
+        return {"items": page, "count": len(rows), "has_more": offset + len(page) < len(rows)}
+
+    return handler
 
 
 def records_source(
@@ -197,11 +214,14 @@ def records_source(
     routes: dict[str, Any],
     *,
     settings: Settings | None = None,
+    base_url: str = "https://records.test",
+    token: str = "records-token",
 ) -> RecordsSource:
     """A RecordsSource whose HTTP layer answers from `routes` (path suffix -> body).
 
     A route value is either a dict merged into the envelope, a list (become the
     `items` page), or a callable taking the request. Unknown paths are 404.
+    `base_url` and `token` select the upstream the client reads from.
     """
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -226,5 +246,5 @@ def records_source(
     return RecordsSource(
         resolved,
         CacheStore(tmp_path / "cache", {"records": resolved.records_cache_ttl_hours}),
-        client=records_client(handler),
+        client=records_client(handler, base_url=base_url, token=token),
     )

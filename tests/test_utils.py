@@ -58,6 +58,20 @@ def test_to_local_dates_maps_an_unparseable_value_to_nat():
     assert pd.isna(local.iloc[1]) and pd.isna(local.iloc[2])
 
 
+def test_a_fractional_second_stamp_beside_a_whole_second_one_keeps_its_day():
+    """One format for the whole column: a fractional stamp must not blank the batch."""
+    values = pd.Series(
+        [
+            "2026-01-30T23:30:00Z",
+            "2026-01-30T23:30:00.500Z",
+            "2026-01-31T23:59:59.250Z",
+        ]
+    )
+    local = to_local_dates(values, "Europe/Berlin")
+    assert not local.isna().any()
+    assert [str(value)[:10] for value in local] == ["2026-01-31", "2026-01-31", "2026-02-01"]
+
+
 def test_filter_range_keeps_a_record_after_midnight_on_the_end_date():
     frame = pd.DataFrame(
         {

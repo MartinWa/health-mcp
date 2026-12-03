@@ -76,7 +76,9 @@ def to_local_dates(values: Any, tz: str | None = None) -> pd.Series:
         out = out.where(~as_date, dates.dt.normalize())
     as_stamp: Any = ~as_date
     if bool(as_stamp.any()):
-        stamps: Any = pd.to_datetime(text.where(as_stamp), utc=True, errors="coerce")
+        stamps: Any = pd.to_datetime(
+            text.where(as_stamp), format="ISO8601", utc=True, errors="coerce"
+        )
         converted: Any = stamps.dt.tz_convert(tzinfo(tz)).dt.tz_localize(None).dt.normalize()
         out = out.where(~as_stamp, converted)
     return out

@@ -80,12 +80,22 @@ class RecordsSource:
             "cache_empty": age is None,
         }
 
-    @staticmethod
-    def _key(path: str, params: dict[str, Any]) -> str:
+    def _key(self, path: str, params: dict[str, Any]) -> str:
+        """A cache file name scoped to the upstream and the credential that answered.
+
+        Two deployments sharing a cache directory would otherwise read each other's
+        payloads: the path and the window alone do not identify the account.
+        """
         clean = {k: v for k, v in params.items() if v is not None}
-        digest = hashlib.sha256(
-            (path + json.dumps(clean, sort_keys=True, default=str)).encode("utf-8")
-        ).hexdigest()[:16]
+        material = "\x00".join(
+            (
+                self._client.base_url,
+                self._client.credential_fingerprint,
+                path,
+                json.dumps(clean, sort_keys=True, default=str),
+            )
+        )
+        digest = hashlib.sha256(material.encode("utf-8")).hexdigest()[:16]
         slug = path.replace("/", "-")[:48] or "payload"
         return f"{slug}-{digest}"
 
@@ -148,13 +158,29 @@ class RecordsSource:
         return await self._get("summary")
 
     async def goals(self) -> list[dict[str, Any]]:
-        payload = await self._get("goals")
-        items = payload.get("items")
-        return [row for row in items if isinstance(row, dict)] if isinstance(items, list) else []
+        """Every goal, inactive ones included: upstream pages this list and sorts by id."""
+        items, _truncated = await self._client.pages("goals", {})
+        return items
+
+    async def programs(self) -> list[dict[str, Any]]:
+        """Every training block; `/summary` carries the current one without its workout types."""
+        items, _truncated = await self._client.pages("programs", {})
+        return items
 
     # -- logs -------------------------------------------------------------
     async def adherence(self, start: str, end: str) -> dict[str, Any]:
         return await self._get("adherence", {"start": start, "end": end})
+
+    async def medications(self) -> tuple[dict[int, str], bool]:
+        """Medication id to substance: a dose row names its course by id only."""
+        rows, truncated = await self._client.pages("medications", {})
+        names: dict[int, str] = {}
+        for row in rows:
+            identifier = row.get("id")
+            substance = row.get("substance")
+            if isinstance(identifier, int) and isinstance(substance, str) and substance.strip():
+                names[identifier] = substance
+        return names, truncated
 
     async def doses(self, start: str, end: str) -> tuple[list[dict[str, Any]], bool]:
         return await self._collect("doses", start, end)
@@ -189,10 +215,14 @@ class RecordsSource:
             if str(dose.get("status") or "") != "taken" or not stamp:
                 continue
             taken.append((dose, stamp))
+        names: dict[int, str] = {}
+        names_truncated = False
+        if taken:
+            names, names_truncated = await self.medications()
         days = _local_days([{"at": stamp} for _dose, stamp in taken], self.tz)
         rows: list[dict[str, Any]] = [
             {
-                "substance": dose.get("substance"),
+                "substance": _substance(dose, names),
                 "kind": "medication",
                 "date": day,
                 "end_date": day,
@@ -201,7 +231,7 @@ class RecordsSource:
             for (dose, _stamp), day in zip(taken, days, strict=True)
             if day
         ]
-        return rows, truncated
+        return rows, truncated or names_truncated
 
     # -- tools ------------------------------------------------------------
     async def get_medicine_logs(self, start_date: DateStr, end_date: DateStr) -> dict[str, Any]:
@@ -213,11 +243,12 @@ class RecordsSource:
         try:
             doses, dose_more = await self.doses(start_date, end_date)
             symptoms, symptom_more = await self.symptoms(start_date, end_date)
+            names, names_more = await self.medications()
             adherence = await self.adherence(start_date, end_date)
         except Exception as exc:
             return self._error(exc)
         by_substance: dict[str, dict[str, Any]] = {}
-        for dose in doses:
+        for dose in _named(doses, names):
             name = str(dose.get("substance") or "unknown")
             entry = by_substance.setdefault(name, {"logged": 0, "taken": 0, "skipped": 0})
             entry["logged"] += 1
@@ -244,7 +275,11 @@ class RecordsSource:
                 }
                 for row in symptoms
             ],
-            "truncated": {"doses": dose_more, "symptoms": symptom_more},
+            "truncated": {
+                "doses": dose_more,
+                "symptoms": symptom_more,
+                "medications": names_more,
+            },
         }
 
     async def get_labs(
@@ -267,6 +302,7 @@ class RecordsSource:
                 [str(row.get("collected_at") or "") for row in rows],
                 dtype="string",
             ),
+            format="ISO8601",
             utc=True,
             errors="coerce",
         )
@@ -309,7 +345,9 @@ class RecordsSource:
         cap = page_count(limit, self.settings.default_page_limit)
         fetched: dict[str, tuple[list[dict[str, Any]], bool]] = {}
         try:
-            fetched["doses"] = await self.doses(start_date, end_date)
+            doses, doses_more = await self.doses(start_date, end_date)
+            names, _names_more = await self.medications()
+            fetched["doses"] = (_named(doses, names), doses_more)
             fetched["symptoms"] = await self.symptoms(start_date, end_date)
             fetched["notes"] = await self.notes(start_date, end_date)
             fetched["events"] = await self.events(start_date, end_date)
@@ -359,6 +397,17 @@ class RecordsSource:
 
     def tools(self) -> list[Any]:
         return [self.get_medicine_logs, self.get_labs, self.get_health_timeline]
+
+
+def _substance(row: dict[str, Any], names: dict[int, str]) -> str | None:
+    """The substance of the course a row references, or None when it is not known."""
+    identifier: Any = row.get("medication_id")
+    return names.get(identifier)
+
+
+def _named(doses: list[dict[str, Any]], names: dict[int, str]) -> list[dict[str, Any]]:
+    """Dose rows carrying the substance of the medication course they reference."""
+    return [{**dose, "substance": _substance(dose, names)} for dose in doses]
 
 
 def _local_days(rows: list[dict[str, Any]], tz: str) -> list[str]:

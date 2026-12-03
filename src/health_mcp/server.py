@@ -292,6 +292,19 @@ async def compose_medication_adherence(
     return out
 
 
+def _program_rank(program: dict[str, Any]) -> tuple[str, str, int]:
+    """Order training blocks the way `/summary` picks the current one: newest wins."""
+    try:
+        identifier = int(program.get("id") or 0)
+    except (TypeError, ValueError):
+        identifier = 0
+    return (str(program.get("started") or ""), str(program.get("created_at") or ""), identifier)
+
+
+def _current_program(programs: list[dict[str, Any]]) -> dict[str, Any] | None:
+    return max(programs, key=_program_rank) if programs else None
+
+
 def _priority_rank(goal: dict[str, Any]) -> tuple[int, int]:
     """A goal with an unreadable priority sorts last; `sort` keeps upstream order among equals."""
     try:
@@ -393,7 +406,7 @@ async def compose_goal_progress(
     programme_state = "missing"
     if metric != "weight" and records_source is not None:
         try:
-            block = _summary_block(await records_source.summary())
+            program = _current_program(await records_source.programs())
         except Exception as exc:
             programme_state = "failed"
             warnings.append(
@@ -401,10 +414,10 @@ async def compose_goal_progress(
                 "type counts against this target"
             )
         else:
-            programme_state = "read"
-            program = block.get("program")
             declared = program.get("workout_types") if isinstance(program, dict) else None
-            if isinstance(declared, list):
+            if isinstance(program, dict):
+                programme_state = "read"
+            if isinstance(declared, list) and declared:
                 counted_types = [str(item) for item in declared]
     try:
         if metric == "weight":

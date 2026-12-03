@@ -14,6 +14,7 @@ of the upstream API — `health-info` accepts writes from the same token.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 from typing import Any
 
@@ -91,6 +92,7 @@ class SiblingClient:
             raise SiblingAuthError(f"{name} token is not configured")
         self.name = name
         self.base_url = base_url.rstrip("/")
+        self.credential_fingerprint = hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
         self.timeout = timeout
         self.deadline = deadline
         self.max_retries = max_retries
