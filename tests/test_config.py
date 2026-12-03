@@ -13,8 +13,8 @@ def test_settings_construct_without_any_source_credentials(tmp_path):
     assert settings.strong_api_url is None
     assert settings.source_allowlist() is None
     assert settings.bearer_digests() == {}
-    assert settings.profile_path.name == "profile.yaml"
-    assert settings.events_csv_path.name == "events.csv"
+    assert settings.records_api_url is None
+    assert settings.records_cache_ttl_hours == 1
 
 
 def test_mcp_path_must_be_a_path_and_not_healthz(tmp_path):

@@ -19,6 +19,8 @@ from typing import Annotated, Any, ClassVar, Protocol, runtime_checkable
 
 from pydantic import Field
 
+from ..sibling import MAX_TOOL_ROWS
+
 ToolFn = Callable[..., Any]
 AGENTS_ALL = frozenset({"health", "health-coach"})
 
@@ -36,7 +38,11 @@ MaxPoints = Annotated[
 ]
 PageLimit = Annotated[
     int | None,
-    Field(description="Max rows to return; default from DEFAULT_PAGE_LIMIT", ge=1, le=500),
+    Field(
+        description="Max rows to return; default from DEFAULT_PAGE_LIMIT",
+        ge=1,
+        le=MAX_TOOL_ROWS,
+    ),
 ]
 
 

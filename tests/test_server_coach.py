@@ -3,9 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+from typing import Any
 
 import httpx
-from helpers import both_settings, ow_client, page
+from helpers import (
+    all_settings,
+    both_settings,
+    ow_client,
+    page,
+    paged,
+    records_settings,
+    records_source,
+)
 
 from health_mcp import sources as registry
 from health_mcp import tools as tools_module
@@ -20,42 +29,65 @@ from health_mcp.server import (
 from health_mcp.sources.openwearables import OpenWearablesSource
 from health_mcp.store import CacheStore
 
-PROFILE = """
-updated: 2026-11-20
-intent:
-  updated: 2026-11-20
-  goals:
-    - {metric: bodyweight, target: 78, unit: kg, by: 2027-03-01}
-    - {metric: workouts, target: 20, by: 2026-12-31}
-regimen:
-  updated: 2026-11-01
-  medications:
-    - {substance: example-med, dose: 50, unit: µg, schedule: daily}
-"""
-
-EVENTS = """date,time,kind,substance,dose,unit,reason,notes,end_date,every_days
-2026-11-01,08:00,medication,example-med,50,µg,daily,
-2026-11-02,08:00,medication,example-med,50,µg,daily,
-2026-11-03,08:00,medication,example-med,50,µg,daily,
-"""
+GOALS = [
+    {
+        "metric": "body_weight",
+        "direction": "decrease",
+        "target": 78.0,
+        "by": "2027-03-01",
+        "priority": 1,
+        "status": "active",
+    },
+    {
+        "metric": "workout_sessions",
+        "direction": "increase",
+        "target": 20,
+        "by": "2026-12-31",
+        "priority": 2,
+        "status": "active",
+    },
+]
+BLANK_CONTEXT: dict[str, Any] = {
+    "person": {"age_years": 41, "sex_at_birth": "male", "height_cm": 188},
+    "goals": GOALS,
+    "program": None,
+    "environment": {"gym_access": "full", "work_pattern": "shift"},
+    "constraints": {},
+    "regimen": {"active_medications": 1, "indication_recorded": True},
+    "availability": {"labs": {"state": "unknown", "count": 0}, "measurements": {"state": "none"}},
+    "missing": ["labs"],
+}
+PROGRAM = {
+    "id": 4,
+    "name": "Weight lifting",
+    "phase": "base",
+    "started": "2026-01-05",
+    "ended": None,
+    "sessions_per_week": 3,
+    "workout_types": ["strength_training"],
+    "created_at": "2026-01-05T09:00:00+01:00",
+}
 
 
 def run(coro):
     return asyncio.run(coro)
 
 
-def build(tmp_path, settings: Settings):
-    cache = CacheStore(tmp_path / "cache", registry.ttls(settings))
-    return registry.build_sources(settings, cache)
-
-
-def profile_settings(tmp_path, *, events_text: str | None = None) -> Settings:
-    directory = tmp_path / "profile"
-    directory.mkdir(parents=True, exist_ok=True)
-    (directory / "profile.yaml").write_text(PROFILE, encoding="utf-8")
-    if events_text is not None:
-        (directory / "events.csv").write_text(events_text, encoding="utf-8")
-    return both_settings(tmp_path, profile_dir=str(directory))
+def sources_with_context(
+    tmp_path,
+    *,
+    routes: dict[str, Any] | None = None,
+    context: dict[str, Any] | None = None,
+    settings: Settings | None = None,
+) -> dict[str, Any]:
+    """OW and strong from the registry, health-info over a synthetic transport."""
+    resolved = settings or all_settings(tmp_path)
+    cache = CacheStore(tmp_path / "cache", registry.ttls(resolved))
+    sources = registry.build_sources(resolved, cache)
+    table: dict[str, Any] = {"goals": GOALS, "programs": [], "summary": context or BLANK_CONTEXT}
+    table.update(routes or {})
+    sources["records"] = records_source(tmp_path, table, settings=resolved)
+    return sources
 
 
 def async_return(value):
@@ -285,18 +317,18 @@ def test_get_consistency_counts_local_days(tmp_path):
     assert out["workouts"]["pct"] == 50.0
 
 
-def test_goal_progress_uses_the_profile_goal_and_labels_overrides(tmp_path):
-    settings = profile_settings(tmp_path)
-    sources = build(tmp_path, settings)
+def test_goal_progress_uses_the_health_info_goal_and_labels_overrides(tmp_path):
+    sources = sources_with_context(tmp_path)
     sources["openwearables"].weight_points = async_return(  # type: ignore[method-assign]
         ([("2026-11-01", 80.0), ("2026-11-15", 79.0)], False)
     )
 
     out = run(compose_goal_progress(sources, "2026-11-01", "2026-11-30", "weight"))
     assert out["target_kg"] == 78.0
-    assert out["target_source"] == "profile"
+    assert out["target_source"] == "health-info"
     assert out["deadline"] == "2027-03-01"
-    assert out["profile_metric"] == "bodyweight"
+    assert out["goal_metric"] == "body_weight"
+    assert out["goal_direction"] == "decrease"
     assert out["projected_date"] == "2026-11-29"
 
     override = run(
@@ -306,9 +338,8 @@ def test_goal_progress_uses_the_profile_goal_and_labels_overrides(tmp_path):
     assert override["target_source"] == "argument_override"
 
 
-def test_goal_progress_for_workouts_comes_from_the_profile_too(tmp_path):
-    settings = profile_settings(tmp_path)
-    sources = build(tmp_path, settings)
+def test_goal_progress_for_workouts_comes_from_health_info_too(tmp_path):
+    sources = sources_with_context(tmp_path)
     calls: list[list[str] | None] = []
 
     async def count(start, end, types=None):
@@ -328,18 +359,12 @@ def test_goal_progress_for_workouts_comes_from_the_profile_too(tmp_path):
         "days": 365,
     }
     assert out["target_applies"] is True
-    assert "covers 365 days" in out["warning"]
-    assert "declares no workout_types" in out["warning"]
+    assert "does not measure that goal" not in out.get("warning", "")
+    assert "no programme is available from health-info" in out["warning"]
 
 
 def test_goal_progress_counts_only_the_declared_workout_types(tmp_path):
-    settings = profile_settings(tmp_path)
-    replacement = """  program: {name: Weight lifting, workout_types: [strength_training]}
-  goals:"""
-    (tmp_path / "profile" / "profile.yaml").write_text(
-        PROFILE.replace("  goals:", replacement), encoding="utf-8"
-    )
-    sources = build(tmp_path, settings)
+    sources = sources_with_context(tmp_path, routes={"programs": [PROGRAM]})
     calls: list[list[str] | None] = []
 
     async def count(start, end, types=None):
@@ -355,9 +380,47 @@ def test_goal_progress_counts_only_the_declared_workout_types(tmp_path):
     assert "counts only the declared workout types" in out["warning"]
 
 
+def test_goal_progress_takes_workout_types_from_programs_not_the_summary_block(tmp_path):
+    """/summary carries name, phase and sessions_per_week only: the types live on /programs."""
+    context = dict(BLANK_CONTEXT)
+    context["program"] = {"name": "Weight lifting", "phase": "base", "sessions_per_week": 3}
+    sources = sources_with_context(tmp_path, context=context, routes={"programs": [PROGRAM]})
+    calls: list[list[str] | None] = []
+
+    async def must_not_read_summary():
+        raise AssertionError("workout types must come from /programs")
+
+    async def count(start, end, types=None):
+        calls.append(types)
+        return 26, False
+
+    sources["records"].summary = must_not_read_summary  # type: ignore[method-assign]
+    sources["openwearables"].workout_count = count  # type: ignore[method-assign]
+    out = run(compose_goal_progress(sources, "2026-11-01", "2026-11-30", "workouts"))
+    assert out["counted_types"] == ["strength_training"]
+    assert calls == [["strength_training"]]
+    assert (
+        "counts only the declared workout types (strength_training) from the health-info programme"
+        in out["warning"]
+    )
+    assert "no programme is available" not in out["warning"]
+
+
+def test_goal_progress_says_a_programme_without_types_counts_every_type(tmp_path):
+    """The summary's own programme types are ignored: the list comes from /programs."""
+    context = dict(BLANK_CONTEXT)
+    context["program"] = {"name": "Weight lifting", "phase": "base", "sessions_per_week": 3}
+    program = {**PROGRAM, "workout_types": []}
+    sources = sources_with_context(tmp_path, context=context, routes={"programs": [program]})
+    sources["openwearables"].workout_count = async_return((10, False))  # type: ignore[method-assign]
+    out = run(compose_goal_progress(sources, "2026-11-01", "2026-11-30", "workouts"))
+    assert "counted_types" not in out
+    assert "declares no workout_types" in out["warning"]
+    assert "no programme is available" not in out["warning"]
+
+
 def test_goal_progress_says_a_window_outside_the_goal_period_does_not_apply(tmp_path):
-    settings = profile_settings(tmp_path)
-    sources = build(tmp_path, settings)
+    sources = sources_with_context(tmp_path)
     sources["openwearables"].workout_count = async_return((671, False))  # type: ignore[method-assign]
     out = run(compose_goal_progress(sources, "2025-01-01", "2025-12-31", "workouts"))
     assert out["target_applies"] is False
@@ -365,22 +428,160 @@ def test_goal_progress_says_a_window_outside_the_goal_period_does_not_apply(tmp_
 
 
 def test_goal_progress_without_a_matching_goal_explains_itself(tmp_path):
-    settings = profile_settings(tmp_path)
-    (tmp_path / "profile" / "profile.yaml").write_text(
-        "updated: 2026-11-20\nintent:\n  updated: 2026-11-20\n"
-        "  goals: [{metric: squat_1rm, target: 140, unit: kg}]\n",
-        encoding="utf-8",
-    )
-    sources = build(tmp_path, settings)
+    goals = [{"metric": "waist_cm", "direction": "decrease", "target": 95, "priority": 1}]
+    sources = sources_with_context(tmp_path, routes={"goals": goals})
     out = run(compose_goal_progress(sources, "2026-11-01", "2026-11-30", "weight"))
-    assert "no weight goal" in out["error"]
-    assert out["available_metrics"] == ["squat_1rm"]
+    assert "no active weight goal" in out["error"]
+    assert out["available_metrics"] == ["waist_cm"]
     assert "target=" in out["hint"]
 
 
+def test_goal_progress_survives_a_goal_with_an_unreadable_priority(tmp_path):
+    goals = [
+        {"metric": "workout_sessions", "direction": "increase", "target": 30, "priority": "high"},
+        {"metric": "workout_sessions", "direction": "increase", "target": 40},
+        {"metric": "workout_sessions", "direction": "increase", "target": 20, "priority": 2},
+    ]
+    sources = sources_with_context(tmp_path, routes={"goals": goals})
+    sources["openwearables"].workout_count = async_return((10, False))  # type: ignore[method-assign]
+    out = run(compose_goal_progress(sources, "2026-11-01", "2026-11-30", "workouts"))
+    assert "error" not in out
+    assert out["target"] == 20
+    assert out["progress_pct"] == 50.0
+
+
+def test_goal_progress_reports_a_non_numeric_goal_target_as_an_error(tmp_path):
+    from fastmcp import Client
+
+    goals = [
+        {
+            "metric": "body_weight",
+            "direction": "decrease",
+            "target": "78 kg",
+            "by": "2027-03-01",
+            "priority": 1,
+        }
+    ]
+    sources = sources_with_context(tmp_path, routes={"goals": goals})
+    mcp = create_server(sources=sources)
+
+    async def go():
+        async with Client(mcp) as client:
+            return await client.call_tool(
+                "get_goal_progress",
+                {"start_date": "2026-11-01", "end_date": "2026-11-30", "metric": "weight"},
+            )
+
+    out = run(go()).data
+    assert out["source"] == "records"
+    assert "78 kg" in out["error"]
+
+
+def test_goal_progress_reports_a_timestamp_deadline_as_an_error(tmp_path):
+    from fastmcp import Client
+
+    goals = [
+        {
+            "metric": "body_weight",
+            "direction": "decrease",
+            "target": 78.0,
+            "by": "2027-03-01T00:00:00Z",
+            "priority": 1,
+        }
+    ]
+    sources = sources_with_context(tmp_path, routes={"goals": goals})
+    mcp = create_server(sources=sources)
+
+    async def go():
+        async with Client(mcp) as client:
+            return await client.call_tool(
+                "get_goal_progress",
+                {"start_date": "2026-11-01", "end_date": "2026-11-30", "metric": "weight"},
+            )
+
+    out = run(go()).data
+    assert out["source"] == "records"
+    assert "expected YYYY-MM-DD" in out["error"]
+
+
+def test_goal_progress_warns_and_counts_every_type_when_the_programme_is_unreadable(tmp_path):
+    from fastmcp import Client
+
+    sources = sources_with_context(tmp_path)
+    calls: list[list[str] | None] = []
+
+    async def failing_programs():
+        raise RuntimeError("programs timed out")
+
+    async def count(start, end, types=None):
+        calls.append(types)
+        return 10, False
+
+    sources["records"].programs = failing_programs  # type: ignore[method-assign]
+    sources["openwearables"].workout_count = count  # type: ignore[method-assign]
+    mcp = create_server(sources=sources)
+
+    async def go():
+        async with Client(mcp) as client:
+            return await client.call_tool(
+                "get_goal_progress",
+                {"start_date": "2026-11-01", "end_date": "2026-11-30", "metric": "workouts"},
+            )
+
+    out = run(go()).data
+    assert "error" not in out
+    assert out["sessions"] == 10
+    assert out["progress_pct"] == 50.0
+    assert calls == [None]
+    assert "programme could not be read (programs timed out)" in out["warning"]
+
+
+def test_goal_progress_finds_the_active_goal_on_a_later_goals_page(tmp_path):
+    """Upstream pages goals by id and keeps inactive ones: page one can be all of them."""
+    inactive = [
+        {
+            "id": index,
+            "metric": "workout_sessions",
+            "direction": "increase",
+            "target": 99,
+            "priority": 1,
+            "status": "paused",
+        }
+        for index in range(1, 61)
+    ]
+    active = {
+        "id": 99,
+        "metric": "workout_sessions",
+        "direction": "increase",
+        "target": 20,
+        "by": "2026-12-31",
+        "priority": 1,
+        "status": "active",
+    }
+    sources = sources_with_context(tmp_path, routes={"goals": paged(inactive + [active], 60)})
+    sources["openwearables"].workout_count = async_return((10, False))  # type: ignore[method-assign]
+    out = run(compose_goal_progress(sources, "2026-11-01", "2026-11-30", "workouts"))
+    assert "error" not in out
+    assert out["target"] == 20
+    assert out["progress_pct"] == 50.0
+
+
+def test_goal_progress_refuses_to_pick_a_target_from_a_short_goals_read(tmp_path):
+    def endless_goals(request):
+        offset = int(request.url.params.get("offset", 0))
+        row = {"id": offset + 1, "metric": "body_weight", "status": "paused"}
+        return {"items": [row], "count": 10_000, "has_more": True}
+
+    sources = sources_with_context(tmp_path, routes={"goals": endless_goals})
+    out = run(compose_goal_progress(sources, "2026-11-01", "2026-11-30", "weight"))
+    assert "page ceiling" in out["error"]
+    assert out["fetch_truncated"] == {"goals": True}
+    assert out["source"] == "records"
+
+
 def test_readiness_shows_inputs_and_prior_day_volume(tmp_path):
-    settings = profile_settings(tmp_path)
-    sources = build(tmp_path, settings)
+    settings = all_settings(tmp_path)
+    sources = sources_with_context(tmp_path, settings=settings)
     sources["openwearables"].recovery_days = async_return(  # type: ignore[method-assign]
         (
             {
@@ -409,8 +610,8 @@ def test_readiness_shows_inputs_and_prior_day_volume(tmp_path):
 
 
 def test_workload_trims_weeks_before_the_period(tmp_path):
-    settings = profile_settings(tmp_path)
-    sources = build(tmp_path, settings)
+    settings = all_settings(tmp_path)
+    sources = sources_with_context(tmp_path, settings=settings)
     sources["strong"].weekly_volume_series = async_return(  # type: ignore[method-assign]
         {
             "items": [
@@ -428,9 +629,15 @@ def test_workload_trims_weeks_before_the_period(tmp_path):
     assert out["current"]["acwr"] == 1.4
 
 
-def test_medicine_impact_compares_events_and_daily_metrics(tmp_path):
-    settings = profile_settings(tmp_path, events_text=EVENTS)
-    sources = build(tmp_path, settings)
+def test_medicine_impact_compares_doses_and_daily_metrics(tmp_path):
+    doses = [
+        {"medication_id": 7, "status": "taken", "at": f"2026-11-0{day}T08:00:00Z"}
+        for day in (1, 2, 3)
+    ]
+    sources = sources_with_context(
+        tmp_path,
+        routes={"doses": doses, "medications": [{"id": 7, "substance": "example-med"}]},
+    )
     sources["openwearables"].daily_metrics = async_return(  # type: ignore[method-assign]
         (
             {
@@ -457,38 +664,40 @@ def test_medicine_impact_compares_events_and_daily_metrics(tmp_path):
 
 
 def test_medicine_impact_without_logged_doses_says_so(tmp_path):
-    header = "date,time,kind,substance,dose,unit,reason,notes,end_date,every_days\n"
-    settings = profile_settings(tmp_path, events_text=header)
-    sources = build(tmp_path, settings)
+    sources = sources_with_context(tmp_path, routes={"doses": []})
     out = run(compose_medicine_impact(sources, "2026-11-01", "2026-11-06"))
-    assert "no medication or supplement rows" in out["error"]
+    assert "no taken doses logged" in out["error"]
+
+
+def test_medicine_impact_does_not_claim_nothing_was_logged_when_doses_were_skipped(tmp_path):
+    """A skipped dose is a logged dose with no exposure; it is not an empty window."""
+    sources = sources_with_context(
+        tmp_path,
+        routes={
+            "doses": [
+                {"medication_id": 7, "status": "skipped", "at": "2026-11-02T08:00:00Z"},
+            ],
+            "medications": [{"id": 7, "substance": "example-med"}],
+        },
+    )
+    out = run(compose_medicine_impact(sources, "2026-11-01", "2026-11-06"))
+    assert "no taken doses logged" in out["error"]
+    assert "no doses logged" not in out["error"]
 
 
 def test_tier_c_and_d_are_registered_on_the_coach_agent_only(tmp_path):
-    settings = profile_settings(tmp_path, events_text=EVENTS)
+    settings = all_settings(tmp_path)
     mcp = create_server(settings)
     names = {tool.name for tool in run(mcp.list_tools())}
-    coach = {
-        "get_body",
-        "get_data_sources",
-        "get_sleep_sessions",
-        "get_consistency",
-        "get_medicine_logs",
-        "get_goal_progress",
-        "get_readiness",
-        "get_workload",
-        "get_medicine_impact",
-    }
-    assert coach <= names
-    assert coach <= set(tools_module.all_exposure())
-    coach_names = set(tools_module.names(settings, agent="health-coach"))
-    health_names = set(tools_module.names(settings, agent="health"))
-    assert coach <= coach_names
-    assert not coach & health_names
+    assert {"get_labs", "get_health_timeline", "get_medicine_logs"} <= names
+    exposure = tools_module.all_exposure()
+    coach_only = {name for name, sets in exposure.items() if sets == frozenset({"health-coach"})}
+    assert "get_medicine_logs" in coach_only
+    assert "get_profile" not in coach_only
 
 
 def test_registered_surface_equals_the_generator_for_all_four_sources(tmp_path):
-    settings = profile_settings(tmp_path, events_text=EVENTS)
+    settings = all_settings(tmp_path)
     mcp = create_server(settings)
     names = {tool.name for tool in run(mcp.list_tools())}
     assert names == set(tools_module.names(settings))
@@ -497,91 +706,34 @@ def test_registered_surface_equals_the_generator_for_all_four_sources(tmp_path):
 def test_medicine_logs_is_callable_through_the_mcp_server(tmp_path):
     from fastmcp import Client
 
-    settings = profile_settings(tmp_path, events_text=EVENTS)
-    mcp = create_server(settings)
+    doses = [{"medication_id": 7, "status": "taken", "at": "2026-11-02T08:00:00Z"}]
+    sources = sources_with_context(
+        tmp_path,
+        routes={
+            "doses": doses,
+            "medications": [{"id": 7, "substance": "example-med"}],
+            "symptoms": [{"name": "headache", "severity": 4, "onset_at": "2026-11-02T18:00:00Z"}],
+            "adherence": {"expected": 3, "taken": 3, "skipped": 0, "unlogged": 0, "coverage": 1.0},
+        },
+    )
+    mcp = create_server(sources=sources)
 
     async def go():
         async with Client(mcp) as client:
-            result = await client.call_tool(
-                "get_medicine_logs", {"start_date": "2026-11-01", "end_date": "2026-11-06"}
+            return await client.call_tool(
+                "get_medicine_logs", {"start_date": "2026-11-01", "end_date": "2026-11-30"}
             )
-            return result.data
 
-    out = run(go())
-    assert out["period"] == {"start": "2026-11-01", "end": "2026-11-06"}
-    assert out["doses"][0]["substance"] == "example-med"
-    assert out["doses"][0]["count"] == 3
-
-
-def replace_profile(tmp_path, text: str) -> None:
-    (tmp_path / "profile" / "profile.yaml").write_text(text, encoding="utf-8")
-
-
-def test_goal_progress_converts_pounds_to_kilograms(tmp_path):
-    settings = profile_settings(tmp_path)
-    replace_profile(
-        tmp_path,
-        "updated: 2026-11-20\nintent:\n  updated: 2026-11-20\n"
-        "  goals: [{metric: bodyweight, target: 170, unit: lb, by: 2027-03-01}]\n",
-    )
-    sources = build(tmp_path, settings)
-    sources["openwearables"].weight_points = async_return(  # type: ignore[method-assign]
-        ([("2026-11-01", 80.0), ("2026-11-15", 79.0)], False)
-    )
-    out = run(compose_goal_progress(sources, "2026-11-01", "2026-11-30", "weight"))
-    assert out["target_kg"] == 77.11
-    assert out["target_original"] == {"value": 170.0, "unit": "lb"}
-
-
-def test_goal_progress_rejects_an_unknown_weight_unit(tmp_path):
-    settings = profile_settings(tmp_path)
-    replace_profile(
-        tmp_path,
-        "updated: 2026-11-20\nintent:\n  updated: 2026-11-20\n"
-        "  goals: [{metric: bodyweight, target: 12, unit: stone}]\n",
-    )
-    sources = build(tmp_path, settings)
-    out = run(compose_goal_progress(sources, "2026-11-01", "2026-11-30", "weight"))
-    assert "unsupported weight unit" in out["error"]
-    assert "kg" in out["supported_units"]
-
-
-def test_goal_progress_labels_a_stale_profile_goal(tmp_path):
-    settings = profile_settings(tmp_path)
-    sources = build(tmp_path, settings)
-    sources["openwearables"].weight_points = async_return(  # type: ignore[method-assign]
-        ([("2026-11-01", 80.0), ("2026-11-15", 79.0)], False)
-    )
-    replace_profile(tmp_path, "updated: not-a-date\n")
-    out = run(compose_goal_progress(sources, "2026-11-01", "2026-11-30", "weight"))
-    assert out["profile"]["stale"] is True
-    assert "last valid copy" in out["warning"]
-
-
-def test_goal_progress_refuses_truncated_weight_data(tmp_path):
-    settings = profile_settings(tmp_path)
-    sources = build(tmp_path, settings)
-    sources["openwearables"].weight_points = async_return(  # type: ignore[method-assign]
-        ([("2026-11-01", 80.0), ("2026-11-15", 79.0)], True)
-    )
-    out = run(compose_goal_progress(sources, "2026-11-01", "2026-11-30", "weight"))
-    assert "fetch ceiling" in out["error"]
-    assert out["fetch_truncated"] == {"weight": True}
-
-
-def test_goal_progress_marks_truncated_workout_counts(tmp_path):
-    settings = profile_settings(tmp_path)
-    sources = build(tmp_path, settings)
-    sources["openwearables"].workout_count = async_return((10, True))  # type: ignore[method-assign]
-    out = run(compose_goal_progress(sources, "2026-11-01", "2026-11-30", "workouts"))
-    assert out["exact"] is False
-    assert out["fetch_truncated"] == {"workouts": True}
-    assert "lower bound" in out["warning"]
+    out = run(go()).data
+    assert out["doses_logged"] == 1
+    assert out["by_substance"]["example-med"]["taken"] == 1
+    assert out["adherence"]["coverage"] == 1.0
+    assert out["symptoms"][0]["name"] == "headache"
 
 
 def test_readiness_flags_truncated_inputs(tmp_path):
-    settings = profile_settings(tmp_path)
-    sources = build(tmp_path, settings)
+    settings = all_settings(tmp_path)
+    sources = sources_with_context(tmp_path, settings=settings)
     sources["openwearables"].recovery_days = async_return(  # type: ignore[method-assign]
         ({"2026-11-10": {"recovery_score": 70, "resting_heart_rate_bpm": 58}}, True)
     )
@@ -596,8 +748,11 @@ def test_readiness_flags_truncated_inputs(tmp_path):
 
 
 def test_medicine_impact_flags_truncated_metrics(tmp_path):
-    settings = profile_settings(tmp_path, events_text=EVENTS)
-    sources = build(tmp_path, settings)
+    doses = [{"medication_id": 7, "status": "taken", "at": "2026-11-02T08:00:00Z"}]
+    sources = sources_with_context(
+        tmp_path,
+        routes={"doses": doses, "medications": [{"id": 7, "substance": "example-med"}]},
+    )
     sources["openwearables"].daily_metrics = async_return(  # type: ignore[method-assign]
         (
             {
@@ -615,17 +770,111 @@ def test_medicine_impact_flags_truncated_metrics(tmp_path):
     )
     out = run(compose_medicine_impact(sources, "2026-11-01", "2026-11-06"))
     assert out["complete"] is False
-    assert out["fetch_truncated"] == {"recovery": True, "sleep": False}
+    assert out["fetch_truncated"] == {"recovery": True, "sleep": False, "doses": False}
     assert "page ceiling" in out["warning"]
 
 
-def test_goal_progress_flags_a_deleted_profile(tmp_path):
-    settings = profile_settings(tmp_path)
-    sources = build(tmp_path, settings)
-    sources["openwearables"].weight_points = async_return(  # type: ignore[method-assign]
-        ([("2026-11-01", 80.0), ("2026-11-15", 79.0)], False)
+def test_medication_adherence_maps_the_fields_the_service_returns(tmp_path):
+    from fastmcp import Client
+
+    adherence = {"expected": 28, "taken": 25, "skipped": 1, "unlogged": 2, "coverage": 0.89}
+    sources = sources_with_context(tmp_path, routes={"adherence": adherence})
+    mcp = create_server(sources=sources)
+
+    async def go():
+        async with Client(mcp) as client:
+            return await client.call_tool(
+                "get_medication_adherence",
+                {"start_date": "2026-11-01", "end_date": "2026-11-30"},
+            )
+
+    out = run(go()).data
+    assert out == {
+        **adherence,
+        "period": {"start": "2026-11-01", "end": "2026-11-30"},
+        "source": "records",
+        "contract_version": "1.0",
+    }
+
+
+def test_profile_merges_health_info_context_and_keeps_the_versions(tmp_path):
+    from fastmcp import Client
+
+    sources = sources_with_context(tmp_path, context=BLANK_CONTEXT)
+    sources["openwearables"].person = async_return(  # type: ignore[method-assign]
+        {"available": True, "source": "openwearables"}
     )
-    (tmp_path / "profile" / "profile.yaml").unlink()
-    out = run(compose_goal_progress(sources, "2026-11-01", "2026-11-30", "weight"))
-    assert out["profile"]["present"] is False
-    assert "missing" in out["warning"]
+    mcp = create_server(sources=sources)
+
+    async def go():
+        async with Client(mcp) as client:
+            return await client.call_tool("get_profile", {})
+
+    out = run(go()).data
+    assert out["context"]["available"] is True
+    assert out["context"]["goals"] == GOALS
+    assert out["context"]["regimen"] == {"active_medications": 1, "indication_recorded": True}
+    assert out["context"]["missing"] == ["labs"]
+    assert out["contract_version"] == "1.0"
+    assert out["registry_version"] == 1
+    assert out["person"] == {"available": True, "source": "openwearables"}
+
+
+def test_profile_uses_the_authored_person_block_when_openwearables_is_absent(tmp_path):
+    from fastmcp import Client
+
+    settings = records_settings(tmp_path)
+    sources = sources_with_context(tmp_path, settings=settings)
+    assert "openwearables" not in sources
+    mcp = create_server(settings, sources=sources)
+
+    async def go():
+        async with Client(mcp) as client:
+            return await client.call_tool("get_profile", {})
+
+    person = run(go()).data["person"]
+    assert person["available"] is True
+    assert person["authored"] == BLANK_CONTEXT["person"]
+    assert "Open Wearables is not configured" in person["note"]
+
+
+def call_profile_and_adherence(sources):
+    from fastmcp import Client
+
+    mcp = create_server(sources=sources)
+
+    async def go():
+        async with Client(mcp) as client:
+            profile = await client.call_tool("get_profile", {})
+            adherence = await client.call_tool(
+                "get_medication_adherence",
+                {"start_date": "2026-11-01", "end_date": "2026-11-30"},
+            )
+            return profile.data, adherence.data
+
+    return run(go())
+
+
+def test_profile_and_adherence_report_a_missing_or_failing_health_info(tmp_path):
+    absent = sources_with_context(tmp_path)
+    del absent["records"]
+    absent["openwearables"].person = async_return(  # type: ignore[method-assign]
+        {"available": True, "source": "openwearables"}
+    )
+    profile, adherence = call_profile_and_adherence(absent)
+    assert profile["context"]["available"] is False
+    assert "health-info is not configured" in profile["context"]["note"]
+    assert adherence["error"] == "get_medication_adherence needs health-info"
+    assert adherence["missing"] == ["records"]
+
+    failing = sources_with_context(tmp_path)
+    failing["records"] = records_source(tmp_path, {})
+    failing["openwearables"].person = async_return(  # type: ignore[method-assign]
+        {"available": True, "source": "openwearables"}
+    )
+    profile, adherence = call_profile_and_adherence(failing)
+    assert profile["context"]["available"] is False
+    assert profile["context"]["error"] == "no route"
+    assert profile["context"]["source"] == "records"
+    assert adherence["error"] == "no route"
+    assert adherence["source"] == "records"

@@ -3,7 +3,15 @@ from __future__ import annotations
 import asyncio
 
 import pytest
-from helpers import FakeSource, both_settings, make_settings, ow_settings, strong_settings
+from helpers import (
+    FakeSource,
+    both_settings,
+    make_settings,
+    ow_settings,
+    records_settings,
+    records_source,
+    strong_settings,
+)
 
 from health_mcp import tools as tools_module
 from health_mcp.server import (
@@ -203,7 +211,7 @@ def test_correlation_composite_needs_both_sources():
 
 
 def test_status_composite_reports_sources_cache_and_today(tmp_path):
-    settings = both_settings(tmp_path, tz="Europe/Stockholm")
+    settings = both_settings(tmp_path, tz="Europe/Berlin")
     cache = CacheStore(tmp_path / "cache", {"strong": 6})
     out = run(
         compose_status(
@@ -219,8 +227,30 @@ def test_status_composite_reports_sources_cache_and_today(tmp_path):
     assert out["tool_count"] == 16
     assert out["sources"]["strong"] == {"ok": False, "error": "down"}
     assert out["cache"]["files"] == 0
-    assert out["profile"]["present"] is False
+    assert out["context"] is None
     assert len(out["today"]) == 10
+
+
+def test_status_short_circuits_the_context_read_when_health_info_reports_not_ok(tmp_path):
+    from fastmcp import Client
+
+    calls: list[str] = []
+
+    async def summary():
+        calls.append("summary")
+        return {}
+
+    records = records_source(tmp_path, {})
+    records.summary = summary  # type: ignore[method-assign]
+    mcp = create_server(records_settings(tmp_path), sources={"records": records})
+
+    async def go():
+        async with Client(mcp) as client:
+            return await client.call_tool("get_status", {})
+
+    out = run(go()).data
+    assert out["context"] == {"available": False, "error": "no route"}
+    assert calls == []
 
 
 def test_refresh_composite_only_clears_the_named_source():
@@ -325,7 +355,7 @@ def test_tier_b_tools_are_exposed_to_the_health_agent_only(tmp_path):
 def test_status_names_the_sources_that_were_skipped(tmp_path):
     from fastmcp import Client
 
-    settings = both_settings(tmp_path, sources="openwearables,strong,events")
+    settings = both_settings(tmp_path, sources="openwearables,strong,records")
     mcp = create_server(settings)
 
     async def go():
@@ -334,6 +364,6 @@ def test_status_names_the_sources_that_were_skipped(tmp_path):
 
     status = run(go())
     assert set(status.data["sources"]) == {"openwearables", "strong"}
-    assert "events" in status.data["skipped"]
-    assert "events.csv" in status.data["skipped"]["events"]
+    assert "records" in status.data["skipped"]
+    assert "RECORDS_API_URL" in status.data["skipped"]["records"]
     assert status.data["server_version"] == __import__("health_mcp").__version__

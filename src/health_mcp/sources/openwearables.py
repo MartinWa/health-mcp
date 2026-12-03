@@ -14,7 +14,14 @@ from .. import analysis as A
 from ..client import OpenWearablesClient, Page
 from ..config import Settings
 from ..store import CacheStore
-from ..utils import DATE_FMT, filter_range, to_local_dates, today_local, validate_range
+from ..utils import (
+    DATE_FMT,
+    filter_range,
+    local_day_str,
+    to_local_dates,
+    today_local,
+    validate_range,
+)
 from .base import AGENTS_ALL, DateStr, MaxPoints, PageLimit, SeriesFlag
 
 NAME = "openwearables"
@@ -273,9 +280,9 @@ class OpenWearablesSource:
             "logging": A.consistency(
                 days,
                 {
-                    "weight": _logged_days(weight_df, "date"),
-                    "sleep": _logged_days(sleep_df, "date"),
-                    "workout": _logged_days(workouts_df, "start_time"),
+                    "weight": _logged_days(weight_df, "date", self.tz),
+                    "sleep": _logged_days(sleep_df, "date", self.tz),
+                    "workout": _logged_days(workouts_df, "start_time", self.tz),
                 },
             ),
         }
@@ -383,7 +390,7 @@ class OpenWearablesSource:
         out["missing"] = missing
         if missing:
             out["note"] = (
-                f"Set {', '.join(missing)} in Open Wearables; profile.yaml does not duplicate "
+                f"Set {', '.join(missing)} in Open Wearables; health-info does not duplicate "
                 "fields another service owns."
             )
         return out
@@ -775,14 +782,14 @@ def _pick(block: dict[str, Any], *names: str) -> Any:
     return None
 
 
-def _logged_days(frame: pd.DataFrame, column: str) -> int:
+def _logged_days(frame: pd.DataFrame, column: str, tz: str | None = None) -> int:
     if frame is None or len(frame) == 0 or column not in frame.columns:
         return 0
     try:
         if "_local_date" in frame.columns:
             unique: Any = frame["_local_date"].nunique()
             return int(unique)
-        unique = to_local_dates(frame[column]).nunique()
+        unique = to_local_dates(frame[column], tz).nunique()
         return int(unique)
     except Exception:
         return 0
@@ -805,7 +812,7 @@ def _sleep_hours(frame: pd.DataFrame) -> dict[str, float]:
 def _local_days(frame: pd.DataFrame, column: str, tz: str) -> list[str]:
     if frame is None or len(frame) == 0 or column not in frame.columns:
         return []
-    return [str(value)[:10] for value in to_local_dates(frame[column], tz).tolist()]
+    return [local_day_str(value) for value in to_local_dates(frame[column], tz).tolist()]
 
 
 def _by_day(
@@ -822,7 +829,7 @@ def _by_day(
     values: Any = pd.to_numeric(frame[value_column], errors="coerce")
     out: dict[str, float] = {}
     for day, value in zip(days, values.tolist(), strict=False):
-        if pd.notna(value):
+        if day and pd.notna(value):
             out[day] = round(float(value) * scale, 2)
     return out
 

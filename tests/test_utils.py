@@ -33,14 +33,43 @@ def test_validate_range_rejects_reversed_and_too_long():
 
 def test_date_only_values_are_not_shifted_by_tz():
     values = pd.Series(["2026-01-01", "2026-01-02"])
-    local = to_local_dates(values, "Europe/Stockholm")
+    local = to_local_dates(values, "Europe/Berlin")
     assert [str(value)[:10] for value in local] == ["2026-01-01", "2026-01-02"]
 
 
 def test_utc_timestamp_is_truncated_after_tz_conversion():
     # 23:30 UTC on Jan 30 is 00:30 local on Jan 31 (D13).
-    local = to_local_dates(pd.Series(["2026-01-30T23:30:00Z"]), "Europe/Stockholm")
+    local = to_local_dates(pd.Series(["2026-01-30T23:30:00Z"]), "Europe/Berlin")
     assert str(local.iloc[0])[:10] == "2026-01-31"
+
+
+def test_a_timestamp_beside_a_date_only_value_does_not_shift_the_date():
+    """One timestamp in a column must not turn the whole column into UTC instants."""
+    values = pd.Series(["2026-01-30", "2026-01-30T23:30:00Z"])
+    west = to_local_dates(values, "America/New_York")
+    assert [str(value)[:10] for value in west] == ["2026-01-30", "2026-01-30"]
+    east = to_local_dates(values, "Europe/Berlin")
+    assert [str(value)[:10] for value in east] == ["2026-01-30", "2026-01-31"]
+
+
+def test_to_local_dates_maps_an_unparseable_value_to_nat():
+    local = to_local_dates(pd.Series(["2026-01-30", "", "not-a-date"]), "UTC")
+    assert str(local.iloc[0])[:10] == "2026-01-30"
+    assert pd.isna(local.iloc[1]) and pd.isna(local.iloc[2])
+
+
+def test_a_fractional_second_stamp_beside_a_whole_second_one_keeps_its_day():
+    """One format for the whole column: a fractional stamp must not blank the batch."""
+    values = pd.Series(
+        [
+            "2026-01-30T23:30:00Z",
+            "2026-01-30T23:30:00.500Z",
+            "2026-01-31T23:59:59.250Z",
+        ]
+    )
+    local = to_local_dates(values, "Europe/Berlin")
+    assert not local.isna().any()
+    assert [str(value)[:10] for value in local] == ["2026-01-31", "2026-01-31", "2026-02-01"]
 
 
 def test_filter_range_keeps_a_record_after_midnight_on_the_end_date():
@@ -62,8 +91,10 @@ def test_filter_range_uses_local_date_for_late_utc_records():
     frame = pd.DataFrame(
         {"recorded_at": ["2026-01-30T23:30:00Z"], "value": [7]},
     )
-    assert filter_range(frame, "recorded_at", "2026-01-31", "2026-01-31")["value"].tolist() == [7]
-    assert filter_range(frame, "recorded_at", "2026-01-30", "2026-01-30").empty
+    tz = "Europe/Berlin"  # any zone east of UTC: 23:30Z is 00:30 the next day
+    late = filter_range(frame, "recorded_at", "2026-01-31", "2026-01-31", tz)
+    assert late["value"].tolist() == [7]
+    assert filter_range(frame, "recorded_at", "2026-01-30", "2026-01-30", tz).empty
 
 
 def test_filter_range_returns_empty_frame_with_same_columns():
@@ -138,3 +169,24 @@ def test_event_days_with_a_step_and_no_end_is_ongoing():
         "2026-03-26",
     ]
     assert event_days("2026-01-01", None, 7, "2025-12-01", "2025-12-31") == []
+
+
+def test_an_empty_column_returns_an_empty_datetime_series():
+    out = to_local_dates(pd.Series([], dtype="string"), "UTC")
+    assert len(out) == 0
+    assert str(out.dtype) == "datetime64[ns]"
+
+
+def test_an_all_missing_column_is_nat_rather_than_an_error():
+    local = to_local_dates(pd.Series([None, None]), "UTC")
+    assert len(local) == 2
+    assert local.isna().all()
+
+
+def test_a_dst_change_west_of_utc_is_still_a_calendar_day():
+    # 04:30Z and 05:30Z on the US spring-forward day are 23:30 and 00:30 local.
+    values = pd.Series(["2026-03-08T04:30:00Z", "2026-03-08T05:30:00Z"])
+    assert [str(value)[:10] for value in to_local_dates(values, "America/New_York")] == [
+        "2026-03-07",
+        "2026-03-08",
+    ]

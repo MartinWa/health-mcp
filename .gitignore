@@ -35,6 +35,10 @@ build/
 # Private working notes (contains infrastructure details)
 planning/
 
+# Host-specific terms for scripts/pii_audit.sh (namespace, hostnames, personal
+# values). The audit script itself is public and must not name them.
+scripts/pii_terms.local
+
 # OS / editor
 .DS_Store
 Thumbs.db

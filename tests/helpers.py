@@ -8,6 +8,9 @@ import httpx
 
 from health_mcp.client import OpenWearablesClient
 from health_mcp.config import Settings
+from health_mcp.sibling import SiblingClient
+from health_mcp.sources.records import RecordsSource
+from health_mcp.store import CacheStore
 from health_mcp.strong_client import StrongDataClient
 
 
@@ -15,10 +18,10 @@ def make_settings(tmp_path: Any, **overrides: Any) -> Settings:
     base: dict[str, Any] = {
         "_env_file": None,
         "cache_dir": str(tmp_path / "cache"),
-        "profile_dir": str(tmp_path / "profile"),
         "cache_ttl_hours": 24,
         "strong_cache_ttl_hours": 6,
-        "tz": "Europe/Stockholm",
+        "records_cache_ttl_hours": 1,
+        "tz": "Europe/Berlin",
         "default_max_points": 200,
         "default_page_limit": 50,
     }
@@ -141,3 +144,107 @@ class FakeSource:
 
     async def volume_by_date(self, start: str, end: str) -> dict[str, float]:
         return self._volume
+
+
+RECORDS_ENVELOPE: dict[str, Any] = {
+    "contract_version": "1.0",
+    "registry_version": 1,
+    "generated_at": "2026-12-01T00:00:00Z",
+}
+
+
+def records_envelope(**values: Any) -> dict[str, Any]:
+    """A health-info envelope: contract 1.0 plus the registry version."""
+    return {**RECORDS_ENVELOPE, **values}
+
+
+def all_settings(tmp_path: Any, **overrides: Any) -> Settings:
+    """Open Wearables, strong-data and health-info configured."""
+    return make_settings(
+        tmp_path,
+        ow_api_key="ow-key",
+        ow_user_id="user-1",
+        ow_base_url="https://ow.test",
+        strong_api_url="https://strong.test",
+        strong_api_token="strong-token",
+        records_api_url="https://records.test",
+        records_api_token="records-token",
+        **overrides,
+    )
+
+
+def records_settings(tmp_path: Any, **overrides: Any) -> Settings:
+    return make_settings(
+        tmp_path,
+        records_api_url="https://records.test",
+        records_api_token="records-token",
+        **overrides,
+    )
+
+
+def records_client(
+    handler: Any, *, base_url: str = "https://records.test", token: str = "records-token"
+) -> SiblingClient:
+    return SiblingClient(
+        "records",
+        base_url,
+        token,
+        transport=httpx.MockTransport(handler),
+        backoff=0,
+    )
+
+
+def paged(rows: list[dict[str, Any]], page_size: int):
+    """A route that pages like the real collections: limit/offset plus count/has_more.
+
+    A request that names no `limit` gets `page_size`, as the upstream default does.
+    """
+
+    def handler(request: httpx.Request) -> dict[str, Any]:
+        offset = int(request.url.params.get("offset", 0))
+        limit = min(int(request.url.params.get("limit", page_size)), page_size)
+        page = rows[offset : offset + limit]
+        return {"items": page, "count": len(rows), "has_more": offset + len(page) < len(rows)}
+
+    return handler
+
+
+def records_source(
+    tmp_path: Any,
+    routes: dict[str, Any],
+    *,
+    settings: Settings | None = None,
+    base_url: str = "https://records.test",
+    token: str = "records-token",
+) -> RecordsSource:
+    """A RecordsSource whose HTTP layer answers from `routes` (path suffix -> body).
+
+    A route value is either a dict merged into the envelope, a list (become the
+    `items` page), or a callable taking the request. Unknown paths are 404.
+    `base_url` and `token` select the upstream the client reads from.
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path.rstrip("/")
+        for suffix, body in routes.items():
+            if path.endswith(suffix):
+                value = body(request) if callable(body) else body
+                if isinstance(value, list):
+                    return httpx.Response(
+                        200,
+                        json=records_envelope(
+                            items=value, count=len(value), next=None, previous=None, has_more=False
+                        ),
+                    )
+                return httpx.Response(200, json=records_envelope(**dict(value)))
+        return httpx.Response(
+            404,
+            json=records_envelope(error={"code": "not_found", "message": "no route"}),
+        )
+
+    resolved = settings or records_settings(tmp_path)
+    return RecordsSource(
+        resolved,
+        CacheStore(tmp_path / "cache", {"records": resolved.records_cache_ttl_hours}),
+        client=records_client(handler, base_url=base_url, token=token),
+    )

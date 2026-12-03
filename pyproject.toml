@@ -11,7 +11,6 @@ dependencies = [
     "pydantic>=2.0",
     "pydantic-settings>=2.0",
     "python-dotenv>=1.0",
-    "pyyaml>=6.0",
     "uvicorn>=0.30",
 ]
 
@@ -39,7 +38,7 @@ reportMissingTypeStubs = false
 [tool.pytest.ini_options]
 pythonpath = [".", "src", "tests"]
 testpaths = ["tests"]
-markers = ["live: hits the live upstream APIs (skipped without credentials)"]
+markers = ["live: hits the live upstream APIs (needs HEALTH_MCP_LIVE=1 and credentials)"]
 
 [build-system]
 requires = ["hatchling"]
