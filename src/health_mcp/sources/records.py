@@ -382,7 +382,7 @@ class RecordsSource:
                         "detail": _detail(entity, item),
                     }
                 )
-        rows = _newest_first(rows)
+        rows = _newest_first(rows, self.tz)
         truncated = len(rows) > cap
         shown = rows[:cap]
         days: dict[str, list[dict[str, Any]]] = {}
@@ -414,27 +414,29 @@ def _named(doses: list[dict[str, Any]], names: dict[int, str]) -> list[dict[str,
     return [{**dose, "substance": _substance(dose, names)} for dose in doses]
 
 
-def _newest_first(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Newest first by parsed instant: an offset or a fractional second sorts wrong as text.
+def _newest_first(rows: list[dict[str, Any]], tz: str) -> list[dict[str, Any]]:
+    """Newest local day first, then newest instant inside that day.
 
-    A row whose stamp cannot be parsed keeps its place at the end rather than
-    competing with the ones that can.
+    Sorting on the instant alone puts a date-only value at UTC midnight, so west
+    of UTC an event dated tomorrow loses to a dose taken late tonight. A row
+    whose day or stamp cannot be parsed keeps its place at the end.
     """
+    days = _local_days(rows, tz)
     stamps = pd.to_datetime(
         pd.Series([str(row.get("at") or row.get("date") or "") for row in rows], dtype="string"),
         format="ISO8601",
         utc=True,
         errors="coerce",
     )
-    dated: list[tuple[Any, int, dict[str, Any]]] = []
+    dated: list[tuple[str, Any, int, dict[str, Any]]] = []
     undated: list[dict[str, Any]] = []
-    for index, (row, stamp) in enumerate(zip(rows, stamps, strict=True)):
-        if pd.isna(stamp):
+    for index, (row, day, stamp) in enumerate(zip(rows, days, stamps, strict=True)):
+        if not day:
             undated.append(row)
         else:
-            dated.append((stamp, index, row))
-    dated.sort(key=lambda item: (item[0], item[1]), reverse=True)
-    return [row for _stamp, _index, row in dated] + undated
+            dated.append((day, stamp, index, row))
+    dated.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+    return [row for _day, _stamp, _index, row in dated] + undated
 
 
 def _local_days(rows: list[dict[str, Any]], tz: str) -> list[str]:

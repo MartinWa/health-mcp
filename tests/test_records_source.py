@@ -404,6 +404,23 @@ def test_timeline_orders_by_parsed_time_before_applying_the_limit(tmp_path):
     assert [row["at"] for row in shown] == ["2026-11-02T12:00:00.500Z"]
 
 
+def test_timeline_sorts_by_local_day_before_applying_the_limit(tmp_path):
+    """A date-only row is its local day, not midnight UTC, so it outranks tonight's dose."""
+    routes = {
+        "doses": [{"medication_id": 7, "status": "taken", "at": "2026-11-01T23:00:00-08:00"}],
+        "medications": MEDICATIONS,
+        "symptoms": [],
+        "notes": [],
+        "events": [{"kind": "travel", "start": "2026-11-02", "end": "2026-11-03"}],
+        "appointments": [],
+        "vaccinations": [],
+    }
+    source = local_zone_source(tmp_path, routes, tz="America/Los_Angeles")
+    out = run(source.get_health_timeline("2026-11-01", "2026-11-30", limit=1))
+    assert list(out["days"]) == ["2026-11-02"]
+    assert [row["entity"] for row in out["days"]["2026-11-02"]] == ["events"]
+
+
 def test_a_long_window_is_read_in_one_request_at_the_upstream_page_size(tmp_path):
     seen: list[tuple[str, str, str]] = []
 
