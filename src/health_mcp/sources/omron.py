@@ -18,7 +18,7 @@ from __future__ import annotations
 import hashlib
 import json
 import time
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from datetime import time as clock
 from typing import Any, ClassVar
 from zoneinfo import ZoneInfo
@@ -27,11 +27,16 @@ from .. import analysis as A
 from ..config import Settings
 from ..sibling import MAX_PAGE_SIZE, SiblingClient, SiblingError
 from ..store import CacheStore
-from ..utils import tzinfo, validate_range
+from ..utils import MAX_RANGE_DAYS, tzinfo, validate_range
 from .base import AGENTS_ALL, DateStr, MaxPoints, SeriesFlag
 
 NAME = "omron"
 CACHE_NAMESPACE = "omron"
+
+CLAMP_NOTE = (
+    "the upstream caps a request at 1830 days of elapsed time and this window crosses a clock "
+    "change, so the last hour of the final local day is not requested"
+)
 
 EXPOSURE: dict[str, frozenset[str]] = {
     "get_blood_pressure": AGENTS_ALL,
@@ -150,11 +155,13 @@ class OmronSource:
         )
         return payload
 
-    def _window(self, start_date: str, end_date: str) -> dict[str, str]:
+    def _window(self, start_date: str, end_date: str) -> tuple[dict[str, str], bool]:
         """`since`/`until` as instants in the installation zone, covering both local days.
 
         Upstream compares instants and includes `until`, so the last local day ends at
         its own last instant rather than at UTC midnight, which would drop or add hours.
+        Its cap is on elapsed time, not on calendar days, so a maximal window that
+        crosses a clock change is an hour over and gets trimmed to the cap.
         """
         start, end = validate_range(start_date, end_date)
         zone: ZoneInfo = tzinfo(self.tz)
@@ -162,7 +169,11 @@ class OmronSource:
         until = datetime.combine(end + timedelta(days=1), clock.min, tzinfo=zone) - timedelta(
             microseconds=1
         )
-        return {"since": since.isoformat(), "until": until.isoformat()}
+        cap = since.astimezone(UTC) + timedelta(days=MAX_RANGE_DAYS) - timedelta(microseconds=1)
+        clamped = until.astimezone(UTC) > cap
+        if clamped:
+            until = cap.astimezone(zone)
+        return {"since": since.isoformat(), "until": until.isoformat()}, clamped
 
     async def metrics(self) -> dict[str, dict[str, Any]]:
         """The upstream metric registry: code to `unit` and `kind`."""
@@ -177,6 +188,7 @@ class OmronSource:
         return registry
 
     async def status(self) -> dict[str, Any]:
+        """Probe a read the token must authorise: `/healthz` answers 200 after a revocation."""
         started = time.perf_counter()
         out: dict[str, Any] = {
             "source": self.NAME,
@@ -185,16 +197,18 @@ class OmronSource:
             "contract_degraded": self._client.contract_degraded,
         }
         try:
-            health = await self._client.get("healthz")
+            registry_payload = await self._client.get("metrics")
         except Exception as exc:
             out.update(
                 ok=False, error=str(exc), latency_ms=round((time.perf_counter() - started) * 1000)
             )
             return out
+        codes = [item for item in registry_payload.get("items") or [] if isinstance(item, dict)]
         out.update(
             ok=True,
             latency_ms=round((time.perf_counter() - started) * 1000),
-            contract_version=health.get("contract_version"),
+            contract_version=registry_payload.get("contract_version"),
+            metric_codes=len(codes),
             contract_warning=self._client.contract_warning,
         )
         return out
@@ -203,7 +217,7 @@ class OmronSource:
     async def get_blood_pressure(self, start_date: DateStr, end_date: DateStr) -> dict[str, Any]:
         """Blood-pressure readings in a window: averages, range, AHA bands, morning vs evening."""
         try:
-            window = self._window(start_date, end_date)
+            window, clamped = self._window(start_date, end_date)
         except ValueError as exc:
             return {"error": str(exc)}
         try:
@@ -220,6 +234,9 @@ class OmronSource:
         except Exception as exc:
             return self._error(exc)
         out = A.blood_pressure(panels, self.tz, start_date, end_date)
+        if clamped:
+            out["window_clamped"] = True
+            out["warning"] = CLAMP_NOTE
         out["source"] = self.NAME
         out["sources_used"] = [self.NAME]
         out["fetch_truncated"] = truncated
@@ -235,7 +252,7 @@ class OmronSource:
     ) -> dict[str, Any]:
         """Body weight, BMI, fat, muscle, water, visceral fat, metabolism, impedance, temp."""
         try:
-            window = self._window(start_date, end_date)
+            window, clamped = self._window(start_date, end_date)
         except ValueError as exc:
             return {"error": str(exc)}
         try:
@@ -254,6 +271,9 @@ class OmronSource:
             include_series=include_series,
             max_points=max_points or self.settings.default_max_points,
         )
+        if clamped:
+            out["window_clamped"] = True
+            out["warning"] = CLAMP_NOTE
         out["source"] = self.NAME
         out["sources_used"] = [self.NAME]
         out["skipped_metrics"] = SKIPPED_METRICS

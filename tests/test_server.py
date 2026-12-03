@@ -372,7 +372,7 @@ def test_status_names_the_sources_that_were_skipped(tmp_path):
     assert status.data["server_version"] == __import__("health_mcp").__version__
 
 
-def test_data_quality_reports_the_cache_against_the_ttl_and_names_a_skipped_source(tmp_path):
+def test_data_quality_reports_the_cache_and_names_a_skipped_source(tmp_path):
     cache = CacheStore(tmp_path / "cache", {"strong": 6, "records": 1})
     settings = make_settings(tmp_path, sources="strong,records")
     out = compose_data_quality(
@@ -383,32 +383,33 @@ def test_data_quality_reports_the_cache_against_the_ttl_and_names_a_skipped_sour
     )
     assert out["sources"]["strong"] == {
         "enabled": True,
-        "cache_age_hours": None,
-        "cache_empty": True,
+        "cache_entries": 0,
+        "newest_entry_age_hours": None,
         "cache_ttl_hours": 6,
-        "refetch_on_next_call": True,
     }
     assert out["sources"]["records"] == {
         "enabled": False,
         "skip_reason": "RECORDS_API_URL and RECORDS_API_TOKEN must both be set",
     }
     assert out["timezone"] == "Europe/Berlin"
+    assert "keyed by its window" in out["note"]
 
 
-def test_data_quality_flags_a_cache_entry_past_its_ttl(tmp_path):
+def test_data_quality_counts_the_entries_and_ages_the_newest(tmp_path):
     cache = CacheStore(tmp_path / "cache", {"strong": 6})
     cache.write_json("strong", "summary", {"payload": {}})
+    cache.write_json("strong", "detail", {"payload": {}})
     settings = make_settings(tmp_path)
     sources = {"strong": FakeSource("strong")}
     fresh = compose_data_quality(sources, cache, settings)
-    assert fresh["sources"]["strong"]["refetch_on_next_call"] is False
-    assert fresh["sources"]["strong"]["cache_age_hours"] < 6
+    assert fresh["sources"]["strong"]["cache_entries"] == 2
+    assert fresh["sources"]["strong"]["newest_entry_age_hours"] < 6
 
     old = time.time() - 7 * 3600
-    os.utime(tmp_path / "cache" / "strong" / "summary.json", (old, old))
+    for name in ("summary.json", "detail.json"):
+        os.utime(tmp_path / "cache" / "strong" / name, (old, old))
     stale = compose_data_quality(sources, cache, settings)
-    assert stale["sources"]["strong"]["cache_age_hours"] >= 6
-    assert stale["sources"]["strong"]["refetch_on_next_call"] is True
+    assert stale["sources"]["strong"]["newest_entry_age_hours"] >= 6
 
 
 def test_data_quality_answers_over_mcp_without_calling_a_source(tmp_path):
@@ -423,6 +424,6 @@ def test_data_quality_answers_over_mcp_without_calling_a_source(tmp_path):
 
     out = run(go()).data
     assert out["sources"]["openwearables"]["enabled"] is True
-    assert out["sources"]["strong"]["cache_empty"] is True
+    assert out["sources"]["strong"]["newest_entry_age_hours"] is None
     assert out["sources"]["records"]["enabled"] is False
     assert "RECORDS_API_URL" in out["sources"]["records"]["skip_reason"]

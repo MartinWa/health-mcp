@@ -37,11 +37,15 @@ def registry() -> list[dict[str, str]]:
     return [{"code": code, "unit": unit, "kind": kind} for code, (unit, kind) in CODES.items()]
 
 
-def panel(at: str, systolic: float = 128, diastolic: float = 82, pulse: float | None = 61):
+def panel(
+    at: str, systolic: float | None = 128, diastolic: float | None = 82, pulse: float | None = 61
+):
     components = [
         {"metric": "systolic_bp", "value": systolic, "unit": "mmHg", "at": at, "parent_id": 1},
         {"metric": "diastolic_bp", "value": diastolic, "unit": "mmHg", "at": at, "parent_id": 1},
     ]
+    if systolic is None or diastolic is None:
+        components = [item for item in components if item["value"] is not None]
     if pulse is not None:
         components.append({"metric": "pulse", "value": pulse, "unit": "/min", "at": at})
     return {
@@ -87,6 +91,58 @@ def test_a_panel_and_its_components_count_as_one_reading(tmp_path):
     assert query["metric"] == "blood_pressure"
     assert query["level"] == "panel"
     assert query["include"] == "components"
+
+
+def test_a_panel_missing_a_component_still_counts_once(tmp_path):
+    source = omron_source(
+        tmp_path,
+        {
+            "metrics": registry(),
+            "measurements": [
+                panel("2026-08-01T06:00:00Z", diastolic=None),
+                panel("2026-08-01T20:00:00Z", systolic=134),
+            ],
+        },
+    )
+    out = run(source.get_blood_pressure("2026-08-01", "2026-08-01"))
+    assert out["readings"] == 2
+    assert out["partial_readings"] == 1
+    assert out["systolic"]["n"] == 2 and out["systolic"]["avg"] == 131.0
+    assert out["diastolic"] == {"n": 1, "avg": 82.0, "min": 82.0, "max": 82.0}
+    assert out["pulse"]["n"] == 2
+    assert out["by_period_of_day"]["evening"]["n"] == 1
+    assert out["coverage"]["days_with_readings"] == 1
+
+
+def test_a_panel_with_neither_pressure_is_not_a_reading(tmp_path):
+    source = omron_source(
+        tmp_path,
+        {
+            "metrics": registry(),
+            "measurements": [panel("2026-08-01T06:00:00Z", systolic=None, diastolic=None)],
+        },
+    )
+    out = run(source.get_blood_pressure("2026-08-01", "2026-08-01"))
+    assert out["readings"] == 0
+    assert "no systolic and diastolic components" in out["note"]
+
+
+def test_a_full_window_that_crosses_a_clock_change_is_trimmed_to_the_cap(tmp_path):
+    calls: list = []
+    source = omron_source(tmp_path, {"metrics": registry(), "measurements": []}, calls=calls)
+    out = run(source.get_blood_pressure("2024-10-25", "2029-10-28"))
+    query = dict(calls[0].params)
+    assert query["until"] == "2029-10-28T22:59:59.999999+01:00"
+    assert out["window_clamped"] is True
+    assert "last hour of the final local day" in out["warning"]
+
+
+def test_a_window_inside_the_cap_is_not_trimmed(tmp_path):
+    calls: list = []
+    source = omron_source(tmp_path, {"metrics": registry(), "measurements": []}, calls=calls)
+    out = run(source.get_blood_pressure("2024-10-25", "2029-10-27"))
+    assert dict(calls[0].params)["until"] == "2029-10-27T23:59:59.999999+02:00"
+    assert "window_clamped" not in out and "warning" not in out
 
 
 def test_an_empty_window_says_so_instead_of_averaging_nothing(tmp_path):
@@ -256,22 +312,23 @@ def test_a_reversed_range_is_rejected_before_any_call(tmp_path):
     assert calls == []
 
 
-def test_status_reads_the_liveness_endpoint(tmp_path):
+def test_status_probes_a_read_the_token_must_authorise(tmp_path):
     calls: list = []
-    source = omron_source(tmp_path, {"healthz": {"status": "ok"}}, calls=calls)
+    source = omron_source(tmp_path, {"metrics": registry()}, calls=calls)
     out = run(source.status())
     assert out["ok"] is True
     assert out["contract_version"] == "2.0"
-    assert calls[0].path.endswith("/healthz")
+    assert out["metric_codes"] == len(CODES)
+    assert calls[0].path.endswith("/metrics")
 
 
-def test_an_unreachable_status_names_the_failure(tmp_path):
+def test_a_revoked_token_makes_status_report_the_failure(tmp_path):
     def boom(_):
-        raise RuntimeError("connection refused")
+        raise RuntimeError("omron rejected the token")
 
-    out = run(omron_source(tmp_path, {"healthz": boom}).status())
+    out = run(omron_source(tmp_path, {"metrics": boom}).status())
     assert out["ok"] is False
-    assert "connection refused" in out["error"]
+    assert "rejected the token" in out["error"]
 
 
 def test_the_tools_are_the_two_this_source_owns(tmp_path):

@@ -1404,12 +1404,15 @@ def blood_pressure(
             code = str(component.get("metric") or "")
             if code in values:
                 values[code] = _number(component.get("value"), 1)
-        if values["systolic_bp"] is None or values["diastolic_bp"] is None:
+        if values["systolic_bp"] is None and values["diastolic_bp"] is None:
             continue
         readings.append({"at": str(panel.get("at") or ""), **values})
     out: dict[str, Any] = {
         "period": {"start": start_date, "end": end_date},
         "readings": len(readings),
+        "partial_readings": sum(
+            1 for row in readings if row["systolic_bp"] is None or row["diastolic_bp"] is None
+        ),
     }
     if not readings:
         out["note"] = (
@@ -1446,7 +1449,9 @@ def blood_pressure(
     out["seven_day_delta"] = _blood_pressure_delta(readings, end_date)
     out["definition"] = (
         "One reading per blood-pressure panel: its systolic, diastolic and pulse components are "
-        "one measurement, never three. Categories are AHA systolic bands (normal under 120, "
+        "one measurement, never three. A panel that arrives without one of the two pressures is "
+        "still one reading and its present values are averaged; `partial_readings` counts those. "
+        "Categories are AHA systolic bands (normal under 120, "
         "elevated 120-129, stage 1 130-139, stage 2 140 and over) and are not a diagnosis. "
         "Morning is before 12:00 in the installation time zone."
     )

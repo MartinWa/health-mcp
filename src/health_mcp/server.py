@@ -685,7 +685,9 @@ def compose_data_quality(
     """Per source: how old the data it will serve is, and why one is not served.
 
     Local only, so it answers with every source down: `get_status` adds the
-    upstream liveness probe this deliberately leaves out.
+    upstream liveness probe this deliberately leaves out. The cache is keyed by
+    query, so a fresh entry says nothing about another range; the age is the
+    newest entry this source holds, not a promise about the next call.
     """
     cached = cache.info()["namespaces"]
     per_source: dict[str, Any] = {}
@@ -693,16 +695,22 @@ def compose_data_quality(
         if name not in sources:
             per_source[name] = {"enabled": False, "skip_reason": (skipped or {}).get(name)}
             continue
-        age = (cached.get(name) or {}).get("newest_age_hours")
-        ttl = cache.ttl_hours(name)
+        block = cached.get(name) or {}
         per_source[name] = {
             "enabled": True,
-            "cache_age_hours": age,
-            "cache_empty": age is None,
-            "cache_ttl_hours": ttl,
-            "refetch_on_next_call": age is None or age >= ttl,
+            "cache_entries": block.get("files", 0),
+            "newest_entry_age_hours": block.get("newest_age_hours"),
+            "cache_ttl_hours": cache.ttl_hours(name),
         }
-    return {"today": today_local(settings.tz), "timezone": settings.tz, "sources": per_source}
+    return {
+        "today": today_local(settings.tz),
+        "timezone": settings.tz,
+        "note": (
+            "cache_entries counts the cached queries this source holds; each is keyed by its "
+            "window, so a different range refetches even when the newest entry is fresh"
+        ),
+        "sources": per_source,
+    }
 
 
 def compose_refresh(sources: Mapping[str, Source], source: str = "all") -> dict[str, Any]:

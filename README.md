@@ -131,10 +131,12 @@ A locally rejected argument (a reversed range, a range over 1830 days) answers
 both the requested span and the cap — an upstream failure keeps
 `source: openwearables`/`strong` and its `cache_age_hours`. In
 `get_status`, `cache_age_hours: null` means nothing is cached yet and the source
-block says so with `cache_empty: true`. `get_data_quality` answers the same
+block says so with `cache_empty: true`. `get_data_quality` answers the cache
 question without calling upstream, so it replies with every source down: per
-source, the cache age against its TTL (`refetch_on_next_call`), and the
-`skip_reason` of a source this deployment does not serve.
+source, how many cached queries it holds and how old the newest one is against
+its TTL, plus the `skip_reason` of a source this deployment does not serve. Each
+cached query is keyed by its own window, so the age is the newest entry the
+source holds and not a promise that the next call is a cache hit.
 A single Open Wearables block that fails (for example an upstream 500 on activity)
 is named in `missing` as `openwearables.<block>` and carries the upstream message
 in its `error` field, so a broken source never reads as "no data". A block whose
@@ -156,9 +158,15 @@ The omron-data tools are panel-aware. `get_blood_pressure` counts one reading pe
 blood-pressure panel — its systolic, diastolic and pulse components are that one
 reading, never three — and reports the averages and min/max, AHA systolic bands,
 the morning/evening split, the first and last reading, the last seven days against
-the seven before them, and how many days of the window carry a reading. A window
-with no readings says `no readings in this range` and carries no averages instead
-of a row of zeros. `get_body_composition` reports the nine unambiguous body
+the seven before them, and how many days of the window carry a reading. A panel
+that arrives without one of the two pressures is still one reading: its present
+values are averaged, `partial_readings` counts those, and a panel with neither is
+not a reading at all. A window with no readings says `no readings in this range`
+and carries no averages instead of a row of zeros. Upstream caps a request at
+1830 days of *elapsed* time, so a maximal window that crosses a clock change is
+trimmed by that hour and answers `window_clamped: true` with a `warning` naming
+what fell outside the request. `get_body_composition` reports the nine
+unambiguous body
 metrics the upstream registry lists, and says why `fat_mass`,
 `average_weight_reported` and `average_fat_mass` are skipped: that export's own
 labels are wrong about what those columns hold. A break of more than 45 days
