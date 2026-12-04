@@ -12,6 +12,7 @@ README\.md:.*MartinWa/health-mcp|badges for this project; the owner handle is th
 SECURITY\.md:.*MartinWa/health-mcp|private advisory reporting form for this project; the owner handle is the intentional public namespace
 CLA\.md:.*MartinWa/health-mcp|names the licensor repository; the owner handle is the intentional public namespace
 check_container\.sh:.*"synthetic-ci-token-never-used-for-runtime"|the container gate's own placeholder token, exercised only against the image healthcheck; never a credential
+check_container\.sh:.*HEALTH_MCP_SECRET_KEY=synthetic-ci-settings-key-0123456789abcdef|the container gate's own placeholder session key, exercised only against a throwaway image; never a credential
 test_pii_audit\.py:.*9f2c1d7e4b8a6c3f5e0d2b9a7c4f1e8d|synthetic fixture: this file exists to prove the audit rejects this value
 test_pii_audit\.py:.*nas\.lan|synthetic fixture: this file exists to prove the audit rejects this value
 test_pii_audit\.py:.*recorder\.local|synthetic fixture: this file exists to prove the audit rejects this value
@@ -23,3 +24,11 @@ README\.md:.*MCP_BEARER_TOKENS="pi:|documented shell idiom that hashes a locally
 test_pii_audit\.py:.*C:/Users/someone|synthetic absolute path in the worktree .git fixture: this file exists to prove the audit rejects one
 test_pii_audit\.py:.*"token": "9f2c1d7e4b8a6c3f"|synthetic JSON body fixture: this file exists to prove the audit rejects one
 test_pii_audit\.py:.*hunter2hunter2|synthetic weak-password fixture: this file exists to prove the audit rejects one
+config\.py:.*"token": "omron_api_token"|the file-to-Settings field map names a field, not a credential
+config\.py:.*"token": "strong_api_token"|the file-to-Settings field map names a field, not a credential
+config\.py:.*"token": "records_api_token"|the file-to-Settings field map names a field, not a credential
+test_asgi\.py:.*synthetic-settings-key-0123456789abcdef|synthetic session-signing key used to exercise the cookie path; never a credential
+test_settings_page\.py:.*synthetic-settings-key-0123456789abcdef|synthetic session-signing key used to exercise the cookie path; never a credential
+test_settings_page\.py:.*"token": "synthetic-stored-token"|synthetic settings-file fixture: this file exists to prove a stored token is not echoed
+test_settings_page\.py:.*"token": "synthetic-token"|synthetic settings-file fixture
+test_settings_file\.py:.*"token": "synthetic-token"|synthetic settings-file fixture

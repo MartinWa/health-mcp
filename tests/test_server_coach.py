@@ -338,6 +338,19 @@ def test_goal_progress_uses_the_health_info_goal_and_labels_overrides(tmp_path):
     assert override["target_source"] == "argument_override"
 
 
+def test_goal_progress_refuses_weight_when_the_metric_is_switched_off(tmp_path):
+    settings = all_settings(tmp_path)
+    settings._file.metrics.disabled = ["body_weight"]
+    sources = sources_with_context(tmp_path, settings=settings)
+
+    out = run(
+        compose_goal_progress(sources, "2026-11-01", "2026-11-30", "weight", settings=settings)
+    )
+
+    assert set(out) == {"error"}
+    assert "body_weight" in out["error"]
+
+
 def test_goal_progress_for_workouts_comes_from_health_info_too(tmp_path):
     sources = sources_with_context(tmp_path)
     calls: list[list[str] | None] = []

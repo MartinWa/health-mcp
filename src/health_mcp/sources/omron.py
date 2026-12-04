@@ -10,7 +10,9 @@ Its `Z` timestamps came from a wall-clock CSV import, so they are absolute only
 relative to the installation's zone: every window here is built from local
 calendar dates, and every answer is grouped on the local day.
 
-GET only, like every source; `tests/test_sources_readonly.py` holds that line.
+Reads are GET everywhere, except the one post in `sources/records.py`; the writes
+are health-info's create and nothing here writes. `tests/test_sources_readonly.py`
+holds that line.
 """
 
 from __future__ import annotations
@@ -73,10 +75,14 @@ SKIPPED_METRICS: dict[str, str] = {
 
 
 def configured(settings: Settings) -> bool:
-    return bool(settings.omron_api_url and settings.omron_api_token)
+    return bool(settings.source_enabled(NAME)) and bool(
+        settings.omron_api_url and settings.omron_api_token
+    )
 
 
 def skip_reason(settings: Settings) -> str:
+    if not settings.source_enabled(NAME):
+        return "disabled in the settings file"
     return "OMRON_API_URL and OMRON_API_TOKEN must both be set"
 
 
@@ -187,6 +193,16 @@ class OmronSource:
                     "kind": item.get("kind"),
                 }
         return registry
+
+    async def weight_points(self, start: str, end: str) -> tuple[list[tuple[str, float]], bool]:
+        """Body weight as local (day, kg): the newest reading wins its day."""
+        window, _ = self._window(start, end)
+        rows, truncated = await self._client.pages(
+            "measurements",
+            {**window, "metric": "body_weight", "level": "panel"},
+            page_size=MAX_PAGE_SIZE,
+        )
+        return A.day_points(rows, self.tz), truncated
 
     async def status(self) -> dict[str, Any]:
         """Probe a read the token must authorise: `/healthz` answers 200 after a revocation."""

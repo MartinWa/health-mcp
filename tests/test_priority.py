@@ -1,0 +1,341 @@
+"""The metric vocabulary, the per-day resolver and the selection filter."""
+
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+from helpers import FakeSource, all_settings, write_file
+
+from health_mcp import analysis, priority
+from health_mcp.config import load_settings
+from health_mcp.server import create_server
+
+
+def test_every_spelling_resolves_to_its_registry_code():
+    assert priority.normalise("weight") == "body_weight"
+    assert priority.normalise(" BodyWeight ") == "body_weight"
+    assert priority.normalise("bp") == "blood_pressure"
+    assert priority.normalise("heart_rate") == "pulse"
+    assert priority.normalise("waistline") is None
+
+
+def test_an_unknown_name_is_refused_by_name():
+    with pytest.raises(ValueError, match="waistline"):
+        priority.require("waistline")
+
+
+def test_every_code_has_answer_keys_and_no_order_names_an_unknown_code():
+    assert set(priority.ANSWER_KEYS) == set(priority.CODES)
+    assert set(priority.ORDER) <= set(priority.CODES)
+
+
+def test_the_first_source_in_order_wins_each_day():
+    resolved = priority.resolve(
+        {
+            "omron": [("2026-01-02", 80.0)],
+            "openwearables": [("2026-01-01", 81.0), ("2026-01-02", 79.0)],
+            "records": [("2026-01-01", 82.0), ("2026-01-03", 83.0)],
+        },
+        ["omron", "openwearables", "records"],
+    )
+    assert resolved["points"] == [
+        ["2026-01-01", 81.0, "openwearables"],
+        ["2026-01-02", 80.0, "omron"],
+        ["2026-01-03", 83.0, "records"],
+    ]
+    assert resolved["sources_used"] == ["openwearables", "omron", "records"]
+
+
+def test_two_readings_on_one_day_keep_the_last_one_seen():
+    resolved = priority.resolve(
+        {"openwearables": [("2026-01-01", 80.0), ("2026-01-01", 79.0)]}, ["openwearables"]
+    )
+    assert resolved["points"] == [["2026-01-01", 79.0, "openwearables"]]
+
+
+def test_a_source_change_between_two_segments_is_a_seam_with_its_step():
+    resolved = priority.resolve(
+        {
+            "records": [("2024-02-20", 60.0), ("2024-02-21", 60.2), ("2024-02-22", 60.4)],
+            "omron": [("2024-02-23", 66.0), ("2024-02-24", 66.1)],
+        },
+        ["omron", "records"],
+    )
+    assert [segment["source"] for segment in resolved["segments"]] == ["records", "omron"]
+    assert resolved["seams"] == [
+        {
+            "date": "2024-02-23",
+            "from_source": "records",
+            "to_source": "omron",
+            "step": 5.6,
+        }
+    ]
+    assert resolved["switches"] == 0
+
+
+def test_a_one_day_fallback_is_counted_not_seamed():
+    resolved = priority.resolve(
+        {
+            "omron": [("2026-01-01", 80.0), ("2026-01-03", 80.4)],
+            "openwearables": [("2026-01-02", 74.0)],
+        },
+        ["omron", "openwearables"],
+    )
+    assert resolved["seams"] == []
+    assert resolved["switches"] == 2
+
+
+def test_a_single_source_is_a_pass_through():
+    resolved = priority.resolve({"records": [("2026-01-01", 70.0)]}, ["records"])
+    assert resolved["sources_used"] == ["records"]
+    assert resolved["seams"] == []
+    assert resolved["switches"] == 0
+    assert resolved["segments"] == [
+        {"source": "records", "from": "2026-01-01", "to": "2026-01-01", "n": 1, "days": 1}
+    ]
+
+
+def test_an_empty_window_or_an_empty_order_answers_empty():
+    empty = {"points": [], "segments": [], "seams": [], "switches": 0, "sources_used": []}
+    assert priority.resolve({}, ["omron"]) == empty
+    assert priority.resolve({"omron": [("2026-01-01", 80.0)]}, []) == empty
+
+
+def test_disabling_a_metric_drops_its_keys_at_every_depth():
+    payload = {
+        "weight": {"start_kg": 80.0},
+        "metrics": {"body_weight": {"n": 1}, "bmi": {"n": 1}},
+        "sleep": {"avg_hours": 7.0},
+        "rows": [{"body_weight": 80.0, "date": "2026-01-01"}],
+    }
+    dropped = priority.apply_disabled(payload, ["body_weight"])
+    assert "weight" not in dropped
+    assert dropped["metrics"] == {"bmi": {"n": 1}}
+    assert dropped["sleep"] == {"avg_hours": 7.0}
+    assert dropped["rows"] == [{"date": "2026-01-01"}]
+
+
+def test_the_lifted_load_survives_where_the_body_weight_does_not():
+    payload = {
+        "weight_kg": 80.0,
+        "lifting_sets": [{"weight_kg": 60.0, "reps": 5}],
+        "records": [{"weight_kg": 62.5}],
+    }
+    dropped = priority.apply_disabled(payload, ["body_weight"])
+    assert "weight_kg" not in dropped
+    assert dropped["lifting_sets"] == [{"weight_kg": 60.0, "reps": 5}]
+    assert dropped["records"] == [{"weight_kg": 62.5}]
+
+
+def test_the_answer_map_covers_the_keys_the_panels_really_use():
+    assert {"avg_systolic", "avg_diastolic"} <= set(priority.ANSWER_KEYS["blood_pressure"])
+    assert {"avg_resting_hr", "resting_heart_rate_bpm"} <= set(priority.ANSWER_KEYS["pulse"])
+
+
+def test_nothing_is_dropped_when_nothing_is_disabled():
+    payload = {"weight": {"start_kg": 80.0}}
+    assert priority.apply_disabled(payload, []) == payload
+
+
+# -- the answer walk: every registered tool, every key, against the output map ---------
+
+# Keys that look like a metric but are not one, each with its own reason. The walk also
+# fails when an entry here goes unused, so a future key cannot be exempted by adding a line.
+EXEMPT_KEYS: dict[str, str] = {
+    "weight_kg": "the lifted load under sets and records, not the body weight",
+    "top_weight_kg": "the heaviest lifted set, not the body weight",
+    "volume_kg": "the lifted volume, not the body weight",
+    "est_1rm_kg": "an estimate computed from the lifted load, not the body weight",
+    "sessions": "strong's list of lifting sessions, not the workout count",
+    "last_session": "strong's newest lifting session, not the workout count",
+    "workout_minutes": "minutes trained that day, not a session count",
+    "weight_sources": "which source supplied the weight, not the weight",
+}
+METRIC_STEMS = (
+    "weight",
+    "body_fat",
+    "bmi",
+    "muscle",
+    "water",
+    "visceral",
+    "metabolism",
+    "impedance",
+    "temperature",
+    "systolic",
+    "diastolic",
+    "pulse",
+    "resting",
+    "heart_rate",
+    "waist",
+    "workout",
+    "session",
+)
+
+
+def _stub_sources() -> dict[str, FakeSource]:
+    """Every source as a double, carrying one of each metric the answers can report."""
+    return {
+        "openwearables": FakeSource(
+            "openwearables",
+            overview={
+                "sleep": {"avg_hours": 7.0},
+                "activity": {"avg_steps": 9000},
+                "recovery": {"avg_resting_hr": 52},
+                "workouts": {"count": 3},
+                "muscle_mass_kg": 34.0,
+            },
+            daily={"weight_kg": 80.0, "sleep_hours": 7.0, "resting_heart_rate_bpm": 50},
+            weight_points=[("2026-01-01", 80.0), ("2026-01-02", 79.5)],
+            sleep_hours={"2026-01-01": 7.0},
+            volume={"2026-01-01": 500.0},
+        ),
+        "strong": FakeSource(
+            "strong",
+            overview={
+                "volume_kg": 1000.0,
+                "sessions": 2,
+                "exercises": [{"top_weight_kg": 100.0, "est_1rm_kg": 120.0, "volume_kg": 300.0}],
+            },
+            daily={
+                "lifting_volume_kg": 100.0,
+                "sets": [{"weight_kg": 60.0, "reps": 5, "volume_kg": 300.0}],
+                "last_session": {"date": "2026-01-01"},
+            },
+            volume={"2026-01-01": 500.0},
+        ),
+        "records": FakeSource("records"),
+        "omron": FakeSource("omron"),
+    }
+
+
+def _answers(mcp) -> dict[str, object]:
+    """The answer of every registered tool, with a refused call counting as its error."""
+
+    async def go() -> dict[str, object]:
+        out: dict[str, object] = {}
+        for tool in await mcp.list_tools():
+            required = (tool.parameters or {}).get("required", [])
+            try:
+                result = await tool.run({name: "2026-01-01" for name in required})
+            except Exception as exc:
+                out[tool.name] = {"error": str(exc)}
+                continue
+            out[tool.name] = getattr(result, "structured_content", None) or {"error": "empty"}
+        return out
+
+    return asyncio.run(go())
+
+
+def _paths(answer, path: tuple[str, ...] = ()):
+    """Every dict key of an answer, with the keys above it as its path."""
+    if isinstance(answer, dict):
+        for key, value in answer.items():
+            yield path + (str(key),)
+            yield from _paths(value, path + (str(key),))
+    elif isinstance(answer, list):
+        for item in answer:
+            yield from _paths(item, path + ("[]",))
+
+
+def _is_metric_looking(leaf: str, names: set[str]) -> bool:
+    return leaf in names or any(stem in leaf for stem in METRIC_STEMS)
+
+
+def _metric_names() -> set[str]:
+    names = {spelling for spellings in priority.SPELLINGS.values() for spelling in spellings}
+    for keys in priority.ANSWER_KEYS.values():
+        names.update(keys)
+    return {name.casefold() for name in names}
+
+
+def _settings(tmp_path, monkeypatch, disabled_metrics: list[str]):
+    monkeypatch.chdir(tmp_path)
+    return load_settings(write_file(tmp_path, {"metrics": {"disabled": disabled_metrics}}))
+
+
+def _stub_server(settings):
+    return create_server(settings, sources=_stub_sources())
+
+
+def test_no_answer_carries_a_metric_key_the_output_map_does_not_cover(tmp_path):
+    mcp = _stub_server(all_settings(tmp_path))
+    answers = _answers(mcp)
+    assert sorted(answers) == sorted(tool.name for tool in asyncio.run(mcp.list_tools()))
+    names = _metric_names()
+    covered = {key for keys in priority.ANSWER_KEYS.values() for key in keys}
+    unused = set(EXEMPT_KEYS)
+    flagged: list[str] = []
+    for tool, answer in answers.items():
+        for path in _paths(answer):
+            leaf = path[-1].casefold()
+            if leaf in EXEMPT_KEYS:
+                unused.discard(leaf)
+                # A lifted load nested in an answer must sit under a lifting key; at the top
+                # of one it is the body weight, which its own code owns.
+                if leaf in priority.LIFTED_KEYS and len(path) > 1:
+                    assert priority.is_lifted(path), f"{tool}.{'.'.join(path)} is a body weight"
+                continue
+            if leaf in covered or not _is_metric_looking(leaf, names):
+                continue
+            flagged.append(f"{tool}.{'.'.join(path)}")
+    assert not flagged, f"metric keys the output map does not cover: {flagged}"
+    assert not unused, f"exemptions no answer uses: {sorted(unused)}"
+
+
+@pytest.mark.parametrize("code", list(priority.CODES))
+def test_a_disabled_metric_leaves_no_answer_carrying_its_keys(tmp_path, monkeypatch, code):
+    answers = _answers(_stub_server(_settings(tmp_path, monkeypatch, [code])))
+    kept = [
+        f"{tool}.{'.'.join(path)}"
+        for tool, answer in answers.items()
+        for path in _paths(answer)
+        if path[-1] in priority.ANSWER_KEYS[code]
+        and not (path[-1] in priority.LIFTED_KEYS and priority.is_lifted(path))
+    ]
+    assert not kept, f"{code} is disabled but still answered: {kept}"
+
+
+def test_disabling_weight_keeps_what_was_lifted(tmp_path, monkeypatch):
+    answers = _answers(_stub_server(_settings(tmp_path, monkeypatch, ["weight"])))
+    checkin = answers["get_daily_checkin"]
+    assert "weight_kg" not in checkin
+    assert checkin["lifting_sets"] == [{"weight_kg": 60.0, "reps": 5, "volume_kg": 300.0}]
+
+
+# -- readings near midnight land on their local day ------------------------------------
+
+
+def test_body_composition_keeps_one_point_per_local_day():
+    rows = [
+        {"metric": "body_weight", "at": "2026-01-05T23:30:00Z", "value": 80.0},
+        {"metric": "body_weight", "at": "2026-01-06T00:30:00Z", "value": 79.0},
+    ]
+    out = analysis.body_composition(
+        rows, {"body_weight": "kg"}, "Europe/Stockholm", include_series=True
+    )
+    weight = out["metrics"]["body_weight"]
+    assert weight["n"] == 1
+    assert weight["series"]["dates"] == ["2026-01-06"]
+    assert weight["series"]["values"] == [79.0]
+    assert weight["first"] == {"date": "2026-01-06", "value": 79.0}
+
+
+def test_a_summer_reading_lands_on_the_day_it_wears_locally():
+    rows = [
+        {"metric": "body_weight", "at": "2026-07-01T22:30:00Z", "value": 78.0},
+        {"metric": "body_weight", "at": "2026-07-03T23:30:00Z", "value": 77.0},
+    ]
+    out = analysis.body_composition(rows, {}, "Europe/Stockholm", include_series=True)
+    assert out["metrics"]["body_weight"]["series"]["dates"] == ["2026-07-02", "2026-07-04"]
+
+
+def test_day_points_reads_a_date_row_and_a_stamps_local_day():
+    rows = [
+        {"metric": "body_weight", "date": "2026-01-01", "value": 60.0},
+        {"metric": "body_weight", "at": "2026-07-01T22:30:00Z", "value": 78.0},
+    ]
+    assert analysis.day_points(rows, "Europe/Stockholm") == [
+        ("2026-01-01", 60.0),
+        ("2026-07-02", 78.0),
+    ]

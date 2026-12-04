@@ -79,7 +79,7 @@ hits="$(
 )"
 # Any URL whose host is not a known public host fails the audit, so a private
 # domain cannot be added by habit.
-public_hosts='(files[.]pythonhosted[.]org|pypi[.]org|github[.]com|raw[.]githubusercontent[.]com|img[.]shields[.]io|ghcr[.]io|openwearables[.]io|modelcontextprotocol[.]io|polyformproject[.]org|cla-assistant[.]io|www[.]harmonyagreements[.]org|([A-Za-z0-9-]+[.])?example[.]com|([A-Za-z0-9-]+[.])?example[.]org|localhost|127[.]0[.]0[.]1|0[.]0[.]0[.]0|strong[.]test|ow[.]test|records[.]test|test|x)'
+public_hosts='(files[.]pythonhosted[.]org|pypi[.]org|github[.]com|raw[.]githubusercontent[.]com|img[.]shields[.]io|ghcr[.]io|openwearables[.]io|modelcontextprotocol[.]io|polyformproject[.]org|cla-assistant[.]io|www[.]harmonyagreements[.]org|([A-Za-z0-9-]+[.])?example[.]com|([A-Za-z0-9-]+[.])?example[.]org|localhost|127[.]0[.]0[.]1|0[.]0[.]0[.]0|([A-Za-z0-9-]+[.])?test|x)'
 
 urls="$(rg -n --hidden -o "${excludes[@]}" 'https?://[A-Za-z0-9._-]+' . 2>/dev/null)"
 if [[ $? -gt 1 ]]; then

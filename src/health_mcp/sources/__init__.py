@@ -71,25 +71,13 @@ def exposure() -> dict[str, frozenset[str]]:
 
 
 def plan_sources(settings: Settings) -> Plan:
-    allowed = settings.source_allowlist()
-    if allowed:
-        unknown = [name for name in allowed if name not in NAMES]
-        if unknown:
-            valid = ", ".join(NAMES)
-            raise ValueError(f"Unknown source(s) {unknown}; valid sources: {valid}")
-        candidates = [spec for spec in MODULES if spec.name in allowed]
-    else:
-        candidates = list(MODULES)
     enabled: list[SourceSpec] = []
     skipped: dict[str, str] = {}
-    for spec in candidates:
+    for spec in MODULES:
         if spec.configured(settings):
             enabled.append(spec)
             continue
-        reason = spec.skip_reason(settings)
-        if allowed:
-            reason += " (listed in SOURCES, so this deployment expects it)"
-        skipped[spec.name] = reason
+        skipped[spec.name] = spec.skip_reason(settings)
     return Plan(tuple(enabled), skipped)
 
 
@@ -110,17 +98,11 @@ def build_sources(
     settings: Settings, cache: CacheStore, *, plan: Plan | None = None
 ) -> dict[str, Source]:
     plan = plan or plan_sources(settings)
-    if not plan.enabled:
-        raise RuntimeError(
-            "No sources are configured. Set OW_API_KEY/OW_USER_ID/OW_BASE_URL and/or "
-            "STRONG_API_URL/STRONG_API_TOKEN and/or RECORDS_API_URL/RECORDS_API_TOKEN "
-            "and/or OMRON_API_URL/OMRON_API_TOKEN (see .env.example)."
-        )
-    log_sources(plan, settings)
+    log_sources(plan)
     return {spec.name: spec.build(settings, cache) for spec in plan.enabled}
 
 
-def log_sources(plan: Plan, settings: Settings) -> None:
+def log_sources(plan: Plan) -> None:
     """One startup line naming what is live, so a missing file is not invisible."""
     log.info(
         "sources",
@@ -131,10 +113,5 @@ def log_sources(plan: Plan, settings: Settings) -> None:
             }
         },
     )
-    requested = set(settings.source_allowlist() or ())
-    for name, reason in plan.skipped.items():
-        if name in requested:
-            log.warning(
-                "source listed in SOURCES is not configured",
-                extra={"fields": {"source": name, "reason": reason}},
-            )
+    if not plan.enabled:
+        log.warning("no source is configured; set one up on /settings or in .env")

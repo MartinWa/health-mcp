@@ -71,10 +71,14 @@ EXPOSURE: dict[str, frozenset[str]] = {
 
 
 def configured(settings: Settings) -> bool:
-    return bool(settings.ow_api_key and settings.ow_user_id and settings.ow_base_url)
+    return bool(settings.source_enabled(NAME)) and bool(
+        settings.ow_api_key and settings.ow_user_id and settings.ow_base_url
+    )
 
 
 def skip_reason(settings: Settings) -> str:
+    if not settings.source_enabled(NAME):
+        return "disabled in the settings file"
     return "OW_API_KEY, OW_USER_ID and OW_BASE_URL must all be set"
 
 
@@ -207,7 +211,7 @@ class OpenWearablesSource:
         return filtered, truncated
 
     async def _weight_df(self, start: str, end: str) -> tuple[pd.DataFrame, bool]:
-        key = f"weight-{start}_{end}"
+        key = f"weight-daily-{start}_{end}"
         cached = self.cache.read_parquet(self.cache_namespace, key)
         if cached is not None:
             return cached, False
@@ -217,8 +221,12 @@ class OpenWearablesSource:
             raw = raw[raw["type"] == "weight"].copy()
             raw["date"] = to_local_dates(raw["timestamp"], self.tz).dt.strftime(DATE_FMT)
             raw = raw.rename(columns={"value": "weight_kg"})
-            raw = raw[["date", "weight_kg"]]
+            raw["_at"] = pd.to_datetime(
+                raw["timestamp"], format="ISO8601", utc=True, errors="coerce"
+            )
             raw = filter_range(raw, "date", start, end, self.tz)
+            raw = raw.sort_values("_at").drop_duplicates(subset=["date"], keep="last")
+            raw = raw[["date", "weight_kg", "_local_date"]].reset_index(drop=True)
             if not page.truncated:
                 self.cache.write_parquet(self.cache_namespace, key, raw)
             return raw, page.truncated
@@ -708,6 +716,12 @@ class OpenWearablesSource:
                 "workouts": workouts_pair[1],
             }
             out["fetch_truncated"] = truncated
+            if isinstance(out.get("weight"), dict):
+                out["weight"]["source"] = self.NAME
+            out["definition"] = (
+                f"{out['definition']} The weight day count is {self.NAME}'s own, so it can "
+                "differ from the merged weight get_overview reports for the same period."
+            )
             if any(truncated.values()):
                 out["complete"] = False
                 out["warning"] = (

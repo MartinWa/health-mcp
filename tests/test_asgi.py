@@ -10,6 +10,8 @@ from helpers import FakeSource, both_settings
 from health_mcp.asgi import BearerAuthMiddleware, create_app
 from health_mcp.config import hash_token
 
+SECRET = "synthetic-settings-key-0123456789abcdef"
+
 
 def run(coro):
     return asyncio.run(coro)
@@ -97,7 +99,8 @@ def test_create_app_refuses_to_start_without_a_bearer_token(tmp_path):
         create_app(settings, sources={"strong": FakeSource("strong")})
 
 
-def test_http_endpoint_401_without_token_and_healthz_200(tmp_path):
+def test_http_endpoint_401_without_token_and_healthz_200(tmp_path, monkeypatch):
+    monkeypatch.setenv("HEALTH_MCP_SECRET_KEY", SECRET)
     settings = both_settings(tmp_path, mcp_bearer_tokens=f"test:{hash_token('good-token')}")
     app = create_app(settings, sources={"strong": FakeSource("strong")})
 
@@ -109,7 +112,8 @@ def test_http_endpoint_401_without_token_and_healthz_200(tmp_path):
     assert unauthorized.status_code == 401
 
 
-def test_initialize_succeeds_with_a_valid_token(tmp_path):
+def test_initialize_succeeds_with_a_valid_token(tmp_path, monkeypatch):
+    monkeypatch.setenv("HEALTH_MCP_SECRET_KEY", SECRET)
     settings = both_settings(tmp_path, mcp_bearer_tokens=f"test:{hash_token('good-token')}")
     app = create_app(settings, sources={"strong": FakeSource("strong")})
     inner = app.app
@@ -141,3 +145,18 @@ def test_initialize_succeeds_with_a_valid_token(tmp_path):
     response = run(go())
     assert response.status_code == 200
     assert "jsonrpc" in json.dumps(response.text)
+
+
+def test_http_mode_without_a_secret_key_refuses_to_start(tmp_path, monkeypatch):
+    monkeypatch.delenv("HEALTH_MCP_SECRET_KEY", raising=False)
+    monkeypatch.delenv("HEALTH_MCP_SECRET_KEY_FILE", raising=False)
+    settings = both_settings(tmp_path, mcp_bearer_tokens=f"test:{hash_token('good-token')}")
+    with pytest.raises(RuntimeError, match="HEALTH_MCP_SECRET_KEY"):
+        create_app(settings, sources={"strong": FakeSource("strong")})
+
+
+def test_a_placeholder_secret_key_is_refused(tmp_path, monkeypatch):
+    monkeypatch.setenv("HEALTH_MCP_SECRET_KEY", "replace-with-a-long-random-value")
+    settings = both_settings(tmp_path, mcp_bearer_tokens=f"test:{hash_token('good-token')}")
+    with pytest.raises(RuntimeError, match="placeholder"):
+        create_app(settings, sources={"strong": FakeSource("strong")})

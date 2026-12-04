@@ -55,6 +55,26 @@ def attach_series(
     return stats
 
 
+def day_points(rows: Sequence[Mapping[str, Any]], tz: str) -> list[tuple[str, float]]:
+    """One value per local day from raw readings: the newest stamp wins the day."""
+    stamps = pd.Series(
+        [str(row.get("at") or row.get("recorded_at") or row.get("date") or "") for row in rows],
+        dtype="string",
+    )
+    days = to_local_dates(stamps, tz)
+    instants: Any = pd.to_datetime(stamps, format="ISO8601", utc=True, errors="coerce")
+    chosen: dict[str, tuple[Any, float]] = {}
+    for row, day, instant in zip(rows, days, instants, strict=False):
+        code = local_day_str(day)
+        value = _number(row.get("value"), 2)
+        if not code or value is None:
+            continue
+        current = chosen.get(code)
+        if current is None or (pd.notna(instant) and (pd.isna(current[0]) or instant > current[0])):
+            chosen[code] = (instant, value)
+    return [(code, chosen[code][1]) for code in sorted(chosen)]
+
+
 def _need(df: pd.DataFrame, cols: Sequence[str]) -> str | None:
     if df is None or len(df) == 0:
         return "No data for this period"
@@ -1512,14 +1532,16 @@ def body_composition(
         collected.setdefault(code, []).append((str(row.get("at") or ""), value))
     metrics: dict[str, Any] = {}
     for code in sorted(collected):
-        points = sorted(collected[code])
-        stamps = [stamp for stamp, _value in points]
-        local = _omron_local(stamps, tz)
-        pairs = [
-            ("" if stamp is None else str(stamp)[:10], value)
-            for stamp, (_at, value) in zip(local, points, strict=True)
-        ]
-        pairs = [(day, value) for day, value in pairs if day]
+        readings = collected[code]
+        local = _omron_local([stamp for stamp, _value in readings], tz)
+        newest: dict[str, tuple[Any, float]] = {}
+        for (_stamp, value), instant in zip(readings, local, strict=True):
+            if instant is None:
+                continue
+            day = str(instant)[:10]
+            if day not in newest or instant > newest[day][0]:
+                newest[day] = (instant, value)
+        pairs = [(day, newest[day][1]) for day in sorted(newest)]
         if not pairs:
             continue
         parts = _parts(pairs, gap_days)

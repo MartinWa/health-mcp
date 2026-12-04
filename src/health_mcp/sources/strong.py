@@ -89,10 +89,14 @@ EXPOSURE: dict[str, frozenset[str]] = {
 
 
 def configured(settings: Settings) -> bool:
-    return bool(settings.strong_api_url and settings.strong_api_token)
+    return bool(settings.source_enabled(NAME)) and bool(
+        settings.strong_api_url and settings.strong_api_token
+    )
 
 
 def skip_reason(settings: Settings) -> str:
+    if not settings.source_enabled(NAME):
+        return "disabled in the settings file"
     return "STRONG_API_URL and STRONG_API_TOKEN must both be set"
 
 

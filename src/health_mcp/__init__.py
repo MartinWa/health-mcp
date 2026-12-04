@@ -1,4 +1,4 @@
-"""health-mcp: one MCP endpoint over read-only personal health sources."""
+"""health-mcp: one MCP endpoint over personal health sources, read by GET."""
 
 import os
 from importlib.metadata import PackageNotFoundError, version

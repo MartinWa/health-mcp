@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import time
 
@@ -13,14 +14,18 @@ from helpers import (
     records_settings,
     records_source,
     strong_settings,
+    write_file,
 )
 
+from health_mcp import sources as registry
 from health_mcp import tools as tools_module
+from health_mcp.config import load_settings
 from health_mcp.server import (
     COMPOSITE_EXPOSURE,
     compose_checkin,
     compose_correlation,
     compose_data_quality,
+    compose_goal_progress,
     compose_overview,
     compose_refresh,
     compose_status,
@@ -49,8 +54,9 @@ def test_strong_only_install_registers_no_openwearables_tools(tmp_path):
     assert "get_lifting_summary" in names
     assert "get_weight_trend" not in names
     assert "get_overview" in names
-    for name in COMPOSITE_EXPOSURE:
+    for name in set(COMPOSITE_EXPOSURE) - {"health_info_create"}:
         assert name in names
+    assert "health_info_create" not in names
 
 
 def test_openwearables_only_install_registers_no_lifting_tools(tmp_path):
@@ -60,9 +66,21 @@ def test_openwearables_only_install_registers_no_lifting_tools(tmp_path):
     assert "get_lifting_summary" not in names
 
 
-def test_no_sources_is_a_startup_error(tmp_path):
-    with pytest.raises(RuntimeError, match="No sources"):
-        create_server(make_settings(tmp_path))
+def test_no_sources_still_builds_a_server_that_can_answer_status(tmp_path):
+    mcp = create_server(make_settings(tmp_path))
+    names = registered(mcp)
+    assert "get_status" in names
+    assert "get_overview" in names
+
+    async def go():
+        from fastmcp import Client
+
+        async with Client(mcp) as client:
+            return await client.call_tool("get_status", {})
+
+    status = run(go()).data
+    assert status["sources"] == {}
+    assert "records" in status["skipped"]
 
 
 def test_exposure_sets_match_the_registered_surface(tmp_path):
@@ -71,7 +89,7 @@ def test_exposure_sets_match_the_registered_surface(tmp_path):
     for agent in ("health", "health-coach"):
         exposed = set(tools_module.names(settings, agent=agent))
         assert exposed <= registered_names
-    assert set(COMPOSITE_EXPOSURE) <= registered_names
+    assert set(COMPOSITE_EXPOSURE) - {"health_info_create"} <= registered_names
     assert all(
         agents and agents <= {"health", "health-coach"} for agents in COMPOSITE_EXPOSURE.values()
     )
@@ -100,17 +118,21 @@ def test_overview_composite_merges_sources_and_marks_missing(tmp_path):
             "workouts": {"count": 2},
             "logging": {"days": 31, "sleep_days": 20},
         },
+        weight_points=[("2026-01-01", 80.0), ("2026-01-31", 79.0)],
     )
     strong = FakeSource("strong", overview={"total_volume_kg": 1000.0, "sessions": 3})
     out = run(compose_overview({"openwearables": ow, "strong": strong}, "2026-01-01", "2026-01-31"))
     assert out["period"] == {"start": "2026-01-01", "end": "2026-01-31", "days": 31}
-    assert out["weight"] == {"start_kg": 80.0}
+    assert out["weight"]["start_kg"] == 80.0
+    assert out["weight"]["change_kg"] == -1.0
+    assert out["weight"]["sources_used"] == ["openwearables"]
+    assert [point[2] for point in out["weight"]["points"]] == ["openwearables"] * 2
     assert out["lifting"]["total_volume_kg"] == 1000.0
     assert out["missing"] == []
 
     ow_only = run(compose_overview({"openwearables": ow}, "2026-01-01", "2026-01-31"))
     assert ow_only["missing"] == ["strong"]
-    assert ow_only["weight"] == {"start_kg": 80.0}
+    assert ow_only["weight"]["start_kg"] == 80.0
 
 
 def test_overview_composite_marks_a_failed_block_in_missing(tmp_path):
@@ -122,12 +144,13 @@ def test_overview_composite_marks_a_failed_block_in_missing(tmp_path):
             "failed_blocks": ["activity"],
             "error": "Open Wearables returned 500",
         },
+        weight_points=[("2026-01-01", 80.0), ("2026-01-02", 80.5)],
     )
     out = run(compose_overview({"openwearables": ow}, "2026-01-01", "2026-01-31"))
     assert out["missing"] == ["openwearables.activity", "strong"]
     assert out["activity"] == {"error": "Open Wearables returned 500"}
     assert out["openwearables_error"] == "Open Wearables returned 500"
-    assert out["weight"] == {"start_kg": 80.0}
+    assert out["weight"]["start_kg"] == 80.0
 
 
 def test_overview_composite_carries_the_truncation_flags():
@@ -427,3 +450,86 @@ def test_data_quality_answers_over_mcp_without_calling_a_source(tmp_path):
     assert out["sources"]["strong"]["newest_entry_age_hours"] is None
     assert out["sources"]["records"]["enabled"] is False
     assert "RECORDS_API_URL" in out["sources"]["records"]["skip_reason"]
+
+
+def test_a_zero_source_start_warns_once_about_the_settings_page(tmp_path, caplog):
+    with caplog.at_level(logging.WARNING):
+        create_server(make_settings(tmp_path))
+    mentions = [
+        record.getMessage() for record in caplog.records if "/settings" in record.getMessage()
+    ]
+    assert len(mentions) == 1
+
+
+def test_a_failed_reload_leaves_the_previous_sources_in_place(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HEALTH_MCP_SETTINGS", str(tmp_path / "settings.json"))
+    settings = make_settings(
+        tmp_path, omron_api_url="https://omron.test", omron_api_token="omron-token"
+    )
+    mcp = create_server(settings)
+    write_file(
+        tmp_path, {"sources": {"strong": {"url": "https://strong.test", "token": "synthetic"}}}
+    )
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("the new settings could not build a source")
+
+    monkeypatch.setattr(registry, "build_sources", boom)
+    with pytest.raises(RuntimeError):
+        run(mcp.reload_sources())
+
+    names = registered(mcp)
+    assert "get_lifting_summary" not in names
+    assert settings.omron_api_token.get_secret_value() == "omron-token"
+
+
+def test_weight_goal_progress_no_longer_needs_openwearables(tmp_path):
+    settings = make_settings(tmp_path)
+    source = FakeSource("omron", weight_points=[("2026-11-01", 80.0), ("2026-11-15", 79.0)])
+    out = run(
+        compose_goal_progress(
+            {"omron": source}, "2026-11-01", "2026-11-30", "weight", 78.0, settings
+        )
+    )
+    assert "error" not in out
+    assert out["target_source"] == "argument_override"
+
+
+def test_workout_goal_progress_still_needs_openwearables(tmp_path):
+    out = run(
+        compose_goal_progress(
+            {}, "2026-11-01", "2026-11-30", "workouts", 10.0, make_settings(tmp_path)
+        )
+    )
+    assert "openwearables" in out["error"]
+
+
+def test_a_switched_off_workout_metric_is_refused_by_goal_progress(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    settings = load_settings(write_file(tmp_path, {"metrics": {"disabled": ["workouts"]}}))
+    out = run(compose_goal_progress({}, "2026-11-01", "2026-11-30", "workouts", 10.0, settings))
+    assert "workout_sessions is intentionally not recorded" in out["error"]
+
+
+def test_overview_flags_a_weight_fetch_that_hit_the_ceiling(tmp_path):
+    source = FakeSource("omron")
+
+    async def capped(start: str, end: str):
+        return [("2026-11-01", 81.0), ("2026-11-02", 80.0)], True
+
+    source.weight_points = capped  # type: ignore[method-assign]
+    out = run(compose_overview({"omron": source}, "2026-11-01", "2026-11-03"))
+    assert out["fetch_truncated"]["weight"] is True
+    assert out["weight"]["end_kg"] == 80.0
+
+
+def test_checkin_flags_a_weight_fetch_that_hit_the_ceiling(tmp_path):
+    source = FakeSource("omron", weight_points=[("2026-11-02", 80.0)])
+
+    async def capped(start: str, end: str):
+        return [("2026-11-02", 80.0)], True
+
+    source.weight_points = capped  # type: ignore[method-assign]
+    out = run(compose_checkin({"omron": source}, "2026-11-02"))
+    assert out["fetch_truncated"]["weight"] is True

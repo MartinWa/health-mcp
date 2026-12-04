@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -60,6 +62,13 @@ def both_settings(tmp_path: Any, **overrides: Any) -> Settings:
     )
 
 
+def write_file(tmp_path: Any, document: dict[str, Any]) -> Path:
+    """A synthetic settings document, at a path the loader takes."""
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    return path
+
+
 def envelope(**values: Any) -> dict[str, Any]:
     return {
         "contract_version": "1.0.0",
@@ -108,6 +117,7 @@ class FakeSource:
         sleep_truncated: bool = False,
         volume: dict[str, float] | None = None,
         status: dict[str, Any] | None = None,
+        weight_points: list[tuple[str, float]] | None = None,
     ):
         self.NAME = name
         self.cache_namespace = name
@@ -117,6 +127,7 @@ class FakeSource:
         self._sleep_truncated = sleep_truncated
         self._volume = volume or {}
         self._status = status or {"ok": True, "source": name}
+        self._weight_points = weight_points or []
         self.refreshed = 0
         self.closed = False
 
@@ -138,6 +149,9 @@ class FakeSource:
 
     async def daily(self, day: str) -> dict[str, Any]:
         return self._daily
+
+    async def weight_points(self, start: str, end: str) -> tuple[list[tuple[str, float]], bool]:
+        return list(self._weight_points), False
 
     async def sleep_hours_by_date(self, start: str, end: str) -> dict[str, Any]:
         return {"hours": self._sleep_hours, "fetch_truncated": self._sleep_truncated}
@@ -229,6 +243,8 @@ def records_source(
         for suffix, body in routes.items():
             if path.endswith(suffix):
                 value = body(request) if callable(body) else body
+                if isinstance(value, httpx.Response):
+                    return value
                 if isinstance(value, list):
                     return httpx.Response(
                         200,
@@ -280,6 +296,8 @@ def omron_source(
         for suffix, body in routes.items():
             if path.endswith(suffix):
                 value = body(request) if callable(body) else body
+                if isinstance(value, httpx.Response):
+                    return value
                 if isinstance(value, list):
                     return httpx.Response(
                         200,

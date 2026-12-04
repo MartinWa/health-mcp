@@ -4,14 +4,13 @@ import hashlib
 
 import pytest
 
-from health_mcp.config import Settings, hash_token
+from health_mcp.config import Settings, hash_token, read_setting, settings_path
 
 
 def test_settings_construct_without_any_source_credentials(tmp_path):
     settings = Settings(_env_file=None, cache_dir=str(tmp_path))
     assert settings.ow_api_key is None
     assert settings.strong_api_url is None
-    assert settings.source_allowlist() is None
     assert settings.bearer_digests() == {}
     assert settings.records_api_url is None
     assert settings.records_cache_ttl_hours == 1
@@ -27,13 +26,6 @@ def test_mcp_path_must_be_a_path_and_not_healthz(tmp_path):
 def test_invalid_timezone_fails_at_startup(tmp_path):
     with pytest.raises(ValueError):
         Settings(_env_file=None, tz="Mars/Olympus", cache_dir=str(tmp_path))
-
-
-def test_source_allowlist_parsing(tmp_path):
-    settings = Settings(_env_file=None, sources=" strong , openwearables ", cache_dir=str(tmp_path))
-    assert settings.source_allowlist() == ["strong", "openwearables"]
-    empty = Settings(_env_file=None, sources=" , ", cache_dir=str(tmp_path))
-    assert empty.source_allowlist() is None
 
 
 def test_single_bearer_token_alias_is_hashed(tmp_path):
@@ -69,3 +61,39 @@ def test_token_map_takes_precedence_over_single_token(tmp_path):
         cache_dir=str(tmp_path),
     )
     assert settings.bearer_digests() == {"a": digest}
+
+
+def test_a_value_from_dotenv_is_honoured(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("HEALTH_MCP_SECRET_KEY", raising=False)
+    (tmp_path / ".env").write_text("HEALTH_MCP_SECRET_KEY=synthetic-key\n", encoding="utf-8")
+
+    assert read_setting("HEALTH_MCP_SECRET_KEY") == "synthetic-key"
+
+
+def test_a_real_environment_variable_wins_over_dotenv(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text("HEALTH_MCP_TRUSTED_PROXY=127.0.0.1\n", encoding="utf-8")
+    monkeypatch.setenv("HEALTH_MCP_TRUSTED_PROXY", "127.0.0.2")
+
+    assert read_setting("HEALTH_MCP_TRUSTED_PROXY") == "127.0.0.2"
+
+
+def test_a_blank_dotenv_value_falls_through_to_its_file_companion(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("HEALTH_MCP_SECRET_KEY", raising=False)
+    (tmp_path / ".env").write_text("HEALTH_MCP_SECRET_KEY=\n", encoding="utf-8")
+    key = tmp_path / "secret-key"
+    key.write_text("synthetic-key-from-file\n", encoding="utf-8")
+    monkeypatch.setenv("HEALTH_MCP_SECRET_KEY_FILE", str(key))
+
+    assert read_setting("HEALTH_MCP_SECRET_KEY") == "synthetic-key-from-file"
+
+
+def test_the_settings_path_comes_from_dotenv(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("HEALTH_MCP_SETTINGS", raising=False)
+    target = tmp_path / "custom.json"
+    (tmp_path / ".env").write_text(f"HEALTH_MCP_SETTINGS={target}\n", encoding="utf-8")
+
+    assert settings_path() == target
