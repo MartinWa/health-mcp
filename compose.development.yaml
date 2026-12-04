@@ -1,0 +1,35 @@
+# A standalone development stack: the working copy is bound in and edited on the
+# host, HTTP mode listens on 127.0.0.1 only, and the app reads its sources and TZ
+# from the gitignored .env in that working copy. The two HTTP secrets live in
+# .env.dev instead: as environment values they leave a host run and the test suite
+# alone, which a HEALTH_MCP_SECRET_KEY in .env does not.
+name: health-mcp-development
+services:
+  app:
+    build:
+      context: .
+      target: development
+    image: health-mcp:development
+    init: true
+    ports:
+      - "127.0.0.1:${HEALTH_MCP_DEV_PORT:-8040}:8000"
+    volumes:
+      - type: bind
+        source: .
+        target: /app
+    env_file:
+      - path: .env.dev
+        required: false
+    environment:
+      MCP_TRANSPORT: http
+      MCP_HOST: 0.0.0.0
+      MCP_PORT: "8000"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
