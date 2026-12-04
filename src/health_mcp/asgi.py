@@ -8,6 +8,7 @@ cookie would let anyone who can read it rewrite where every credential is sent.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import html
@@ -58,6 +59,10 @@ CSP = (
 )
 UNKNOWN = "unknown"
 NOT_CONFIGURED = "not configured"
+# A source that cannot be reached is retried upstream, which can take longer than a
+# browser or a healthcheck will wait; the checklist reads "unknown" rather than blocking
+# the one page an operator opens when a source is broken.
+AVAILABILITY_BUDGET = 2.0
 
 
 class BearerAuthMiddleware:
@@ -369,7 +374,10 @@ async def _availability(mcp: FastMCP) -> dict[str, str]:
     "unknown" here instead of failing the page.
     """
     try:
-        result = await mcp.call_tool("get_status", {}, run_middleware=False)
+        result = await asyncio.wait_for(
+            mcp.call_tool("get_status", {}, run_middleware=False),
+            timeout=AVAILABILITY_BUDGET,
+        )
         payload = result.structured_content or {}
         statuses = payload.get("sources")
         skipped = payload.get("skipped")

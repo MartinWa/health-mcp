@@ -97,7 +97,7 @@ def test_exposure_sets_match_the_registered_surface(tmp_path):
 
 def test_tools_cli_prefix_and_json(capsys, tmp_path, monkeypatch):
     settings = both_settings(tmp_path)
-    monkeypatch.setattr(tools_module, "Settings", lambda: settings)
+    monkeypatch.setattr(tools_module, "load_settings", lambda: settings)
     assert tools_module.main(["--names", "--agent", "health", "--prefix", "health__"]) == 0
     lines = capsys.readouterr().out.strip().splitlines()
     assert "health__get_overview" in lines

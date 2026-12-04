@@ -8,12 +8,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
+from typing import Any
 from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 from helpers import FakeSource, make_settings
 
+from health_mcp import asgi
 from health_mcp.asgi import (
     COOKIE,
     LOGIN_PATH,
@@ -442,3 +445,22 @@ def test_the_login_and_settings_pages_are_plain_html(tmp_path, monkeypatch, path
     headers = session_headers() if path == SETTINGS_PATH else {}
     response = request(app, "GET", path, headers=headers)
     assert response.headers["content-type"].startswith("text/html")
+
+
+class SlowSource(FakeSource):
+    async def status(self) -> dict[str, Any]:
+        await asyncio.sleep(1.0)
+        return {"ok": True, "source": self.NAME}
+
+
+def test_a_slow_source_does_not_hold_the_page(tmp_path, monkeypatch):
+    """The page is what an operator opens because a source is broken, so it cannot wait."""
+    monkeypatch.setattr(asgi, "AVAILABILITY_BUDGET", 0.05)
+    app, _ = build(tmp_path, monkeypatch, sources={"records": SlowSource("records")})
+
+    started = time.monotonic()
+    response = request(app, "GET", SETTINGS_PATH, headers=session_headers())
+
+    assert response.status_code == 200
+    assert time.monotonic() - started < 0.9
+    assert "records: unknown" in response.text
