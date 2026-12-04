@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
+import django
 from django.contrib import admin
 from django.contrib.auth.views import LoginView, LogoutView
 from django.urls import path
+from django.views.static import serve
 
 from . import views
 
@@ -12,6 +16,11 @@ urlpatterns = [
     path("", views.root),
     path("healthz", views.healthz),
     path("static/app.css", views.stylesheet),
+    path(
+        "static/admin/<path:path>",
+        serve,
+        {"document_root": Path(django.__file__).parent / "contrib/admin/static/admin"},
+    ),
     path(
         "accounts/login/",
         LoginView.as_view(template_name="registration/login.html"),

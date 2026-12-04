@@ -7,10 +7,13 @@ sessions, the axes login lockout, the token page, and the admin at `/admin/`.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import sys
 from collections.abc import Mapping
 from typing import Any
+
+from asgiref.sync import sync_to_async
 
 from . import runtime
 from .config import Settings, load_settings
@@ -82,16 +85,23 @@ class LazyApp:
 
     def __init__(self) -> None:
         self._app: Any = None
+        self._lock = asyncio.Lock()
+
+    def _build(self) -> Any:
+        # A bare `uvicorn health_mcp.asgi:app` skips the entrypoint that migrates,
+        # so the tables have to exist before Django answers a page. Django's ORM is
+        # synchronous and refuses to run inside the event loop, hence the executor.
+        prepare()
+        from django.core.management import call_command
+
+        call_command("migrate", verbosity=0, interactive=False)
+        return create_app(load_settings())
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if self._app is None:
-            # A bare `uvicorn health_mcp.asgi:app` skips the entrypoint that migrates,
-            # so the tables have to exist before Django answers a page.
-            prepare()
-            from django.core.management import call_command
-
-            call_command("migrate", verbosity=0, interactive=False)
-            self._app = create_app(load_settings())
+            async with self._lock:
+                if self._app is None:
+                    self._app = await sync_to_async(self._build, thread_sensitive=True)()
         await self._app(scope, receive, send)
 
 

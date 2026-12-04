@@ -183,3 +183,40 @@ def initialize() -> dict:
             "clientInfo": {"name": "test", "version": "1"},
         },
     }
+
+
+def test_the_lazy_app_builds_the_real_app_outside_the_event_loop(monkeypatch) -> None:
+    from health_mcp import asgi as entrypoint
+
+    built: list[str] = []
+
+    def fake_create_app(settings):
+        with pytest.raises(RuntimeError):
+            asyncio.get_running_loop()
+        built.append(settings)
+        return app
+
+    async def app(scope, receive, send):
+        await send({"type": "http.response.start", "status": 204, "headers": []})
+        await send({"type": "http.response.body", "body": b""})
+
+    monkeypatch.setattr(entrypoint, "prepare", lambda: None)
+    monkeypatch.setattr(entrypoint, "create_app", fake_create_app)
+    monkeypatch.setattr(entrypoint, "load_settings", lambda: "settings")
+    monkeypatch.setattr("django.core.management.call_command", lambda *a, **k: None)
+
+    async def go():
+        lazy = entrypoint.LazyApp()
+        sent = []
+
+        async def receive():
+            return {"type": "http.request"}
+
+        async def send(message):
+            sent.append(message)
+
+        await lazy({"type": "http", "path": "/healthz"}, receive, send)
+        return sent
+
+    assert run(go())[0]["status"] == 204
+    assert built == ["settings"]

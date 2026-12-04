@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 from datetime import timedelta
 
@@ -112,3 +113,18 @@ def test_a_bad_expiry_is_reported_on_the_page(member: User) -> None:
 
     assert response.status_code == 400
     assert "1-3650 days" in response.content.decode()
+
+
+def test_an_environment_token_survives_an_unreadable_table(monkeypatch) -> None:
+    from django.db import OperationalError
+
+    from health_mcp.mcp_auth import DatabaseTokenVerifier
+
+    def unreadable():
+        raise OperationalError("unable to open database file")
+
+    monkeypatch.setattr("health_mcp.web.models.active_digests", unreadable)
+    verifier = DatabaseTokenVerifier({"ci": hashlib.sha256(b"synthetic-token").hexdigest()})
+
+    assert asyncio.run(verifier.verify_token("synthetic-token")) is not None
+    assert asyncio.run(verifier.verify_token("wrong-token")) is None

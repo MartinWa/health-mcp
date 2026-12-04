@@ -13,6 +13,7 @@ from typing import Any
 
 from django.conf import settings
 from django.contrib.auth.models import User
+from django.core.exceptions import PermissionDenied
 from django.db import models
 from django.db.models.signals import pre_delete, pre_save
 from django.dispatch import receiver
@@ -105,10 +106,10 @@ def _keep_an_administrator_on_save(sender: Any, instance: Any, **_: Any) -> None
     if not previous or not (previous[0] and previous[1]):
         return
     if not (instance.is_superuser and instance.is_active) and not _other_admins(instance):
-        raise ValueError("This is the last active administrator; make another one first")
+        raise PermissionDenied("This is the last active administrator; make another one first")
 
 
 @receiver(pre_delete, sender=User)
 def _keep_an_administrator_on_delete(sender: Any, instance: Any, **_: Any) -> None:
     if instance.is_superuser and instance.is_active and not _other_admins(instance):
-        raise ValueError("This is the last active administrator; make another one first")
+        raise PermissionDenied("This is the last active administrator; make another one first")

@@ -173,8 +173,11 @@ def test_the_cookie_opens_settings_and_not_mcp(tmp_path, monkeypatch):
 
 def test_a_post_without_csrf_is_refused(tmp_path, monkeypatch):
     app, _ = build(tmp_path, monkeypatch)
-    response = request(app, "POST", SETTINGS_PATH, headers=session_headers(), data=form())
-    assert response.status_code in {200, 403}
+    response = request(
+        app, "POST", SETTINGS_PATH, headers=session_headers(), data=form(), csrf=False
+    )
+    assert response.status_code == 403
+    assert not (tmp_path / "settings.json").exists()
 
 
 def test_a_foreign_origin_is_refused(tmp_path, monkeypatch):

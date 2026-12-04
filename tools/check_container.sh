@@ -37,6 +37,11 @@ container=$(
     "$image"
 )
 
+if ! docker exec "$container" python -c "import os,sys; sys.exit(0 if os.geteuid() else 1)"; then
+  echo "The image runs as root." >&2
+  exit 1
+fi
+
 attempts=60
 until docker exec "$container" python -c "
 import urllib.request

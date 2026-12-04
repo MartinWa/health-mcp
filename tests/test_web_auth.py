@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from datetime import timedelta
+from importlib import import_module, reload
 
 import pytest
 from django.conf import settings as django_settings
 from django.contrib.auth.models import User
+from django.core.exceptions import PermissionDenied
 from django.test import Client
 
 pytestmark = pytest.mark.django_db
@@ -93,14 +95,35 @@ def test_the_admin_lists_the_accounts(admin: User, member: User) -> None:
 
 def test_the_last_administrator_cannot_be_demoted(admin: User) -> None:
     admin.is_superuser = False
-    with pytest.raises(ValueError, match="last active administrator"):
+    with pytest.raises(PermissionDenied, match="last active administrator"):
         admin.save()
 
 
 def test_the_last_administrator_cannot_be_disabled(admin: User) -> None:
     admin.is_active = False
-    with pytest.raises(ValueError, match="last active administrator"):
+    with pytest.raises(PermissionDenied, match="last active administrator"):
         admin.save()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_the_last_administrator_cannot_be_deleted(admin: User) -> None:
+    with pytest.raises(PermissionDenied, match="last active administrator"):
+        admin.delete()
+    assert User.objects.filter(pk=admin.pk).exists()
+
+
+def test_a_trusted_proxy_makes_the_forwarded_scheme_count(monkeypatch) -> None:
+    """The proxy terminates TLS, so without this every POST is refused as foreign."""
+    module = import_module("health_mcp.web.settings")
+    monkeypatch.setenv("HEALTH_MCP_TRUSTED_PROXY", "proxy.test")
+    assert reload(module).SECURE_PROXY_SSL_HEADER == ("HTTP_X_FORWARDED_PROTO", "https")
+
+    monkeypatch.delenv("HEALTH_MCP_TRUSTED_PROXY")
+    assert reload(module).SECURE_PROXY_SSL_HEADER is None
+
+
+def test_the_admin_keeps_its_own_stylesheet() -> None:
+    assert Client().get("/static/admin/css/base.css").status_code == 200
 
 
 def test_a_second_administrator_makes_the_first_removable(admin: User) -> None:

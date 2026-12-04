@@ -78,6 +78,8 @@ AUTH_PASSWORD_VALIDATORS = [
         "NAME": "django.contrib.auth.password_validation.MinimumLengthValidator",
         "OPTIONS": {"min_length": 8},
     },
+    {"NAME": "django.contrib.auth.password_validation.CommonPasswordValidator"},
+    {"NAME": "django.contrib.auth.password_validation.NumericPasswordValidator"},
 ]
 
 LOGIN_URL = "/accounts/login/"
@@ -85,7 +87,10 @@ LOGIN_REDIRECT_URL = "/settings"
 LOGOUT_REDIRECT_URL = "/accounts/login/"
 
 # The proxy terminates TLS, so the browser's scheme is https while the app sees http.
+# Without the header Django compares the browser's https Origin against http and refuses
+# every POST; believing it only makes the Origin Django expects stricter.
 _proxy = trusted_proxy()
+SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https") if _proxy else None
 SESSION_COOKIE_SECURE = bool(_proxy) or os.environ.get("HEALTH_MCP_SECURE_COOKIES") == "1"
 CSRF_COOKIE_SECURE = SESSION_COOKIE_SECURE
 SESSION_COOKIE_HTTPONLY = True
