@@ -7,7 +7,9 @@ import pytest
 from health_mcp.config import Settings, hash_token, read_setting, settings_path
 
 
-def test_settings_construct_without_any_source_credentials(tmp_path):
+def test_settings_construct_without_any_source_credentials(tmp_path, monkeypatch):
+    monkeypatch.delenv("MCP_BEARER_TOKENS", raising=False)
+    monkeypatch.delenv("MCP_BEARER_TOKEN", raising=False)
     settings = Settings(_env_file=None, cache_dir=str(tmp_path))
     assert settings.ow_api_key is None
     assert settings.strong_api_url is None
@@ -20,11 +22,13 @@ def test_mcp_path_must_be_a_path_and_not_healthz(tmp_path):
     with pytest.raises(ValueError, match="must start"):
         Settings(_env_file=None, mcp_path="mcp", cache_dir=str(tmp_path))
     for reserved in (
+        "/",
         "/healthz",
         "/settings",
         "/settings/sub",
         "/accounts/login/",
         "/accounts/logout/",
+        "/static/app.css",
     ):
         with pytest.raises(ValueError, match=reserved):
             Settings(_env_file=None, mcp_path=reserved, cache_dir=str(tmp_path))

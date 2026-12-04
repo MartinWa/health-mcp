@@ -28,6 +28,9 @@ Instructions for automated agents working in this repository.
   `data/settings.json` enables, and nothing updates or deletes. `health-info` accepts
   writes from the same token we use, so do not add a second write path, and do not
   add a source whose client can write. Authoring stays in that service's own UI.
+- Accounts, sessions, the login lockout and the user admin are Django's — `contrib.auth`,
+  `django-axes` and `django.contrib.admin`, as in the three sibling services. Do not
+  hand-roll a password hash, a session cookie, a lockout or a user page beside them.
 - Dates crossing the tool boundary are `YYYY-MM-DD` and are validated once in
   `health_mcp.utils`. Dates are installation-local calendar dates (`TZ`), never
   UTC-truncated.
@@ -51,11 +54,29 @@ Local server:
 uv run python -m health_mcp.server
 ```
 
+Accounts, for HTTP mode:
+
+```bash
+uv run python manage.py migrate          # the server also migrates at boot
+uv run python manage.py createsuperuser  # the first account, and an administrator
+```
+
+Both import `web/settings.py`, which needs `HEALTH_MCP_SECRET_KEY` exactly as the
+server does, so export it first.
+
 ## Layout
 
 - `src/health_mcp/server.py` — FastMCP server factory, composite tools, lifespan
-- `src/health_mcp/asgi.py` — streamable HTTP entrypoint, bearer middleware,
-  `/healthz`, the login/logout and `/settings` pages, the session cookie
+- `src/health_mcp/asgi.py` — the ASGI entrypoint: Django serves the pages, FastMCP
+  serves `MCP_PATH`, and one `Gateway` dispatches between them
+- `src/health_mcp/web/` — the Django app: `settings.py`, `urls.py`, `views.py` (the
+  settings, tokens and small anonymous pages), `models.py` (the `Token` table and the
+  last-administrator guard), `admin.py`, `pages.py`, `templates/`, `migrations/`
+- `src/health_mcp/mcp_auth.py` — the `/mcp` verifier: FastMCP's `TokenVerifier` over
+  the `Token` table and the `MCP_BEARER_TOKENS` digests
+- `src/health_mcp/runtime.py` — the running FastMCP instance the Django views reach
+- `src/health_mcp/ui.py` — the one stylesheet served at `/static/app.css`
+- `manage.py` — `createsuperuser`, `migrate` and the rest of Django's commands
 - `src/health_mcp/log.py` — JSON log configuration
 - `src/health_mcp/sources/` — one module per source; a source owns its client,
   cache namespace and tools (`openwearables`, `strong`, `records`, `omron`), all wired
@@ -82,7 +103,7 @@ uv run python -m health_mcp.server
 `main` only moves through a squash-merged pull request; the required checks are
 `Checks (Linux)`, `Container (Linux)` and `Dependency review`. Never move or delete a
 published `X.Y.Z` tag, never add a workflow secret, and never add a write verb outside
-`sibling.py`, `sources/records.py` and `asgi.py`.
+`sibling.py` and `sources/records.py`.
 
 ## Definition of done
 

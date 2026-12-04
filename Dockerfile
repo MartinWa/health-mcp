@@ -10,6 +10,40 @@ RUN apt-get update \
     && apt-get upgrade -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
+# The working copy is bind mounted over /app, so the venv lives at /opt/venv and
+# the project is installed editable: the mounted src/ is what runs. git and
+# ripgrep are here because scripts/check.sh and the PII audit tests need them,
+# and pyright runs on the system node rather than downloading its own.
+FROM python-base AS development
+
+COPY --from=uv /uv /uvx /bin/
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends bash git nodejs ripgrep tzdata \
+    && rm -rf /var/lib/apt/lists/* \
+    && git config --system --add safe.directory /app \
+    && useradd --uid 1000 --create-home developer
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    UV_PROJECT_ENVIRONMENT=/opt/venv \
+    UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy \
+    FASTMCP_CHECK_FOR_UPDATES=off \
+    FASTMCP_SHOW_SERVER_BANNER=false \
+    FASTMCP_ENABLE_RICH_LOGGING=false \
+    PATH="/opt/venv/bin:$PATH"
+
+WORKDIR /app
+COPY pyproject.toml uv.lock ./
+RUN uv sync --frozen --no-install-project
+COPY src ./src
+RUN uv sync --frozen \
+    && chown -R 1000:100 /opt/venv
+
+USER 1000:100
+CMD ["python", "-m", "health_mcp.server"]
+
 FROM python-base AS runtime
 
 # The release workflow passes the Git tag, so the image reports what was tagged

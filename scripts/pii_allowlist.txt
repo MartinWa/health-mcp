@@ -13,6 +13,7 @@ SECURITY\.md:.*MartinWa/health-mcp|private advisory reporting form for this proj
 CLA\.md:.*MartinWa/health-mcp|names the licensor repository; the owner handle is the intentional public namespace
 check_container\.sh:.*"synthetic-ci-token-never-used-for-runtime"|the container gate's own placeholder token, exercised only against the image healthcheck; never a credential
 check_container\.sh:.*HEALTH_MCP_SECRET_KEY=synthetic-ci-settings-key-0123456789abcdef|the container gate's own placeholder session key, exercised only against a throwaway image; never a credential
+check_container\.sh:.*synthetic-ci-passphrase|the container gate's own synthetic superuser password, exercised only against a throwaway image; never a credential
 test_pii_audit\.py:.*9f2c1d7e4b8a6c3f5e0d2b9a7c4f1e8d|synthetic fixture: this file exists to prove the audit rejects this value
 test_pii_audit\.py:.*nas\.lan|synthetic fixture: this file exists to prove the audit rejects this value
 test_pii_audit\.py:.*recorder\.local|synthetic fixture: this file exists to prove the audit rejects this value
@@ -32,3 +33,9 @@ test_settings_page\.py:.*synthetic-settings-key-0123456789abcdef|synthetic sessi
 test_settings_page\.py:.*"token": "synthetic-stored-token"|synthetic settings-file fixture: this file exists to prove a stored token is not echoed
 test_settings_page\.py:.*"token": "synthetic-token"|synthetic settings-file fixture
 test_settings_file\.py:.*"token": "synthetic-token"|synthetic settings-file fixture
+base\.html:.*http://www\.w3\.org$|the SVG namespace URI inside the inline favicon: a spec identifier, not a host this project contacts
+test_asgi\.py:.*TOKEN = "synthetic-token"|synthetic bearer token that exercises the digest path; never a credential
+test_settings_page\.py:.*0123456789abcdef0123456789abcdef|synthetic CSRF value sent in a test header; the value is opaque here and never a credential
+test_asgi\.py:.*synthetic-passphrase|the login password used by the auth tests; a placeholder, never a credential
+test_web_auth\.py:.*synthetic-passphrase|the login password used by the auth tests; a placeholder, never a credential
+test_web_tokens\.py:.*synthetic-passphrase|the login password used by the auth tests; a placeholder, never a credential

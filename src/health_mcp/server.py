@@ -14,6 +14,7 @@ from typing import Annotated, Any, Literal
 
 import pandas as pd
 from fastmcp import FastMCP
+from fastmcp.server.auth import AuthProvider
 from fastmcp.server.middleware import Middleware, MiddlewareContext
 from pydantic import Field
 
@@ -986,6 +987,7 @@ def create_server(
     *,
     sources: Mapping[str, Source] | None = None,
     cache: CacheStore | None = None,
+    auth: AuthProvider | None = None,
 ) -> FastMCP:
     settings = settings or load_settings()
     plan = registry.plan_sources(settings)
@@ -1015,6 +1017,7 @@ def create_server(
         "health",
         instructions=instructions_for(sorted(built)),
         lifespan=lifespan,
+        auth=auth,
         on_duplicate="replace",
     )
     mcp.add_middleware(ToolLogMiddleware())
@@ -1243,8 +1246,12 @@ def main() -> None:
     settings = load_settings()
     if settings.mcp_transport == "http":
         import uvicorn
+        from django.core.management import call_command
 
-        from .asgi import create_app
+        from .asgi import create_app, prepare
+
+        prepare()
+        call_command("migrate", verbosity=0, interactive=False)
 
         configure_logging(settings.log_level, stream=sys.stdout)
         log.info(

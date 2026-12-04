@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block title %}sign in{% endblock %}
+{% block body %}
+<div class="login"><section class="card">
+  <h1>Sign in</h1>
+  <p class="lede">Sign in to manage the sources this server reads and the tokens your clients use.</p>
+  {% if form.errors %}<p role="alert" class="notice">That username and password do not match.</p>{% endif %}
+  {% if next and user.is_authenticated %}<p role="alert" class="notice">Your account has no access to that page.</p>{% endif %}
+  <form class="stack" method="post" action="/accounts/login/">
+    {% csrf_token %}
+    <input type="hidden" name="next" value="{{ next }}">
+    <div class="field"><label for="login-username">Username</label>
+      <input id="login-username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required autofocus></div>
+    <div class="field"><label for="login-password">Password</label>
+      <input id="login-password" name="password" type="password" autocomplete="current-password" required></div>
+    <button class="primary" type="submit">Log in</button>
+  </form>
+  <p class="hint">There is no open registration: an administrator creates accounts. The first one is
+    <code>python manage.py createsuperuser</code>.</p>
+</section></div>
+{% endblock %}

@@ -1,0 +1,45 @@
+{% extends "base.html" %}
+{% block title %}{{ title }}{% endblock %}
+{% block body %}
+<div class="page-head"><h1>Access tokens</h1>
+  <p class="lede">An MCP client sends a token as <code>Authorization: Bearer &hellip;</code>.
+    Only a digest and an 8-character prefix are stored, so a secret is shown once and cannot be recovered.</p></div>
+{% if notice %}<p class="{% if ok %}notice ok{% else %}notice{% endif %}" role="{% if ok %}status{% else %}alert{% endif %}">{{ notice }}</p>{% endif %}
+{% if secret %}
+<section class="card secret"><div class="card-head"><h2>New token</h2><span class="badge">shown once</span></div>
+  <code>{{ secret }}</code>
+  <p class="hint">Copy it now. Issue a new token if it is lost.</p></section>
+{% endif %}
+{% if tokens %}
+<section class="card"><div class="card-head"><h2>Your tokens</h2><span class="badge">{{ tokens|length }}</span></div>
+  <div class="table-wrap"><table class="table"><thead><tr>
+    <th scope="col">Name</th><th scope="col">Prefix</th><th scope="col">Created</th>
+    <th scope="col">Expires</th><th scope="col">Status</th><th scope="col">Actions</th>
+  </tr></thead><tbody>
+  {% for token in tokens %}
+  <tr><td>{{ token.name }}</td><td><code>{{ token.prefix }}&hellip;</code></td>
+    <td>{{ token.created|date:"Y-m-d" }}</td>
+    <td>{% if token.expires %}{{ token.expires|date:"Y-m-d" }}{% else %}never{% endif %}</td>
+    <td>{% if token.revoked %}<span class="badge off">revoked</span>{% elif not token.is_active %}<span class="badge">expired</span>{% else %}<span class="badge ok">active</span>{% endif %}</td>
+    <td><form method="post" action="/tokens">{% csrf_token %}
+      <input type="hidden" name="action" value="revoke">
+      <input type="hidden" name="name" value="{{ token.name }}">
+      <button type="submit">Revoke</button></form></td></tr>
+  {% endfor %}
+  </tbody></table></div></section>
+{% else %}
+<p class="hint">No tokens yet. Create one below.</p>
+{% endif %}
+<section class="card"><h2>Create a token</h2>
+  <form class="stack" method="post" action="/tokens">{% csrf_token %}
+    <input type="hidden" name="action" value="create">
+    <div class="grid">
+      <div class="field"><label for="token-name">Name</label>
+        <input id="token-name" name="name" maxlength="64" required autocapitalize="none" spellcheck="false"></div>
+      <div class="field"><label for="token-days">Expires in days</label>
+        <input id="token-days" name="days" type="number" min="1" max="3650" placeholder="never"></div>
+    </div>
+    <div class="actions"><button class="primary" type="submit">Create token</button>
+      <span class="hint">Blank expiry means the token does not expire.</span></div>
+  </form></section>
+{% endblock %}
