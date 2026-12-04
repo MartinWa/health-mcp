@@ -61,6 +61,9 @@ uv run python manage.py migrate          # the server also migrates at boot
 uv run python manage.py createsuperuser  # the first account, and an administrator
 ```
 
+Both import `web/settings.py`, which needs `HEALTH_MCP_SECRET_KEY` exactly as the
+server does, so export it first.
+
 ## Layout
 
 - `src/health_mcp/server.py` — FastMCP server factory, composite tools, lifespan

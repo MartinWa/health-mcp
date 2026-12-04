@@ -64,6 +64,7 @@ def _page(
     return render(request, template, context, status=status)
 
 
+@require_http_methods(["GET", "POST"])
 @login_required
 def settings_page(request: HttpRequest) -> HttpResponse:
     """Read or write `data/settings.json`; the run of the form is unchanged by the port."""

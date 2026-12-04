@@ -15,25 +15,31 @@ import pytest
 
 SRC = Path(__file__).resolve().parent.parent / "src" / "health_mcp"
 WRITABLE = frozenset({"sibling.py", "sources/records.py"})
-# Verb case and the generic request entry points both matter: `_client.request("post", ...)`
-# reaches httpx without naming an HTTP method and without adding a method to SiblingClient,
-# and a saved bound method (`.put` with no call) or the stdlib (`urlopen`) skips both.
-# A quoted verb has to be uppercase, and a generic entry point has to be a call: HTML's
-# `method="post"` and Django's `context_processors.request` are not writes.
+# Verb case and the generic request entry points both matter: `getattr(client, "post")`
+# and `_client.request("post", ...)` reach httpx without naming an HTTP method and
+# without adding a method to SiblingClient, and a saved bound method (`.put` with no
+# call) or the stdlib (`urlopen`) skips both. A generic entry point has to be a call.
 WRITE_VERBS = re.compile(
     r"""["'](POST|PUT|PATCH|DELETE)["']|\.(post|put|patch|delete)\b"""
     r"""|\.(request|send|stream)\s*\(""",
+    re.IGNORECASE,
 )
 # Never allowed, in an allowed module or not: nothing here deletes, and nothing here
 # leaves the shared client for a hand-rolled request.
 NEVER = re.compile(
     r"""["'](PUT|PATCH|DELETE)["']|\.(put|patch|delete)\b|\.(request|send|stream)\s*\("""
     r"""|urlopen|urllib\.request|http\.client|import socket""",
+    re.IGNORECASE,
 )
 WRITE_ATTRIBUTES = frozenset({"put", "patch", "delete", "request", "send", "stream"})
-# Django branches on the request method with a bare verb literal. That is a form
-# submission, not a write to a source, so it is removed before the scan runs.
-REQUEST_METHOD = re.compile(r"""request\.method\s*[!=]=\s*["'][A-Z]+["']""")
+# Django's request object is not an HTTP client: `request.method` and an HTML form's
+# `method="post"` are form plumbing, `request.POST` is the submitted body, and a route
+# decorator's method list names the verbs the browser may use. All are removed first.
+DJANGO_REQUEST = re.compile(
+    r"""request\.method\s*[!=]=\s*["'][A-Za-z]+["']|\bmethod\s*=\s*["'][A-Za-z]+["']"""
+    r"""|request\.(POST|GET)\b|require_http_methods\(\[[^\]]*\]\)""",
+    re.IGNORECASE,
+)
 
 
 def scan(
@@ -54,7 +60,7 @@ def _scan(path: Path, pattern: re.Pattern[str] = WRITE_VERBS) -> list[tuple[str,
         stripped = line.strip()
         if stripped.startswith("#"):
             continue
-        if pattern.search(REQUEST_METHOD.sub("", line)):
+        if pattern.search(DJANGO_REQUEST.sub("", line)):
             out.append((path.name, number, stripped))
     return out
 
@@ -136,6 +142,37 @@ def test_the_write_scan_leaves_djangos_method_branch_alone(tmp_path):
     source = tmp_path / "module.py"
     source.write_text('if request.method == "POST":\n    save(form)\n', encoding="utf-8")
     assert _scan(source) == []
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        'getattr(client, "post")("/api/v1/doses", json={})',
+        "getattr(client, 'delete')('/api/v1/notes/1')",
+    ],
+)
+def test_the_write_scan_catches_a_verb_hidden_behind_getattr(tmp_path, line):
+    source = tmp_path / "module.py"
+    source.write_text(line + "\n", encoding="utf-8")
+    assert _scan(source) or _scan(source, NEVER)
+
+
+def test_the_write_scan_leaves_an_html_form_method_alone(tmp_path):
+    source = tmp_path / "module.py"
+    source.write_text('<form class="stack" method="post" action="/settings">\n', encoding="utf-8")
+    assert _scan(source) == []
+    assert _scan(source, NEVER) == []
+
+
+def test_the_write_scan_leaves_a_route_decorator_and_a_posted_body_alone(tmp_path):
+    source = tmp_path / "module.py"
+    source.write_text(
+        '@require_http_methods(["GET", "POST"])\ndef page(request):\n'
+        '    return issue(request.user, request.POST.get("name"))\n',
+        encoding="utf-8",
+    )
+    assert _scan(source) == []
+    assert _scan(source, NEVER) == []
 
 
 def test_the_write_scan_leaves_a_plain_get_and_urllib_parse_alone(tmp_path):

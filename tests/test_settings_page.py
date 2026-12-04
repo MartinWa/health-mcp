@@ -180,6 +180,18 @@ def test_a_post_without_csrf_is_refused(tmp_path, monkeypatch):
     assert not (tmp_path / "settings.json").exists()
 
 
+def test_a_head_request_cannot_save_the_settings(tmp_path, monkeypatch):
+    """Django exempts HEAD from CSRF, so the view has to refuse it itself."""
+    app, _ = build(tmp_path, monkeypatch)
+    store(tmp_path, {"sources": {"strong": {"url": "https://strong.test"}}})
+    before = (tmp_path / "settings.json").read_text(encoding="utf-8")
+
+    response = request(app, "HEAD", SETTINGS_PATH, headers=session_headers())
+
+    assert response.status_code == 405
+    assert (tmp_path / "settings.json").read_text(encoding="utf-8") == before
+
+
 def test_a_foreign_origin_is_refused(tmp_path, monkeypatch):
     app, _ = build(tmp_path, monkeypatch)
     headers = {**session_headers(), "origin": "https://elsewhere.example.com"}

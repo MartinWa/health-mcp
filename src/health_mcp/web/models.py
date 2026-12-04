@@ -14,7 +14,7 @@ from typing import Any
 from django.conf import settings
 from django.contrib.auth.models import User
 from django.core.exceptions import PermissionDenied
-from django.db import models
+from django.db import IntegrityError, models
 from django.db.models.signals import pre_delete, pre_save
 from django.dispatch import receiver
 from django.utils import timezone
@@ -60,13 +60,16 @@ def issue(user: Any, name: str, days: int | None = None) -> tuple[Token, str]:
     if days is not None and not 1 <= days <= MAX_TOKEN_DAYS:
         raise ValueError(f"An expiry is 1-{MAX_TOKEN_DAYS} days")
     secret = secrets.token_urlsafe(32)
-    token = Token.objects.create(
-        user=user,
-        name=label,
-        prefix=secret[:TOKEN_PREFIX],
-        digest=hash_token(secret),
-        expires=timezone.now() + timedelta(days=days) if days else None,
-    )
+    try:
+        token = Token.objects.create(
+            user=user,
+            name=label,
+            prefix=secret[:TOKEN_PREFIX],
+            digest=hash_token(secret),
+            expires=timezone.now() + timedelta(days=days) if days else None,
+        )
+    except IntegrityError:
+        raise ValueError(f"{label!r} already exists") from None
     return token, secret
 
 

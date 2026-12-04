@@ -72,6 +72,8 @@ DATABASES = {
     }
 }
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
+# Absolute, or the admin's `{% static %}` resolves against /admin/ and 404s.
+STATIC_URL = "/static/"
 
 AUTH_PASSWORD_VALIDATORS = [
     {

@@ -128,3 +128,16 @@ def test_an_environment_token_survives_an_unreadable_table(monkeypatch) -> None:
 
     assert asyncio.run(verifier.verify_token("synthetic-token")) is not None
     assert asyncio.run(verifier.verify_token("wrong-token")) is None
+
+
+def test_a_name_taken_by_a_racing_insert_is_a_refusal_not_a_500(monkeypatch, member: User) -> None:
+    """The page checks the name first, but a double submit can pass both checks."""
+    from django.db import IntegrityError
+
+    def raced(**fields):
+        raise IntegrityError("UNIQUE constraint failed: web_token.name")
+
+    monkeypatch.setattr(Token.objects, "create", raced)
+
+    with pytest.raises(ValueError, match="already exists"):
+        issue(member, "laptop-agent")

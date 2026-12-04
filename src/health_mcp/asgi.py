@@ -28,6 +28,9 @@ DJANGO_SETTINGS = "health_mcp.web.settings"
 def prepare() -> None:
     """Set Django up once, for both `manage.py` and the server."""
     os.environ.setdefault("DJANGO_SETTINGS_MODULE", DJANGO_SETTINGS)
+    # The database holds session keys and password hashes, so nothing the process
+    # creates may be readable by another account.
+    os.umask(0o077)
     import django
 
     django.setup()

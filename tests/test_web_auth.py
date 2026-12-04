@@ -122,8 +122,14 @@ def test_a_trusted_proxy_makes_the_forwarded_scheme_count(monkeypatch) -> None:
     assert reload(module).SECURE_PROXY_SSL_HEADER is None
 
 
-def test_the_admin_keeps_its_own_stylesheet() -> None:
-    assert Client().get("/static/admin/css/base.css").status_code == 200
+def test_the_admin_keeps_its_own_stylesheet(admin: User) -> None:
+    client = Client()
+    client.force_login(admin)
+
+    body = client.get("/admin/").content.decode()
+
+    assert "/static/admin/css/base.css" in body
+    assert client.get("/static/admin/css/base.css").status_code == 200
 
 
 def test_a_second_administrator_makes_the_first_removable(admin: User) -> None:
