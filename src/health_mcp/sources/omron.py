@@ -10,7 +10,9 @@ Its `Z` timestamps came from a wall-clock CSV import, so they are absolute only
 relative to the installation's zone: every window here is built from local
 calendar dates, and every answer is grouped on the local day.
 
-GET only, like every source; `tests/test_sources_readonly.py` holds that line.
+Reads are GET everywhere, except the one post in `sources/records.py`; the writes
+are health-info's create and nothing here writes. `tests/test_sources_readonly.py`
+holds that line.
 """
 
 from __future__ import annotations
@@ -73,10 +75,14 @@ SKIPPED_METRICS: dict[str, str] = {
 
 
 def configured(settings: Settings) -> bool:
-    return bool(settings.omron_api_url and settings.omron_api_token)
+    return bool(settings.source_enabled(NAME)) and bool(
+        settings.omron_api_url and settings.omron_api_token
+    )
 
 
 def skip_reason(settings: Settings) -> str:
+    if not settings.source_enabled(NAME):
+        return "disabled in the settings file"
     return "OMRON_API_URL and OMRON_API_TOKEN must both be set"
 
 
@@ -188,6 +194,38 @@ class OmronSource:
                 }
         return registry
 
+    async def weight_points(self, start: str, end: str) -> tuple[list[tuple[str, float]], bool]:
+        """Body weight as local (day, kg): the newest reading wins its day."""
+        window, _ = self._window(start, end)
+        params = {**window, "metric": "body_weight", "level": "panel"}
+        key = self._key("measurements", params)
+        cached = self.cache.read_json(self.cache_namespace, key)
+        if cached is not None and isinstance(cached.get("payload"), dict):
+            stored = cached["payload"]
+            days = stored.get("rows")
+            more = stored.get("truncated")
+            if isinstance(days, list) and isinstance(more, bool):
+                return [(str(day), float(value)) for day, value in days], more
+        rows, truncated = await self._client.pages(
+            "measurements",
+            params,
+            page_size=MAX_PAGE_SIZE,
+        )
+        points = A.day_points(rows, self.tz)
+        self.cache.write_json(
+            self.cache_namespace,
+            key,
+            {
+                "fetched_at": time.time(),
+                "contract_version": self._client.contract_version,
+                "payload": {
+                    "rows": [[day, value] for day, value in points],
+                    "truncated": truncated,
+                },
+            },
+        )
+        return points, truncated
+
     async def status(self) -> dict[str, Any]:
         """Probe a read the token must authorise: `/healthz` answers 200 after a revocation."""
         started = time.perf_counter()
@@ -265,6 +303,24 @@ class OmronSource:
             return self._error(exc)
         codes = BODY_METRICS & set(registry)
         readings = [row for row in rows if str(row.get("metric") or "") in codes]
+        if not truncated and "body_weight" in codes:
+            weight_rows = [row for row in readings if str(row.get("metric") or "") == "body_weight"]
+            weight_points = A.day_points(weight_rows, self.tz)
+            weight_key = self._key(
+                "measurements", {**window, "metric": "body_weight", "level": "panel"}
+            )
+            self.cache.write_json(
+                self.cache_namespace,
+                weight_key,
+                {
+                    "fetched_at": time.time(),
+                    "contract_version": self._client.contract_version,
+                    "payload": {
+                        "rows": [[day, value] for day, value in weight_points],
+                        "truncated": False,
+                    },
+                },
+            )
         out = A.body_composition(
             readings,
             {code: registry[code]["unit"] for code in codes},

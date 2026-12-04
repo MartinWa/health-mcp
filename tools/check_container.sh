@@ -25,6 +25,8 @@ container=$(
     --cap-drop ALL --security-opt no-new-privileges:true \
     --tmpfs /tmp:rw,noexec,nosuid \
     --env CACHE_DIR=/tmp/cache \
+    --env HEALTH_MCP_SETTINGS=/tmp/settings.json \
+    --env HEALTH_MCP_SECRET_KEY=synthetic-ci-settings-key-0123456789abcdef \
     --env MCP_TRANSPORT=http \
     --env MCP_BEARER_TOKEN=synthetic-ci-token-never-used-for-runtime \
     --env OW_API_KEY=synthetic-ci-key \
@@ -50,10 +52,12 @@ urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2).read()
 done
 
 docker exec --interactive --env "EXPECTED_VERSION=$image_version" "$container" python - <<'PY'
+import http.cookiejar
 import json
 import os
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 
 token = "synthetic-ci-token-never-used-for-runtime"
@@ -97,5 +101,56 @@ if authenticated == 401:
     print("FAIL: /mcp rejected the configured bearer token", file=sys.stderr)
     sys.exit(1)
 
-print(f"Container contract OK (authenticated /mcp returned {authenticated}, version {reported['version']}).")
+origin = "http://127.0.0.1:8000"
+opener = urllib.request.build_opener(
+    urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())
+)
+login = urllib.request.Request(
+    f"{origin}/accounts/login/",
+    data=urllib.parse.urlencode({"token": token}).encode(),
+    headers={"Origin": origin},
+    method="POST",
+)
+try:
+    with opener.open(login, timeout=5) as response:
+        page = response.read()
+except urllib.error.HTTPError as error:
+    print(f"FAIL: login answered {error.code}", file=sys.stderr)
+    sys.exit(1)
+if b"/accounts/logout/" not in page:
+    print("FAIL: the cookie session did not reach the settings page", file=sys.stderr)
+    sys.exit(1)
+
+save_fields = [("metric", code) for code in (
+    "blood_pressure",
+    "body_fat_pct",
+    "body_weight",
+    "diastolic_bp",
+    "pulse",
+    "systolic_bp",
+    "waist_cm",
+    "workout_sessions",
+)]
+save_fields += [(f"sources.{name}.enabled", "on") for name in
+                ("omron", "openwearables", "strong", "records")]
+save = urllib.request.Request(
+    f"{origin}/settings",
+    data=urllib.parse.urlencode(save_fields).encode(),
+    headers={"Origin": origin},
+    method="POST",
+)
+try:
+    with opener.open(save, timeout=5) as response:
+        saved = response.read()
+except urllib.error.HTTPError as error:
+    print(f"FAIL: saving settings answered {error.code}", file=sys.stderr)
+    sys.exit(1)
+if b"Applied." not in saved:
+    print("FAIL: saving settings was not confirmed", file=sys.stderr)
+    sys.exit(1)
+
+print(
+    f"Container contract OK (authenticated /mcp returned {authenticated}, "
+    f"settings saved, version {reported['version']})."
+)
 PY

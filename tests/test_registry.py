@@ -1,9 +1,19 @@
 from __future__ import annotations
 
+import json
+
 import pytest
-from helpers import both_settings, make_settings, omron_settings, ow_settings, strong_settings
+from helpers import (
+    both_settings,
+    make_settings,
+    omron_settings,
+    ow_settings,
+    strong_settings,
+    write_file,
+)
 
 from health_mcp import sources as registry
+from health_mcp.config import load_settings
 
 
 def test_registry_names_and_exposure():
@@ -42,22 +52,31 @@ def test_both_sources(tmp_path):
 def test_omron_is_enabled_by_its_url_and_token(tmp_path):
     modules = registry.configured_modules(omron_settings(tmp_path))
     assert [module.name for module in modules] == ["omron"]
-    plan = registry.plan_sources(make_settings(tmp_path, sources="omron"))
+    plan = registry.plan_sources(make_settings(tmp_path))
     assert plan.names == []
     assert "OMRON_API_URL" in plan.skipped["omron"]
 
 
-def test_sources_allowlist_restricts_enabled_modules(tmp_path):
-    settings = both_settings(tmp_path, sources="strong")
-    assert [module.name for module in registry.configured_modules(settings)] == ["strong"]
+def test_a_source_switched_off_in_the_file_is_not_built(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    document = {
+        "sources": {"strong": {"url": "https://strong.test", "token": "t", "enabled": False}}
+    }
+    settings = load_settings(write_file(tmp_path, document))
+    assert settings.strong_api_url == "https://strong.test"
+    assert registry.configured_modules(settings) == []
+    plan = registry.plan_sources(settings)
+    assert plan.skipped["strong"] == "disabled in the settings file"
 
 
-def test_unknown_source_in_the_allowlist_fails_loudly(tmp_path):
-    settings = make_settings(
-        tmp_path, sources="strong,hevy", strong_api_url="https://x", strong_api_token="t"
-    )
-    with pytest.raises(ValueError, match="Unknown source"):
-        registry.configured_modules(settings)
+@pytest.mark.parametrize("unknown", ["hevy", "omronx"])
+def test_an_unknown_source_name_in_the_file_is_refused_by_name(tmp_path, monkeypatch, unknown):
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "settings.json"
+    document = {"sources": {unknown: {"url": "https://unknown.example.com"}}}
+    path.write_text(json.dumps(document), encoding="utf-8")
+    with pytest.raises(ValueError, match=unknown):
+        load_settings(path)
 
 
 def test_ttls_follow_the_configured_cache_hours(tmp_path):
@@ -76,19 +95,11 @@ def test_ttls_follow_the_configured_cache_hours(tmp_path):
     }
 
 
-def test_plan_names_why_a_requested_source_is_missing(tmp_path):
-    settings = strong_settings(tmp_path, sources="openwearables,strong,records")
-    plan = registry.plan_sources(settings)
+def test_plan_names_why_every_source_but_the_configured_one_is_missing(tmp_path):
+    plan = registry.plan_sources(strong_settings(tmp_path))
     assert plan.names == ["strong"]
-    assert set(plan.skipped) == {"openwearables", "records"}
+    assert set(plan.skipped) == {"openwearables", "records", "omron"}
     assert "RECORDS_API_URL" in plan.skipped["records"]
-    assert all("listed in SOURCES" in reason for reason in plan.skipped.values())
-
-
-def test_plan_does_not_call_unrequested_sources_skipped(tmp_path):
-    plan = registry.plan_sources(strong_settings(tmp_path, sources="strong"))
-    assert plan.names == ["strong"]
-    assert plan.skipped == {}
 
 
 def test_startup_log_names_enabled_and_skipped_sources(tmp_path, caplog):
@@ -96,7 +107,7 @@ def test_startup_log_names_enabled_and_skipped_sources(tmp_path, caplog):
 
     from health_mcp.store import CacheStore
 
-    settings = strong_settings(tmp_path, sources="strong,records")
+    settings = strong_settings(tmp_path)
     cache = CacheStore(tmp_path / "cache", registry.ttls(settings))
     caplog.set_level(logging.INFO, logger="health_mcp.sources")
     registry.build_sources(settings, cache)
@@ -105,6 +116,3 @@ def test_startup_log_names_enabled_and_skipped_sources(tmp_path, caplog):
     started = records["sources"]
     assert started.fields["enabled"] == ["strong"]
     assert "RECORDS_API_URL" in started.fields["skipped"]["records"]
-
-    warned = records["source listed in SOURCES is not configured"]
-    assert warned.fields["source"] == "records"

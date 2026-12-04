@@ -722,3 +722,23 @@ def test_source_status_flags_an_empty_cache(tmp_path):
     out = run(go())
     assert out["cache_age_hours"] is None
     assert out["cache_empty"] is True
+
+
+def test_two_readings_on_one_day_keep_the_newer_one_whatever_the_upstream_order(tmp_path):
+    """`weight_points` is one point per local day, and it is the newest reading."""
+    rows = [
+        {"type": "weight", "timestamp": "2026-01-05T18:00:00Z", "value": 78.0},
+        {"type": "weight", "timestamp": "2026-01-05T06:00:00Z", "value": 79.0},
+        {"type": "weight", "timestamp": "2026-01-01T06:00:00Z", "value": 80.0},
+    ]
+    source, client = make_source(tmp_path, lambda request: httpx.Response(200, json=page(rows)))
+
+    async def go():
+        try:
+            return await source.weight_points("2026-01-01", "2026-01-31")
+        finally:
+            await client.aclose()
+
+    points, truncated = run(go())
+    assert truncated is False
+    assert points == [("2026-01-01", 80.0), ("2026-01-05", 78.0)]

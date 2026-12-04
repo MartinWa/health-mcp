@@ -20,12 +20,14 @@ Instructions for automated agents working in this repository.
 - All health data is personal. Never commit `.env`, data files, caches, tokens,
   real workout/medicine values or fixtures derived from them. Examples and tests
   must be synthetic.
-- The MCP service is read-only, and that is a property of this repository rather
-  than of the upstream APIs: `sources/` issues GET only, `sibling.py` exposes no
-  write helper, and `tests/test_sources_readonly.py` fails the build if either
-  changes. `health-info` accepts writes from the same token we use, so do not add
-  a write path to any source, and do not add a source whose client can write.
-  Authoring stays in that service's own UI.
+- Reads are `GET` everywhere, and that is a property of this repository rather than of
+  the upstream APIs: `sources/` reads with `GET` only, except the one `post` in
+  `sources/records.py`, and `tests/test_sources_readonly.py` fails the build if that
+  changes. The one write verb is `post`, reached only from
+  `health_info_create` via `sources/records.py`; it creates a row in a collection
+  `data/settings.json` enables, and nothing updates or deletes. `health-info` accepts
+  writes from the same token we use, so do not add a second write path, and do not
+  add a source whose client can write. Authoring stays in that service's own UI.
 - Dates crossing the tool boundary are `YYYY-MM-DD` and are validated once in
   `health_mcp.utils`. Dates are installation-local calendar dates (`TZ`), never
   UTC-truncated.
@@ -52,17 +54,23 @@ uv run python -m health_mcp.server
 ## Layout
 
 - `src/health_mcp/server.py` — FastMCP server factory, composite tools, lifespan
-- `src/health_mcp/asgi.py` — streamable HTTP entrypoint, bearer middleware, `/healthz`
+- `src/health_mcp/asgi.py` — streamable HTTP entrypoint, bearer middleware,
+  `/healthz`, the login/logout and `/settings` pages, the session cookie
 - `src/health_mcp/log.py` — JSON log configuration
 - `src/health_mcp/sources/` — one module per source; a source owns its client,
-  cache namespace and tools (`openwearables`, `strong`, `records`)
+  cache namespace and tools (`openwearables`, `strong`, `records`, `omron`), all wired
+  through the `MODULES` registry in `__init__.py` and the contract in `base.py`
 - `src/health_mcp/client.py` — Open Wearables API client
 - `src/health_mcp/strong_client.py` — `strong-data` API client
-- `src/health_mcp/sibling.py` — shared read client for the sibling apps
-  (envelope, paging, GET only)
+- `src/health_mcp/sibling.py` — shared client for the sibling apps (envelope,
+  paging, GET, and the one `post` that creates a row; no other verb)
 - `src/health_mcp/store.py` — cache primitives (paths, TTL, bounded sweep)
 - `src/health_mcp/analysis.py` — pure shaping/statistics, no I/O
 - `src/health_mcp/utils.py` — date validation, filtering, caps
+- `src/health_mcp/config.py` — the one settings loader, the settings file, its
+  atomic save, and the env/`_FILE`/file precedence
+- `src/health_mcp/priority.py` — the metric vocabulary, the per-day source resolver
+  and the disabled-metric filter; pure
 - `src/health_mcp/tools.py` — tool-name generator for docs and agent config
 - `tools/` — container, image-audit and release checks used by CI and releases
 - `tests/` — unit tests with synthetic payloads
@@ -73,10 +81,12 @@ uv run python -m health_mcp.server
 
 `main` only moves through a squash-merged pull request; the required checks are
 `Checks (Linux)`, `Container (Linux)` and `Dependency review`. Never move or delete a
-published `X.Y.Z` tag, and never add a workflow secret or a write path to a source.
+published `X.Y.Z` tag, never add a workflow secret, and never add a write verb outside
+`sibling.py`, `sources/records.py` and `asgi.py`.
 
 ## Definition of done
 
 `bash scripts/check.sh` passes, the PII audit reports no private host or
-identifier, no secrets or personal data are present, and the affected tool still
-returns `{"error": ...}` instead of a traceback when a source is unavailable.
+identifier, no secrets or personal data are present, the affected tool still returns
+`{"error": ...}` instead of a traceback when a source is unavailable, and HTTP mode
+still refuses to start without `HEALTH_MCP_SECRET_KEY`.

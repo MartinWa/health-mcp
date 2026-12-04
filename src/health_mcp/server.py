@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import functools
+import inspect
 import logging
 import time
 from collections.abc import AsyncIterator, Mapping
@@ -10,21 +12,22 @@ from contextlib import asynccontextmanager
 from datetime import date, timedelta
 from typing import Annotated, Any, Literal
 
+import pandas as pd
 from fastmcp import FastMCP
 from fastmcp.server.middleware import Middleware, MiddlewareContext
 from pydantic import Field
 
-from . import __version__
+from . import __version__, priority
 from . import analysis as A
 from . import sources as registry
-from .config import Settings
+from .config import WRITE_COLLECTIONS, Settings, load_settings
 from .log import configure_logging
 from .sources.base import AGENTS_ALL, DateStr, Source
 from .sources.openwearables import OpenWearablesSource
 from .sources.records import RecordsSource
 from .sources.strong import StrongSource
 from .store import CacheStore
-from .utils import parse_date, today_local, validate_range
+from .utils import filter_range, parse_date, today_local, validate_range
 
 log = logging.getLogger("health_mcp.server")
 
@@ -41,6 +44,7 @@ COMPOSITE_EXPOSURE: dict[str, frozenset[str]] = {
     "get_readiness": frozenset({"health-coach"}),
     "get_workload": frozenset({"health-coach"}),
     "get_medicine_impact": frozenset({"health-coach"}),
+    "health_info_create": frozenset({"health-coach"}),
 }
 
 GoalMetric = Literal["weight", "workouts"]
@@ -118,8 +122,168 @@ async def _call(source: Source, method: str, *args: Any) -> dict[str, Any]:
     return result if isinstance(result, dict) else {"result": result, "source": name}
 
 
-async def compose_overview(
+async def _weight_series(
     sources: Mapping[str, Source], start_date: str, end_date: str
+) -> tuple[dict[str, list[tuple[str, float]]], set[str]]:
+    """Each source's own weight points, and the ones whose fetch hit the ceiling."""
+    series: dict[str, list[tuple[str, float]]] = {}
+    truncated: set[str] = set()
+    for name, source in sources.items():
+        reader: Any = getattr(source, "weight_points", None)
+        if callable(reader):
+            try:
+                fetched: Any = reader(start_date, end_date)
+                series[name], capped = await fetched
+            except Exception:
+                continue
+            if capped:
+                truncated.add(name)
+    records = sources.get("records")
+    if isinstance(records, RecordsSource):
+        try:
+            series["records"], capped = await records.measurements_rows(
+                "body_weight", start_date, end_date
+            )
+        except Exception:
+            pass
+        else:
+            if capped:
+                truncated.add("records")
+    return series, truncated
+
+
+async def merged_weight(
+    sources: Mapping[str, Source],
+    start_date: str,
+    end_date: str,
+    settings: Settings | None = None,
+) -> tuple[list[tuple[str, float]], dict[str, Any], set[str]]:
+    """Weight points plus provenance: the first source in the configured order wins a day.
+
+    Two readings on one day do not average; the source that measures beats the one that
+    stores a profile value, and a change of source is reported as a seam rather than
+    smoothed away.
+    """
+    order = settings.priority_order("body_weight") if settings else priority.ORDER["body_weight"]
+    series, truncated = await _weight_series(sources, start_date, end_date)
+    resolved = priority.resolve(series, [name for name in order if name in sources])
+    points = [(str(day), float(value)) for day, value, _source in resolved["points"]]
+    return points, resolved, truncated
+
+
+def weight_block(
+    points: list[tuple[str, float]],
+    resolved: Mapping[str, Any],
+    tz: str,
+    start_date: str,
+    end_date: str,
+    *,
+    include_series: bool = False,
+    max_points: int = 0,
+) -> dict[str, Any]:
+    """The stats a single source would report, over the merged points, plus provenance."""
+    frame = filter_range(
+        pd.DataFrame(
+            {
+                "date": [day for day, _value in points],
+                "weight_kg": [value for _day, value in points],
+            }
+        ),
+        "date",
+        start_date,
+        end_date,
+        tz,
+    )
+    out = A.attach_series(A.weight_stats(frame), include_series, max_points)
+    if not include_series:
+        out.pop("series_included", None)
+        out.pop("total_points", None)
+    for key in ("segments", "seams", "switches", "sources_used"):
+        if key in resolved:
+            out[key] = resolved[key]
+    return out
+
+
+async def merged_body_composition(
+    sources: Mapping[str, Source],
+    answer: dict[str, Any],
+    settings: Settings,
+    *,
+    include_series: bool = False,
+    max_points: int | None = None,
+) -> dict[str, Any]:
+    """The panel's weight metric from the resolver, so it agrees with every other weight answer."""
+    period = answer.get("period") or {}
+    metrics = answer.get("metrics")
+    start_date, end_date = period.get("start"), period.get("end")
+    if "error" in answer or not start_date or not end_date or not isinstance(metrics, dict):
+        return answer
+    points, resolved, truncated = await merged_weight(sources, start_date, end_date, settings)
+    if not points:
+        if truncated:
+            answer["fetch_truncated"] = True
+        return answer
+    block = weight_block(
+        points,
+        resolved,
+        settings.tz,
+        start_date,
+        end_date,
+        include_series=include_series,
+        max_points=max_points or settings.default_max_points,
+    )
+    if "error" in block:
+        if truncated:
+            answer["fetch_truncated"] = True
+        return answer
+    block["unit"] = (metrics.get("body_weight") or {}).get("unit") or "kg"
+    answer["metrics"] = {**metrics, "body_weight": block}
+    other_metrics = set(metrics) - {"body_weight"}
+    existing = list(answer.get("sources_used") or ())
+    answer["sources_used"] = (
+        list(dict.fromkeys([*existing, *resolved["sources_used"]]))
+        if other_metrics
+        else list(resolved["sources_used"])
+    )
+    if truncated:
+        answer["fetch_truncated"] = True
+    return answer
+
+
+async def merged_weight_trend(
+    sources: Mapping[str, Source],
+    settings: Settings,
+    start_date: str,
+    end_date: str,
+    include_series: bool = False,
+    max_points: int | None = None,
+) -> dict[str, Any]:
+    """Weight trend over the merged daily weight series."""
+    try:
+        validate_range(start_date, end_date)
+    except ValueError as exc:
+        return {"error": str(exc)}
+    points, resolved, truncated = await merged_weight(sources, start_date, end_date, settings)
+    out = weight_block(
+        points,
+        resolved,
+        settings.tz,
+        start_date,
+        end_date,
+        include_series=include_series,
+        max_points=max_points or settings.default_max_points,
+    )
+    out["period"] = {"start": start_date, "end": end_date}
+    if truncated:
+        out["fetch_truncated"] = {"weight": True}
+    return out
+
+
+async def compose_overview(
+    sources: Mapping[str, Source],
+    start_date: str,
+    end_date: str,
+    settings: Settings | None = None,
 ) -> dict[str, Any]:
     try:
         start_day, end_day = validate_range(start_date, end_date)
@@ -139,7 +303,6 @@ async def compose_overview(
     else:
         block = await _call(openwearables, "overview", start_date, end_date)
         for key in (
-            "weight",
             "sleep",
             "activity",
             "recovery",
@@ -154,6 +317,14 @@ async def compose_overview(
             out["missing"].append(f"openwearables.{name}")
         if "error" in block:
             out["openwearables_error"] = block["error"]
+    points, resolved, weight_truncated = await merged_weight(
+        sources, start_date, end_date, settings
+    )
+    out["weight"] = weight_block(
+        points, resolved, settings.tz if settings else "UTC", start_date, end_date
+    )
+    if weight_truncated:
+        out["fetch_truncated"] = {**(out.get("fetch_truncated") or {}), "weight": True}
     strong = sources.get("strong")
     if strong is None:
         out["missing"].append("strong")
@@ -162,7 +333,9 @@ async def compose_overview(
     return out
 
 
-async def compose_checkin(sources: Mapping[str, Source], date: str) -> dict[str, Any]:
+async def compose_checkin(
+    sources: Mapping[str, Source], date: str, settings: Settings | None = None
+) -> dict[str, Any]:
     try:
         validate_range(date, date)
     except ValueError as exc:
@@ -174,7 +347,6 @@ async def compose_checkin(sources: Mapping[str, Source], date: str) -> dict[str,
     else:
         block = await _call(openwearables, "daily", date)
         for key in (
-            "weight_kg",
             "sleep_hours",
             "workout_minutes",
             "recovery_score",
@@ -185,6 +357,14 @@ async def compose_checkin(sources: Mapping[str, Source], date: str) -> dict[str,
             out["missing"].append(f"openwearables.{name}")
         if "error" in block:
             out["openwearables_error"] = block["error"]
+    points, resolved, weight_truncated = await merged_weight(sources, date, date, settings)
+    if points:
+        out["weight_kg"] = points[-1][1]
+        out["weight_sources"] = resolved["sources_used"]
+    elif openwearables is not None:
+        out["weight_kg"] = None
+    if weight_truncated:
+        out["fetch_truncated"] = {**(out.get("fetch_truncated") or {}), "weight": True}
     strong = sources.get("strong")
     if strong is None:
         out["missing"].append("strong")
@@ -225,7 +405,9 @@ async def compose_correlation(
     return out
 
 
-async def compose_profile(sources: Mapping[str, Source]) -> dict[str, Any]:
+async def compose_profile(
+    sources: Mapping[str, Source], settings: Settings | None = None
+) -> dict[str, Any]:
     """Authored context from health-info, plus the identity block Open Wearables owns."""
     records = sources.get("records")
     context: dict[str, Any]
@@ -266,7 +448,12 @@ async def compose_profile(sources: Mapping[str, Source]) -> dict[str, Any]:
                 "note": "No Open Wearables identity block and no person block in health-info.",
             }
         )
-    return {"person": person, "context": context, **versions}
+    return {
+        "person": person,
+        "context": context,
+        "disabled": settings.disabled_metrics() if settings else [],
+        **versions,
+    }
 
 
 async def compose_medication_adherence(
@@ -339,14 +526,29 @@ async def compose_goal_progress(
     end_date: str,
     metric: str,
     target: float | None = None,
+    settings: Settings | None = None,
 ) -> dict[str, Any]:
     try:
         validate_range(start_date, end_date)
     except ValueError as exc:
         return {"error": str(exc)}
+    if metric == "weight" and settings and "body_weight" in settings.disabled_metrics():
+        return {
+            "error": (
+                "body_weight is intentionally not recorded: it is switched off in the "
+                "settings file, so there is no weight progress to report"
+            )
+        }
+    if metric != "weight" and settings and "workout_sessions" in settings.disabled_metrics():
+        return {
+            "error": (
+                "workout_sessions is intentionally not recorded: it is switched off in the "
+                "settings file, so there is no workout progress to report"
+            )
+        }
     openwearables = sources.get("openwearables")
     if not isinstance(openwearables, OpenWearablesSource):
-        return {"error": "get_goal_progress needs openwearables", "missing": ["openwearables"]}
+        openwearables = None
     records = sources.get("records")
     records_source = records if isinstance(records, RecordsSource) else None
     warnings: list[str] = []
@@ -440,8 +642,10 @@ async def compose_goal_progress(
                     counted_types = [str(item) for item in declared]
     try:
         if metric == "weight":
-            points, truncated = await openwearables.weight_points(start_date, end_date)
-            if truncated:
+            points, weight_provenance, weight_truncated = await merged_weight(
+                sources, start_date, end_date, settings
+            )
+            if weight_truncated:
                 return {
                     "error": (
                         "weight data hit the fetch ceiling, so the last point is not "
@@ -454,6 +658,8 @@ async def compose_goal_progress(
                 points, resolved, target_source=target_source, deadline=deadline
             )
             out["fetch_truncated"] = {"weight": False}
+            out["sources_used"] = weight_provenance["sources_used"]
+            out["seams"] = weight_provenance["seams"]
         else:
             if counted_types:
                 warnings.append(
@@ -470,6 +676,11 @@ async def compose_goal_progress(
                     "no programme is available from health-info, so every workout type counts "
                     "against this target"
                 )
+            if openwearables is None:
+                return {
+                    "error": "get_goal_progress needs openwearables for a workout target",
+                    "missing": ["openwearables"],
+                }
             sessions, truncated = await openwearables.workout_count(
                 start_date, end_date, counted_types
             )
@@ -671,6 +882,7 @@ async def compose_status(
         "tool_count": tool_count,
         "sources": per_source,
         "skipped": dict(skipped or {}),
+        "disabled_metrics": settings.disabled_metrics(),
         "cache": cache.info(),
         "context": context,
     }
@@ -725,13 +937,57 @@ def compose_refresh(sources: Mapping[str, Source], source: str = "all") -> dict[
     return {"cleared_files": cleared, "source": source}
 
 
+def health_info_create_tool(sources: Mapping[str, Source], settings: Settings) -> Any:
+    """The one write tool: one collection per call, validated against the settings file."""
+
+    async def health_info_create(
+        fields: Annotated[
+            dict[str, Any],
+            Field(description="The row to write, with that collection's own fields."),
+        ],
+        collection: Annotated[
+            str,
+            Field(description="health-info collection to write; 'memory' unless told otherwise"),
+        ] = "memory",
+    ) -> dict[str, Any]:
+        """Write one row into health-info and answer what it stored.
+
+        `fields` is that collection's row as health-info documents it. An unknown field or
+        a mismatched unit comes back as a 422 naming the field, which is worth acting on.
+        A `measurements` row is `metric` + `value` in the metric's own unit, or a
+        blood-pressure panel: `metric: "blood_pressure"` with `components: {systolic,
+        diastolic}`, optional `pulse`, and no `value`. A metric code health-info does not
+        list, or one whose use carries neither `log` nor `panel` for the shape you send, is
+        refused here before anything is sent.
+
+        What belongs here: memory holds the agent's own conclusions, symptoms and check-ins
+        hold events, measurements hold numbers. A note is the person's own text, written only
+        if the settings file lists that collection, and clinical intent is never authored
+        here. Nothing is ever deleted.
+        """
+        records = sources.get("records")
+        if not isinstance(records, RecordsSource):
+            return {"error": "health-info is not configured", "missing": ["records"]}
+        if collection not in settings.write_collections():
+            allowed = list(settings.write_collections())
+            if collection in WRITE_COLLECTIONS:
+                return {
+                    "error": f"{collection} is not enabled for writes in the settings file",
+                    "allowed": allowed,
+                }
+            return {"error": f"Unknown collection {collection!r}", "allowed": allowed}
+        return await records.create_record(collection, fields)
+
+    return health_info_create
+
+
 def create_server(
     settings: Settings | None = None,
     *,
     sources: Mapping[str, Source] | None = None,
     cache: CacheStore | None = None,
 ) -> FastMCP:
-    settings = settings or Settings()
+    settings = settings or load_settings()
     plan = registry.plan_sources(settings)
     cache_store = cache or CacheStore(settings.cache_dir, registry.ttls(settings))
     built: dict[str, Source] = (
@@ -739,9 +995,10 @@ def create_server(
         if sources is not None
         else registry.build_sources(settings, cache_store, plan=plan)
     )
-    if not built:
-        raise RuntimeError("No sources are enabled, so there is nothing to serve.")
     skipped = {name: reason for name, reason in plan.skipped.items() if name not in built}
+    registered: set[str] = set()
+    hidden: set[str] = set()
+    write_tool = health_info_create_tool(built, settings)
 
     @asynccontextmanager
     async def lifespan(_: FastMCP) -> AsyncIterator[None]:
@@ -758,20 +1015,26 @@ def create_server(
         "health",
         instructions=instructions_for(sorted(built)),
         lifespan=lifespan,
+        on_duplicate="replace",
     )
     mcp.add_middleware(ToolLogMiddleware())
 
-    @mcp.tool
+    def metric_tool(fn: Any) -> Any:
+        """Register a composite with the disabled-metric filter on its answer."""
+        mcp.add_tool(_selection(fn, settings))
+        return fn
+
+    @metric_tool
     async def get_overview(start_date: DateStr, end_date: DateStr) -> dict[str, Any]:
         """One-call overview: weight, sleep, activity, recovery, workouts, lifting, consistency."""
-        return await compose_overview(built, start_date, end_date)
+        return await compose_overview(built, start_date, end_date, settings)
 
-    @mcp.tool
+    @metric_tool
     async def get_daily_checkin(date: DateStr) -> dict[str, Any]:
         """Single-day rollup: weight, sleep, workout minutes, recovery and lifting."""
-        return await compose_checkin(built, date)
+        return await compose_checkin(built, date, settings)
 
-    @mcp.tool
+    @metric_tool
     async def get_sleep_training_correlation(
         start_date: DateStr,
         end_date: DateStr,
@@ -782,17 +1045,17 @@ def create_server(
         """Correlation between lifting volume and sleep, with n, r, lag and period."""
         return await compose_correlation(built, start_date, end_date, lag_days)
 
-    @mcp.tool
+    @metric_tool
     async def get_profile() -> dict[str, Any]:
-        """Authored context: person, goals, programme, constraints, regimen, gaps + OW identity."""
-        return await compose_profile(built)
+        """Authored context: person, goals, programme, constraints, regimen, gaps, disabled."""
+        return await compose_profile(built, settings)
 
-    @mcp.tool
+    @metric_tool
     async def get_medication_adherence(start_date: DateStr, end_date: DateStr) -> dict[str, Any]:
         """What health-info computes: expected, taken, skipped, unlogged and coverage."""
         return await compose_medication_adherence(built, start_date, end_date)
 
-    @mcp.tool
+    @metric_tool
     async def get_goal_progress(
         start_date: DateStr,
         end_date: DateStr,
@@ -805,36 +1068,36 @@ def create_server(
         ] = None,
     ) -> dict[str, Any]:
         """Progress toward the health-info goal (or an explicit target) for weight or workouts."""
-        return await compose_goal_progress(built, start_date, end_date, metric, target)
+        return await compose_goal_progress(built, start_date, end_date, metric, target, settings)
 
-    @mcp.tool
+    @metric_tool
     async def get_readiness(start_date: DateStr, end_date: DateStr) -> dict[str, Any]:
         """Readiness inputs per day: recovery, sleep and prior-day lifting. No score."""
         return await compose_readiness(built, start_date, end_date)
 
-    @mcp.tool
+    @metric_tool
     async def get_workload(start_date: DateStr, end_date: DateStr) -> dict[str, Any]:
         """Weekly lifting volume against its 4-week baseline (ACWR) with spike/drop flags."""
         return await compose_workload(built, start_date, end_date)
 
-    @mcp.tool
+    @metric_tool
     async def get_medicine_impact(start_date: DateStr, end_date: DateStr) -> dict[str, Any]:
         """Same-day medicine/supplement days vs other days for sleep, recovery and resting HR."""
         return await compose_medicine_impact(built, start_date, end_date)
 
-    @mcp.tool
+    @metric_tool
     async def get_status() -> dict[str, Any]:
         """Server status: today, enabled and skipped sources, cache age, context gaps."""
         return await compose_status(
             built, cache_store, settings, len(await mcp.list_tools()), skipped
         )
 
-    @mcp.tool
+    @metric_tool
     async def get_data_quality() -> dict[str, Any]:
         """Per source: cache age against its TTL, and why a skipped source is missing."""
         return compose_data_quality(built, cache_store, settings, skipped)
 
-    @mcp.tool
+    @metric_tool
     async def refresh_cache(
         source: Annotated[
             str,
@@ -849,16 +1112,135 @@ def create_server(
         """Clear cached API responses. The next query re-fetches."""
         return compose_refresh(built, source)
 
-    for name in sorted(built):
-        for tool in built[name].tools():
-            mcp.add_tool(tool)
+    def resolved_tool(tool: Any) -> Any:
+        """Align source weight tools with the per-day resolver."""
+        if tool.__name__ == "get_body_composition":
+            sig = inspect.signature(tool)
+
+            @functools.wraps(tool)
+            async def merge(*args: Any, **kwargs: Any) -> dict[str, Any]:
+                bound = sig.bind_partial(*args, **kwargs)
+                bound.apply_defaults()
+                return await merged_body_composition(
+                    built,
+                    await tool(*args, **kwargs),
+                    settings,
+                    include_series=bool(bound.arguments.get("include_series", False)),
+                    max_points=bound.arguments.get("max_points"),
+                )
+
+            return merge
+        if tool.__name__ == "get_weight_trend":
+            sig = inspect.signature(tool)
+
+            @functools.wraps(tool)
+            async def trend(*args: Any, **kwargs: Any) -> dict[str, Any]:
+                bound = sig.bind(*args, **kwargs)
+                bound.apply_defaults()
+                return await merged_weight_trend(
+                    built,
+                    settings,
+                    bound.arguments["start_date"],
+                    bound.arguments["end_date"],
+                    include_series=bool(bound.arguments.get("include_series", False)),
+                    max_points=bound.arguments.get("max_points"),
+                )
+
+            return trend
+        return tool
+
+    def apply_tools() -> None:
+        """Reconcile the registered surface: add what is new, hide what is gone.
+
+        A rebuilt source yields new function objects, so every wanted name is added
+        again and the replace policy swaps the closure bound to the old source. A name
+        a previous reload disabled stays hidden until a later transform enables it, and
+        only the names this process hid are re-enabled, so the transform chain grows
+        with the number of source switches rather than the number of saves.
+        """
+        wanted: dict[str, tuple[Any, Any]] = {}
+        for name in sorted(built):
+            for tool in built[name].tools():
+                wanted[tool.__name__] = (
+                    tool,
+                    _selection(resolved_tool(tool), settings),
+                )
+        if settings.writes_enabled() and isinstance(built.get("records"), RecordsSource):
+            wanted["health_info_create"] = (write_tool, _selection(write_tool, settings))
+        for name in sorted(registered - set(wanted)):
+            mcp.disable(names={name})
+            hidden.add(name)
+        for name, (_raw, wrapped) in wanted.items():
+            mcp.add_tool(wrapped)
+            if name in hidden:
+                mcp.enable(names={name})
+                hidden.discard(name)
+        registered.clear()
+        registered.update(wanted)
+
+    async def reload_sources() -> dict[str, Any]:
+        """Apply the saved file: swap the sources, then the tool list, without a restart."""
+        fresh = load_settings()
+        next_plan = registry.plan_sources(fresh)
+        rebuilt = registry.build_sources(fresh, cache_store, plan=next_plan)
+        dropped = [source for name, source in built.items() if rebuilt.get(name) is not source]
+        built.clear()
+        built.update(rebuilt)
+        skipped.clear()
+        skipped.update(
+            {name: reason for name, reason in next_plan.skipped.items() if name not in built}
+        )
+        for field in Settings.model_fields:
+            setattr(settings, field, getattr(fresh, field))
+        settings._file = fresh._file
+        cache_store.ttls.update(registry.ttls(settings))
+        mcp.instructions = instructions_for(sorted(built))
+        apply_tools()
+        for source in dropped:
+            try:
+                await source.close()
+            except Exception:
+                pass
+        await mcp.notify_tools_changed()
+        return {"sources": sorted(built), "skipped": dict(skipped)}
+
+    apply_tools()
+    mcp.reload_sources = reload_sources  # type: ignore[attr-defined]
     return mcp
+
+
+def _selection(tool: Any, settings: Settings) -> Any:
+    """The one filter around every registered tool: no disabled metric key in its answer.
+
+    The list is read per call, so a save applies to the next call without a rebuild.
+    """
+    name = getattr(tool, "__name__", "")
+    signature = inspect.signature(tool)
+
+    @functools.wraps(tool)
+    async def wrapper(*args: Any, **kwargs: Any) -> Any:
+        disabled = settings.disabled_metrics()
+        if disabled:
+            metric_arg: str | None = None
+            if name == "get_timeseries":
+                try:
+                    bound = signature.bind_partial(*args, **kwargs)
+                    raw_metric = bound.arguments.get("metric")
+                    metric_arg = str(raw_metric) if raw_metric is not None else None
+                except TypeError:
+                    pass
+            refused = priority.disabled_tool_error(name, disabled, metric_arg=metric_arg)
+            if refused is not None:
+                return refused
+        return priority.apply_disabled(await tool(*args, **kwargs), disabled)
+
+    return wrapper
 
 
 def main() -> None:
     import sys
 
-    settings = Settings()
+    settings = load_settings()
     if settings.mcp_transport == "http":
         import uvicorn
 
@@ -888,12 +1270,7 @@ def main() -> None:
         )
         return
     configure_logging(settings.log_level)
-    try:
-        server = create_server(settings)
-    except RuntimeError as exc:
-        print(f"health_mcp: {exc}", file=sys.stderr)
-        raise SystemExit(2) from exc
-    server.run()
+    create_server(settings).run()
 
 
 if __name__ == "__main__":

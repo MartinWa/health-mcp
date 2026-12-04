@@ -8,8 +8,8 @@
 # Health MCP
 
 A small [Model Context Protocol](https://modelcontextprotocol.io) server for
-personal health data. It exposes stats-first tools over read-only sources and is
-designed to run locally (stdio) or as a container behind a reverse proxy
+personal health data. It exposes stats-first tools over the sources you configure
+and is designed to run locally (stdio) or as a container behind a reverse proxy
 (streamable HTTP with bearer auth).
 
 ## Data sources
@@ -21,32 +21,35 @@ designed to run locally (stdio) or as a container behind a reverse proxy
 | health-info | authored context: person, goals, programme, conditions, injuries, regimen, doses, measurements, symptoms, check-ins, notes, labs | `RECORDS_API_URL`, `RECORDS_API_TOKEN` |
 | omron-data | blood pressure (systolic, diastolic, pulse) and body composition (weight, BMI, fat, muscle, water, visceral fat, metabolism, impedance, temperature) | `OMRON_API_URL`, `OMRON_API_TOKEN` |
 
-Every source is optional: enable it by setting its credentials, or restrict the
-set explicitly with `SOURCES`. With no source configured the server refuses to
-start; with one configured the others' tools are simply not registered and
-composites report them in `missing`. Enabling a source is a new module under
-`sources/` only.
+Every source is optional and switched on in two ways: its credentials in the
+environment, or `enabled` in the settings file (see [Settings](#settings)). With no
+source configured the server still starts: every composite reports what is missing,
+`get_status` answers `sources: {}` with the reason each one is absent, and `/settings`
+is the page that repairs an empty install. A new source is a module under `sources/`
+that implements the `base.py` contract, plus three registrations: its entry in `MODULES`
+in `sources/__init__.py`, its fields and `SOURCE_FIELDS` line in `config.py`, and — when
+it overlaps a metric another source already answers — an order in `priority.ORDER`.
 
-The server is read-only by construction, not by trust: `sources/` issues GET only
-and `tests/test_sources_readonly.py` fails the build if that changes. Two of the
-APIs reject a non-GET themselves; `health-info` does not, which is exactly why the
-rule lives in this repository.
+Reads are `GET` everywhere by construction, not by trust: `sources/` reads with GET
+only, except the one `post` in `sources/records.py`, and
+`tests/test_sources_readonly.py` fails the build if a read becomes a write. The one
+write path is aimed at `health-info`: `health_info_create` creates a single row in one
+of its collections when the settings file enables writes, through the same client.
+Nothing anywhere issues PUT or DELETE, and a bug can add a wrong row but never remove
+the row it came from. Two of the APIs reject a non-GET themselves; `health-info` does
+not, which is exactly why the rule lives in this repository.
 
-The set is resolved once, at startup. One `INFO` line and `get_status.skipped`
-name what is live and why the rest is missing:
+Sources are resolved from the settings file and the environment. One `INFO` line and
+`get_status.skipped` name what is live and why the rest is missing:
 
 ```json
 {"message": "sources", "enabled": ["openwearables", "strong"],
  "skipped": {"records": "RECORDS_API_URL and RECORDS_API_TOKEN must both be set"}}
 ```
 
-A source that `SOURCES` lists but that is not configured is logged as a warning,
-and `refresh_cache` clears one namespace without touching the others.
-
-Everything the server reads is read-only: the upstream APIs and any source. It has
-no write path to a source and no database access, and it does no lifting CSV
-parsing — `strong-data` imports the Strong export, and this server only reads its
-API.
+`refresh_cache` clears one source's namespace without touching the others. The server
+keeps no authored data and does no lifting CSV parsing — `strong-data` imports the
+Strong export, and this server only reads its API.
 
 ## Setup
 
@@ -73,6 +76,7 @@ Streamable HTTP, for the container or a remote client:
 ```bash
 MCP_TRANSPORT=http \
 MCP_BEARER_TOKENS="pi:$(printf %s "$TOKEN" | sha256sum | cut -d' ' -f1)" \
+HEALTH_MCP_SECRET_KEY="$(python -c 'import secrets; print(secrets.token_urlsafe(48))')" \
 uv run python -m health_mcp.server
 ```
 
@@ -86,9 +90,72 @@ where the stream carries nothing else.)
   single-consumer `MCP_BEARER_TOKEN` alias is hashed to `default`. HTTP mode
   fails closed when both are empty.
 - The MCP endpoint is `MCP_PATH` (default `/mcp`).
-- `GET /healthz` is the only anonymous route; any other method on it is `405`.
+- Exactly three routes are anonymous: `GET`/`HEAD /healthz`, `GET`+`POST
+  /accounts/login/` and `POST /accounts/logout/`. `/settings` takes the session cookie
+  or the bearer header, and `/mcp` takes the header only. Any other method on an
+  anonymous path is `405`.
 - One process, one cache. Do not run multiple workers: the cache has no
   cross-process locking.
+
+## Settings
+
+The settings surface is one file, `data/settings.json`, named by
+`HEALTH_MCP_SETTINGS`: `/settings` writes it in HTTP mode, and in stdio mode you edit
+it by hand. Three layers apply, highest first: an environment variable, its `_FILE`
+companion (a path whose contents are the value), then the file. A field the
+environment owns is shown read-only on the page: a save that silently did nothing
+would be worse than a page that says who owns it.
+
+`/settings` in HTTP mode edits the four sources — url, token and enabled for each,
+plus `user_id` for Open Wearables, `owner_id` for strong-data and a cache TTL for the
+other three — the metrics you do not want recorded, and which source answers a metric
+when more than one has it. It writes atomically, mode `0600`, and reloads the running
+server: the next tool call uses the new credentials and the tool list is reconciled
+without a restart. A client that keeps its old tool list needs to reconnect; the page
+says so.
+
+Login is one field, the bearer token, at `/accounts/login/`. The session cookie is
+signed with `HEALTH_MCP_SECRET_KEY` (or `HEALTH_MCP_SECRET_KEY_FILE`), which HTTP mode
+requires: without it the process refuses to start. Rotating the key logs every browser
+out. Behind a proxy that terminates TLS, name its address in
+`HEALTH_MCP_TRUSTED_PROXY`; only then is `X-Forwarded-Proto: https` believed and the
+cookie marked `Secure`. `*` buys no trust here. Writes are additionally checked
+against `Origin` (or `Sec-Fetch-Site: same-origin`), and a cross-origin `POST` is `403`.
+
+The file holds three switches worth knowing:
+
+- `metrics.disabled` — a list of metrics the person does not want filled. Their keys
+  are dropped from every tool answer, and `get_profile`/`get_status` list them so the
+  agent stops asking. `summary.missing` keeps meaning "not filled yet".
+- `priority` — per metric, the source order. The first source with a value for a
+  local day wins it; two readings on a day are not averaged. A change of source is
+  reported as a `seam` with its step, so a scale swap shows up as a change instead of
+  a silent jump. Everything else has one owner and is not a choice.
+- `writes` — `enabled` plus the health-info collections `health_info_create` may
+  write. The page shows this block but does not edit it: change it in the file.
+  `memory` is always allowed. Writing `measurements` needs health-info to serve
+  `/api/v1/metrics`; a metric code it does not list, or one it does not accept as
+  `log`, is refused here before anything is sent.
+
+In stdio mode there is no page: edit the same file by hand. The same validation
+applies, and an unknown source, metric or collection is refused by name.
+
+## Upgrading
+
+From a release that still had `SOURCES`: the variable is replaced by `enabled` per
+source in `data/settings.json`, or on the settings page, and the old variable is ignored
+without a word. An installation that used it to serve one source now serves every
+source whose credentials are present.
+
+HTTP mode now requires `HEALTH_MCP_SECRET_KEY` (or its `_FILE`) and refuses to start
+without it. The container check in `tools/check_container.sh` passes a synthetic one,
+alongside `HEALTH_MCP_SETTINGS=/tmp/settings.json`, so a local copy of that command
+needs the same two variables. `HEALTH_MCP_TRUSTED_PROXY` must be an address, and `*`
+buys no trust here, unlike one of the sibling apps. The sibling apps' variable names
+have no counterpart: their `*_TRUSTED_PROXY` and `<APP>_SECRET_KEY` are different
+names, so a `.env` copied from omron-data or strong-data starts with no `Secure` cookie
+and no signing key. `HEALTH_MCP_SETTINGS`, `HEALTH_MCP_SECRET_KEY` and
+`HEALTH_MCP_TRUSTED_PROXY` are read from `.env` as well as from the real environment.
 
 ## Tools
 
@@ -110,6 +177,7 @@ type** in Open Wearables — `sleep` there is a 400, so use `get_sleep_summary` 
 | `omron-data` | `get_blood_pressure`, `get_body_composition` |
 | Composite | `get_overview`, `get_daily_checkin`, `get_sleep_training_correlation`, `get_profile`, `get_medication_adherence`, `get_goal_progress`, `get_readiness`, `get_workload`, `get_medicine_impact` |
 | Any source | `get_status`, `get_data_quality`, `refresh_cache` |
+| health-info writes | `health_info_create` (registered only when `writes.enabled`) |
 
 Open Wearables tools need the `OW_*` variables, the lifting tools need
 `STRONG_API_*`, the context tools need `RECORDS_API_*`, the blood-pressure and
@@ -235,9 +303,12 @@ this table, are authoritative.
 
 Goals, environment, programme, constraints, the regimen, doses, measurements,
 symptoms, check-ins, notes, labs and memory are authored in `health-info`, a
-separate self-hosted service, and read here over its API. This server stores
-nothing and writes nothing: authoring is that service's own UI, and the token it
-issues for this server is used for GET only.
+separate self-hosted service, and read here over its API. Authoring stays in that
+service's own UI. This server stores nothing of its own, and its one write tool,
+`health_info_create`, creates rows in the collections the settings file enables —
+memory for conclusions, symptoms and check-ins for events, measurements for numbers.
+Notes are not enabled by default, and are only written if the settings file lists
+`notes` among the writable collections. Nothing is ever deleted.
 
 `get_profile` is one call to its `/summary`, which returns the person block (age,
 sex, height — never the name or birth date), the goals, the programme, the
@@ -259,8 +330,9 @@ range is refused rather than split into windows.
 docker build -t health-mcp:dev .
 ```
 
-The image runs as `1000:100`, exposes port 8000, writes only under the
-`CACHE_DIR` mount and mounts no authored data at all. It disables
+The image runs as `1000:100`, exposes port 8000, and writes only under the
+`CACHE_DIR` mount and the settings file's directory (`data/` by default), which has to
+be a writable volume for `/settings` to save. It mounts no authored data at all. It disables
 FastMCP's update check and banner (`FASTMCP_CHECK_FOR_UPDATES=off`), so the
 service makes no egress beyond its configured upstream APIs. The build applies
 Debian point-release fixes and drops pip and the ensurepip wheels, because the

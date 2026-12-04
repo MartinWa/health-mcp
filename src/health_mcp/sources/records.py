@@ -2,9 +2,9 @@
 
 Person, environment, goals, programme, conditions, injuries, allergies, regimen,
 doses, measurements, symptoms, check-ins, notes, labs and memory live in that
-service, behind `/api/v1`. This module reads them and never writes: its method
-list is GET only, and `tests/test_sources_readonly.py` fails the build if that
-stops being true.
+service, behind `/api/v1`. This module reads them, and creates one row per call
+when the settings file enables writes: it never updates and never deletes, and
+`tests/test_sources_readonly.py` fails the build if that scope widens.
 
 The scheduling grid for expected doses and adherence lives there too, so this
 module asks that service instead of re-deriving a second answer.
@@ -19,8 +19,10 @@ from typing import Any, ClassVar
 
 import pandas as pd
 
+from .. import analysis as A
+from .. import priority
 from ..config import Settings
-from ..sibling import MAX_PAGE_SIZE, SiblingClient, SiblingError, page_count
+from ..sibling import MAX_PAGE_SIZE, SiblingClient, SiblingError, SiblingNotFound, page_count
 from ..store import CacheStore
 from ..utils import local_day_str, to_local_dates, validate_range
 from .base import AGENTS_ALL, DateStr, PageLimit
@@ -36,10 +38,14 @@ EXPOSURE: dict[str, frozenset[str]] = {
 
 
 def configured(settings: Settings) -> bool:
-    return bool(settings.records_api_url and settings.records_api_token)
+    return bool(settings.source_enabled(NAME)) and bool(
+        settings.records_api_url and settings.records_api_token
+    )
 
 
 def skip_reason(settings: Settings) -> str:
+    if not settings.source_enabled(NAME):
+        return "disabled in the settings file"
     return "RECORDS_API_URL and RECORDS_API_TOKEN must both be set"
 
 
@@ -70,6 +76,21 @@ class RecordsSource:
 
     def refresh(self) -> int:
         return self.cache.refresh(self.cache_namespace)
+
+    def _invalidate(self) -> int:
+        """Drop every cached read a create could have changed, but keep the metric registry.
+
+        Append-only upstream and on its own TTL, `/metrics` must not be re-read because a
+        row was written.
+        """
+        keep = f"{self._key('metrics', {})}.json"
+        removed = 0
+        for path in self.cache.namespace_dir(self.cache_namespace).iterdir():
+            if path.is_file() and path.name != keep:
+                path.unlink(missing_ok=True)
+                removed += 1
+        self.cache.swept.pop(self.cache_namespace, None)
+        return removed
 
     def _error(self, exc: BaseException) -> dict[str, Any]:
         age = self.cache.namespace_age_hours(self.cache_namespace)
@@ -142,14 +163,33 @@ class RecordsSource:
                 ok=False, error=str(exc), latency_ms=round((time.perf_counter() - started) * 1000)
             )
             return out
+        seen = health.get("registry_version")
         out.update(
             ok=True,
             latency_ms=round((time.perf_counter() - started) * 1000),
             contract_version=health.get("contract_version"),
-            registry_version=health.get("registry_version"),
+            registry_version=seen,
             app_version=health.get("version"),
             contract_warning=self._client.contract_warning,
         )
+        changed = self._client.registry_changed
+        if isinstance(seen, int) and changed is not None:
+            # Once per change: the client already recorded the new value beside the settings.
+            out["registry_changed"] = changed
+            self._client.registry_changed = None
+        try:
+            registry = await self.metrics()
+        except SiblingNotFound:
+            out["metric_registry"] = {"available": False, "route": "/api/v1/metrics"}
+        except SiblingError as exc:
+            out["metric_registry"] = {"available": False, "error": str(exc)}
+        else:
+            unknown = sorted(set(registry) - set(priority.CODES))
+            out["metric_registry"] = {
+                "available": True,
+                "codes": len(registry),
+                "unknown_to_this_build": unknown,
+            }
         return out
 
     # -- context ----------------------------------------------------------
@@ -198,6 +238,110 @@ class RecordsSource:
     async def vaccinations(self) -> tuple[list[dict[str, Any]], bool]:
         """Not windowed upstream: this collection takes no `start`/`end`."""
         return await self._client.pages("vaccinations", {})
+
+    async def metrics(self) -> dict[str, dict[str, Any]]:
+        """health-info's metric registry: code to its unit and the `use` it accepts."""
+        payload = await self._get("metrics")
+        registry: dict[str, dict[str, Any]] = {}
+        for item in payload.get("items") or []:
+            if isinstance(item, dict) and item.get("code"):
+                use = item.get("use")
+                registry[str(item["code"])] = {
+                    "unit": item.get("unit"),
+                    "use": tuple(use) if isinstance(use, list) else (),
+                }
+        return registry
+
+    async def create_record(self, collection: str, fields: dict[str, Any]) -> dict[str, Any]:
+        """Write one row into health-info. A refusal names what is wrong, never a traceback."""
+        try:
+            body = dict(fields)
+            if collection == "measurements":
+                checked = await self._measurement_body(body)
+                if isinstance(checked, str):
+                    return {"error": checked, "source": self.NAME}
+                body = checked
+            payload, location = await self._client.post(collection, body)
+        except Exception as exc:
+            answer: dict[str, Any] = self._error(exc)
+        else:
+            answer = {
+                "collection": collection,
+                "location": location,
+                "created": payload.get("item") or payload,
+                "warnings": payload.get("warnings"),
+                "contract_version": payload.get("contract_version"),
+            }
+        # After an attempted write, not a locally refused row: it may have committed even
+        # when the answer was an error, and a cache failure changes nothing.
+        try:
+            self._invalidate()
+        except Exception:
+            pass
+        return answer
+
+    async def _measurement_body(self, body: dict[str, Any]) -> dict[str, Any] | str:
+        """The row with its metric code resolved, or the sentence saying why it cannot go."""
+        raw = str(body.get("metric") or "").strip()
+        if not raw:
+            return "measurements requires a metric code"
+        code = priority.normalise(raw) or raw.casefold()
+        try:
+            registry = await self.metrics()
+        except SiblingNotFound:
+            return (
+                "health-info does not serve /api/v1/metrics, so a measurements code cannot be "
+                "checked against its registry; the other collections still accept writes"
+            )
+        except SiblingError as exc:
+            return f"the health-info metric registry could not be read: {exc}"
+        entry = registry.get(code)
+        if entry is None:
+            listed = ", ".join(sorted(registry)) or "none"
+            return f"health-info does not list the metric {code!r}; it lists {listed}"
+        use = entry.get("use") or ()
+        needed = "panel" if "components" in body else "log"
+        if needed not in use:
+            accepts = ", ".join(use) or "no use"
+            return (
+                f"{code} accepts {accepts} upstream, not {needed}, so it cannot be written to "
+                "measurements"
+            )
+        return {**body, "metric": code}
+
+    async def measurements_rows(
+        self, metric: str, start: str, end: str
+    ) -> tuple[list[tuple[str, float]], bool]:
+        """One value per local day for a metric code, as the resolver reads it."""
+        params = {"metric": metric, "start": start, "end": end}
+        key = self._key("measurements", params)
+        cached = self.cache.read_json(self.cache_namespace, key)
+        if cached is not None and isinstance(cached.get("payload"), dict):
+            stored = cached["payload"]
+            days = stored.get("rows")
+            more = stored.get("truncated")
+            if isinstance(days, list) and isinstance(more, bool):
+                return [(str(day), float(value)) for day, value in days], more
+        rows, truncated = await self._client.pages(
+            "measurements",
+            params,
+            page_size=MAX_PAGE_SIZE,
+        )
+        points = A.day_points(rows, self.tz)
+        self.cache.write_json(
+            self.cache_namespace,
+            key,
+            {
+                "fetched_at": time.time(),
+                "contract_version": self._client.contract_version,
+                "registry_version": self._client.registry_version,
+                "payload": {
+                    "rows": [[day, value] for day, value in points],
+                    "truncated": truncated,
+                },
+            },
+        )
+        return points, truncated
 
     async def dose_rows(self, start: str, end: str) -> tuple[list[dict[str, Any]], bool]:
         """Taken doses as one row per local day: the shape the impact analysis reads.

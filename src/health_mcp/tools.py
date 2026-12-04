@@ -13,7 +13,7 @@ import sys
 from collections.abc import Sequence
 
 from . import sources as registry
-from .config import Settings
+from .config import Settings, load_settings
 from .server import COMPOSITE_EXPOSURE
 
 
@@ -33,6 +33,9 @@ def exposure_for(settings: Settings, *, all_sources: bool = False) -> dict[str, 
     for spec in modules:
         merged.update(spec.exposure)
     merged.update(COMPOSITE_EXPOSURE)
+    writable = settings.writes_enabled() and any(spec.name == "records" for spec in modules)
+    if not writable:
+        merged.pop("health_info_create", None)
     return merged
 
 
@@ -65,7 +68,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    settings = Settings()
+    settings = load_settings()
     tool_names = names(
         settings,
         agent=args.agent,

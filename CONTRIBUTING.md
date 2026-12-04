@@ -10,9 +10,11 @@ issue first.
 
 ## Rules
 
-- The MCP service stays read-only: no write paths to Open Wearables, `strong-data` or
-  `health-info`, and no outbound calls beyond the configured sources. Authored context
-  is written in `health-info`'s own UI, so this repository has no authoring path at all.
+- Reads stay `GET`: `sources/` reads with `GET` only, except the one `post` in
+  `sources/records.py`. The one write path is `health_info_create`, and a write verb may
+  name only `sibling.py`, `sources/records.py` and `asgi.py`; nothing may issue `PUT` or
+  `DELETE`, and there are no outbound calls beyond the configured sources. Authored
+  context is written in `health-info`'s own UI.
 - Dates crossing the tool boundary are `YYYY-MM-DD` and validated once in
   `health_mcp.utils`; installation-local calendar dates (`TZ`), never UTC-truncated.
 - New behaviour needs a test, existing tool names and result fields do not change
@@ -24,10 +26,12 @@ issue first.
 
 ## Repository layout
 
-Sources own their client, cache namespace and tools, so enabling a source is a new
-module under `src/health_mcp/sources/`. Pure shaping and statistics belong in
-`analysis.py`; date validation and caps in `utils.py`. Deployment and release tooling
-lives in `tools/`; `scripts/` holds the local checks.
+Sources own their client, cache namespace and tools, so a new source is a module under
+`src/health_mcp/sources/` that implements the `base.py` contract, its entry in `MODULES`
+(`sources/__init__.py`), its fields and `SOURCE_FIELDS` line in `config.py`, and an order
+in `priority.ORDER` when it overlaps a metric another source answers. Pure shaping and
+statistics belong in `analysis.py`; date validation and caps in `utils.py`. Deployment
+and release tooling lives in `tools/`; `scripts/` holds the local checks.
 
 ## Releases
 

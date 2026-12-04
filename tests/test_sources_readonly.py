@@ -1,9 +1,9 @@
-"""The server is read-only by construction, and this is the assertion for it.
+"""Reads stay GET everywhere; writes live in exactly three modules and never DELETE.
 
-`health-info` accepts writes from the same bearer token the server uses, so the
-guarantee cannot come from the upstream API. It comes from this repository: no
-module under `src/health_mcp/` may build a non-GET request, and the shared client
-may not grow a write helper.
+`health-info` accepts writes from the same bearer token this server uses, so the limit
+cannot come from upstream. It comes from here: only `sibling.py` (the client),
+`sources/records.py` (its one call site) and `asgi.py` (the settings page) may name a
+write verb, and no module may name `PUT`, `DELETE` or reach around the client.
 """
 
 from __future__ import annotations
@@ -14,51 +14,68 @@ from pathlib import Path
 import pytest
 
 SRC = Path(__file__).resolve().parent.parent / "src" / "health_mcp"
+WRITABLE = frozenset({"sibling.py", "sources/records.py", "asgi.py"})
 # Verb case and the generic request entry points both matter: `_client.request("post", ...)`
 # reaches httpx without naming an HTTP method and without adding a method to SiblingClient,
 # and a saved bound method (`.put` with no call) or the stdlib (`urlopen`) skips both.
 WRITE_VERBS = re.compile(
-    r"""["'](POST|PUT|PATCH|DELETE)["']|\.(post|put|patch|delete|request|send|stream)\b"""
+    r"""["'](POST|PUT|PATCH|DELETE)["']|\.(post|put|patch|delete|request|send|stream)\b""",
+    re.IGNORECASE,
+)
+# Never allowed, in an allowed module or not: nothing here deletes, and nothing here
+# leaves the shared client for a hand-rolled request.
+NEVER = re.compile(
+    r"""["'](PUT|PATCH|DELETE)["']|\.(put|patch|delete|request|send|stream)\b"""
     r"""|urlopen|urllib\.request|http\.client|import socket""",
     re.IGNORECASE,
 )
-WRITE_ATTRIBUTES = frozenset({"post", "put", "patch", "delete", "request", "send", "stream"})
+WRITE_ATTRIBUTES = frozenset({"put", "patch", "delete", "request", "send", "stream"})
 
 
-def read_only_sources() -> list[tuple[str, int, str]]:
+def scan(
+    pattern: re.Pattern[str], *, skip: frozenset[str] = frozenset()
+) -> list[tuple[str, int, str]]:
     hits: list[tuple[str, int, str]] = []
     for path in sorted(SRC.rglob("*.py")):
-        hits.extend(_scan(path))
+        label = path.relative_to(SRC).as_posix()
+        if label in skip:
+            continue
+        hits.extend(_scan(path, pattern))
     return hits
 
 
-def _scan(path: Path) -> list[tuple[str, int, str]]:
+def _scan(path: Path, pattern: re.Pattern[str] = WRITE_VERBS) -> list[tuple[str, int, str]]:
     out: list[tuple[str, int, str]] = []
     for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
         stripped = line.strip()
         if stripped.startswith("#"):
             continue
-        if WRITE_VERBS.search(line):
-            label = path.relative_to(SRC).as_posix() if path.is_relative_to(SRC) else path.name
-            out.append((label, number, stripped))
+        if pattern.search(line):
+            out.append((path.name, number, stripped))
     return out
 
 
-def test_no_source_module_issues_a_write_request():
-    assert read_only_sources() == []
+def test_only_the_three_writable_modules_name_a_write_verb():
+    # A moved `src/` would leave both scans empty and every assertion below vacuous.
+    assert len(list(SRC.rglob("*.py"))) >= 19
+    assert scan(WRITE_VERBS, skip=WRITABLE) == []
 
 
-def test_the_shared_client_only_exposes_get():
+def test_nothing_anywhere_deletes_or_leaves_the_shared_client():
+    assert scan(NEVER) == []
+
+
+def test_the_shared_client_exposes_get_and_post_and_nothing_else():
     import health_mcp.sibling as sibling
 
     client = sibling.SiblingClient("records", "https://records.test", "token")
     public = {name for name in dir(client) if not name.startswith("_")}
-    assert "get" in public
+    assert {"get", "post"} <= public
     assert not public & WRITE_ATTRIBUTES
 
 
-def test_write_refusal_is_reported_with_somewhere_to_look():
-    """A 405 from a source means our code tried something it may not do."""
+def test_write_refusal_is_reported_with_the_method_and_the_path():
+    """A 405 from a source names what we sent, so the caller can see which route refused."""
     import httpx
 
     import health_mcp.sibling as sibling
@@ -81,7 +98,7 @@ def test_write_refusal_is_reported_with_somewhere_to_look():
     except sibling.SiblingError as exc:  # pragma: no cover - asserted below
         error = exc
     assert error is not None
-    assert "read-only" in str(error)
+    assert "GET /api/v1/doses" in str(error)
 
 
 @pytest.mark.parametrize(
@@ -98,7 +115,16 @@ def test_write_refusal_is_reported_with_somewhere_to_look():
 def test_the_write_scan_catches_every_way_to_issue_one(tmp_path, line):
     source = tmp_path / "module.py"
     source.write_text(line + "\n", encoding="utf-8")
-    assert _scan(source)
+    assert _scan(source) or _scan(source, NEVER)
+
+
+@pytest.mark.parametrize(
+    "line", ['await client.delete("/api/v1/notes/1")', "await self.app(scope)"]
+)
+def test_the_never_scan_catches_a_delete_and_leaves_an_app_call_alone(tmp_path, line):
+    source = tmp_path / "module.py"
+    source.write_text(line + "\n", encoding="utf-8")
+    assert bool(_scan(source, NEVER)) is line.startswith("await client.delete")
 
 
 def test_the_write_scan_leaves_a_plain_get_and_urllib_parse_alone(tmp_path):

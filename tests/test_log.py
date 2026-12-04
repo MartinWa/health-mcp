@@ -66,7 +66,7 @@ def test_stdio_logging_never_touches_stdout(capsys):
     assert '"GET /healthz' not in captured.err
 
 
-def test_http_entrypoint_logs_json_to_stdout(tmp_path, capsys):
+def test_http_entrypoint_logs_json_to_stdout(tmp_path, capsys, monkeypatch):
     import json
 
     from helpers import FakeSource, make_settings
@@ -74,6 +74,7 @@ def test_http_entrypoint_logs_json_to_stdout(tmp_path, capsys):
     from health_mcp.asgi import create_app
     from health_mcp.store import CacheStore
 
+    monkeypatch.setenv("HEALTH_MCP_SECRET_KEY", "synthetic-settings-key-0123456789abcdef")
     settings = make_settings(tmp_path, mcp_bearer_token="synthetic", mcp_transport="http")
     cache = CacheStore(tmp_path / "cache", {"fake": 6})
     create_app(settings, sources={"fake": FakeSource("fake")}, cache=cache)

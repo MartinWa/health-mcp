@@ -1,14 +1,15 @@
 """Shared client for the sibling health apps.
 
-The sibling services share one shape: one SQLite file, a bearer-token read API
-under `/api/v1`, an envelope carrying `contract_version` and `generated_at` (plus
+The sibling services share one shape: one SQLite file, a bearer-token API under
+`/api/v1`, an envelope carrying `contract_version` and `generated_at` (plus
 `registry_version` on `health-info`), and offset paging with
-`items`/`count`/`has_more`. `strong-data` and `health-info` are wired today;
-`omron-data` is the same shape and gets a source once it is reachable. This module
-transports that shape once so a source module only declares paths and parameters.
+`items`/`count`/`has_more`. All three are wired as sources; this module transports
+that shape once so a source module only declares paths and parameters.
 
-Nothing here writes: every method issues GET. That is a property of the code, not
-of the upstream API — `health-info` accepts writes from the same token.
+Reads issue GET. `post` is the only write verb: it retries `429` and nothing else, and
+it exists for the one create tool in `sources/records.py`. Nothing here updates or
+deletes — create-only is a property of the code, not of the upstream API, which
+accepts writes from the same token.
 """
 
 from __future__ import annotations
@@ -19,6 +20,8 @@ import logging
 from typing import Any
 
 import httpx
+
+from .config import remember_registry_version
 
 log = logging.getLogger(__name__)
 
@@ -73,7 +76,11 @@ def parse_major_minor(version: str) -> tuple[int, int]:
 
 
 class SiblingClient:
-    """Read client for one sibling app. Owns its connection, never its cache."""
+    """Client for one sibling app. Owns its connection, never its cache.
+
+    A `registry_version` change is noticed across restarts because the last seen value
+    is persisted beside the settings file, not in the cache the sweep empties.
+    """
 
     def __init__(
         self,
@@ -100,6 +107,7 @@ class SiblingClient:
         self.contract = contract
         self.contract_version: str | None = None
         self.registry_version: int | None = None
+        self.registry_changed: dict[str, int] | None = None
         self.contract_degraded = False
         self.contract_warning: str | None = None
         self._client = httpx.AsyncClient(
@@ -120,14 +128,19 @@ class SiblingClient:
             raise SiblingError(f"Unexpected response envelope from {self.name}")
         self.contract_version = version
         registry = payload.get("registry_version")
-        if isinstance(registry, int):
+        if isinstance(registry, int) and not isinstance(registry, bool):
             previous = self.registry_version
             self.registry_version = registry
-            if previous is not None and registry != previous:
-                log.warning(
-                    f"{self.name} registry_version changed; metric codes are append-only",
-                    extra={"fields": {"previous": previous, "current": registry}},
-                )
+            if previous != registry:
+                # The file holds what an earlier process saw; this one only since it started.
+                stored = remember_registry_version(registry)
+                reported = previous if previous is not None else stored
+                if reported is not None and reported != registry:
+                    self.registry_changed = {"previous": reported, "current": registry}
+                    log.warning(
+                        f"{self.name} registry_version changed; metric codes are append-only",
+                        extra={"fields": self.registry_changed},
+                    )
         elif registry is not None:
             log.warning(
                 f"{self.name} returned a non-integer registry_version; ignoring it",
@@ -156,7 +169,7 @@ class SiblingClient:
             self.contract_degraded = False
             self.contract_warning = None
 
-    def _error(self, response: httpx.Response, path: str) -> SiblingError:
+    def _error(self, response: httpx.Response, method: str, path: str) -> SiblingError:
         try:
             body = response.json()
         except ValueError:
@@ -171,10 +184,16 @@ class SiblingClient:
         if status == 404:
             return SiblingNotFound(message, status=status, code=code)
         if status in {400, 422}:
-            return SiblingValidationError(message, status=status, code=code)
+            details = detail.get("details")
+            names = [str(item) for item in details] if isinstance(details, list) else []
+            described = f"{message}: {', '.join(names)}" if names else message
+            return SiblingValidationError(
+                f"{described} ({code})" if code else described, status=status, code=code
+            )
         if status == 405:
             return SiblingError(
-                f"{self.name} refused a non-GET request at /{path}; this client is read-only",
+                f"{self.name} refused {method.upper()} /api/v1/{path}: that route does not "
+                "accept the method",
                 status=status,
                 code=code,
             )
@@ -221,7 +240,7 @@ class SiblingClient:
                 self.check_envelope(payload)
                 return payload
             except httpx.HTTPStatusError as exc:
-                error = self._error(exc.response, path)
+                error = self._error(exc.response, "GET", path)
                 retryable = exc.response.status_code in RETRYABLE and attempt < self.max_retries
                 if not retryable:
                     raise error from exc
@@ -233,6 +252,58 @@ class SiblingClient:
                     await self._sleep(attempt, stop)
                     continue
                 raise SiblingUnavailable(f"{self.name} is unavailable: {exc}") from exc
+
+    async def post(
+        self,
+        path: str,
+        body: dict[str, Any],
+        *,
+        deadline: float | None = None,
+    ) -> tuple[dict[str, Any], str | None]:
+        """Create one row, returning its payload and the `Location` the API set.
+
+        Only `429` is retried. A read is free to repeat; a write whose first attempt
+        committed and whose answer was lost would become a second row, and only `doses`
+        is idempotent upstream. So a connection error or a `5xx` is reported, not retried.
+        """
+        loop = asyncio.get_running_loop()
+        stop = loop.time() + (self.deadline if deadline is None else deadline)
+        attempt = 0
+        while True:
+            remaining = stop - loop.time()
+            if remaining <= 0:
+                raise SiblingUnavailable(
+                    f"{self.name} exceeded its {self.deadline:g}s deadline calling /{path}"
+                )
+            try:
+                response = await self._client.post(
+                    f"/api/v1/{path.lstrip('/')}",
+                    json=body,
+                    timeout=min(self.timeout, remaining),
+                )
+                response.raise_for_status()
+            except httpx.HTTPStatusError as exc:
+                error = self._error(exc.response, "POST", path)
+                if exc.response.status_code != 429 or attempt >= self.max_retries:
+                    raise error from exc
+                attempt += 1
+                await self._sleep(attempt, stop)
+                continue
+            except httpx.HTTPError as exc:
+                raise SiblingUnavailable(
+                    f"{self.name} did not confirm the write to /{path}: {exc}; it may or may "
+                    "not have been stored"
+                ) from exc
+            try:
+                payload = response.json()
+            except ValueError as exc:
+                raise SiblingError(
+                    f"{self.name} returned a body that is not JSON from /{path}"
+                ) from exc
+            if not isinstance(payload, dict):
+                raise SiblingError(f"Unexpected response envelope from {self.name}")
+            self.check_envelope(payload)
+            return payload, response.headers.get("location")
 
     async def pages(
         self,
