@@ -63,6 +63,7 @@ NOT_CONFIGURED = "not configured"
 # browser or a healthcheck will wait; the checklist reads "unknown" rather than blocking
 # the one page an operator opens when a source is broken.
 AVAILABILITY_BUDGET = 2.0
+SESSION_MAX_AGE = 24 * 3600
 
 
 class BearerAuthMiddleware:
@@ -209,7 +210,7 @@ def create_app(
     async def settings_page(request: Request) -> Response:
         try:
             current = read_settings_file()
-        except ValueError as exc:
+        except (OSError, ValueError) as exc:
             return _page(f'<p role="alert">{html.escape(str(exc))}</p>', status=500)
         if request.method == "GET":
             return _page(_settings_form(current, await _availability(mcp)))
@@ -217,26 +218,25 @@ def create_app(
         if refusal:
             return JSONResponse({"error": refusal}, status_code=403)
         form = await request.form()
-        availability = await _availability(mcp)
         try:
             document = _document_from_form(form, current)
         except ValueError as exc:
             broken = f'<p role="alert">{html.escape(str(exc))}</p>'
-            return _page(broken + _settings_form(current, availability), status=400)
+            return _page(broken + _settings_form(current, await _availability(mcp)), status=400)
         try:
             save_settings_file(document)
         except OSError as exc:
             broken = f'<p role="alert">Could not save the settings: {html.escape(str(exc))}</p>'
-            return _page(broken + _settings_form(current, availability), status=500)
+            return _page(broken + _settings_form(current, await _availability(mcp)), status=500)
         try:
             await cast(Any, mcp).reload_sources()
         except Exception as exc:
             broken = (
                 f'<p role="alert">Saved, but it could not be applied: {html.escape(str(exc))}</p>'
             )
-            return _page(broken + _settings_form(document, availability), status=500)
+            return _page(broken + _settings_form(document, await _availability(mcp)), status=500)
         applied = "<p>Applied. Reconnect the client if it still shows the old tools.</p>"
-        return _page(applied + _settings_form(document, availability))
+        return _page(applied + _settings_form(document, await _availability(mcp)))
 
     app = mcp.http_app(path=settings.mcp_path, stateless_http=True)
     return BearerAuthMiddleware(app, digests, key=key, trusted_proxy=proxy)
@@ -268,6 +268,9 @@ def session_valid(value: str, key: str | None) -> bool:
         return False
     issued, _, signature = value.partition(".")
     if not issued.isdigit() or not signature:
+        return False
+    age = time.time() - int(issued)
+    if age < -60 or age > SESSION_MAX_AGE:
         return False
     expected = hmac.new(key.encode("utf-8"), issued.encode("utf-8"), hashlib.sha256).hexdigest()
     return hmac.compare_digest(signature, expected)
@@ -430,14 +433,17 @@ def _settings_form(document: SettingsFile, availability: Mapping[str, str]) -> s
     parts.append("</fieldset>")
 
     parts.append("<fieldset><legend>Priority</legend>")
-    parts.append("<p>The first source that has a value for a day wins it.</p>")
-    for code in priority.ORDER:
-        order = list(document.priority.get(code) or priority.ORDER[code])
+    parts.append(
+        "<p>The first source that has a value for a day wins it (applied live to body_weight).</p>"
+    )
+    for code, defaults in priority.ORDER.items():
+        order = list(document.priority.get(code) or defaults)
+        choices = list(dict.fromkeys([*defaults, *order]))
         parts.append(f"<p>{html.escape(code)}")
-        for rank in (1, 2, 3):
+        for rank in range(1, len(choices) + 1):
             chosen = order[rank - 1] if rank <= len(order) else ""
             options = ['<option value=""></option>']
-            for source in SOURCE_FIELDS:
+            for source in choices:
                 mark = " selected" if source == chosen else ""
                 options.append(f'<option value="{source}"{mark}>{source}</option>')
             parts.append(
@@ -492,9 +498,10 @@ def _document_from_form(form: Any, current: SettingsFile) -> SettingsFile:
                 source[key] = text or None
         raw["sources"][name] = source
     enabled = {name for name, source in raw["sources"].items() if source["enabled"]}
-    for code in priority.ORDER:
-        chosen = (_text(form.get(f"priority.{code}.{rank}")) for rank in (1, 2, 3))
-        order = [name for name in chosen if name in enabled]
+    for code, defaults in priority.ORDER.items():
+        slots = max(len(defaults), len(current.priority.get(code) or ()))
+        chosen = (_text(form.get(f"priority.{code}.{rank}")) for rank in range(1, slots + 1))
+        order = list(dict.fromkeys(name for name in chosen if name in enabled))
         if order:
             raw["priority"][code] = order
     return SettingsFile.model_validate(raw)

@@ -464,3 +464,55 @@ def test_a_slow_source_does_not_hold_the_page(tmp_path, monkeypatch):
     assert response.status_code == 200
     assert time.monotonic() - started < 0.9
     assert "records: unknown" in response.text
+
+
+def test_an_expired_session_cookie_is_rejected(tmp_path, monkeypatch):
+    monkeypatch.setattr(asgi.time, "time", lambda: 1_000_000)
+    old_cookie = session_value(SECRET)
+    monkeypatch.setattr(asgi.time, "time", lambda: 1_000_000 + asgi.SESSION_MAX_AGE + 10)
+    assert asgi.session_valid(old_cookie, SECRET) is False
+
+
+def test_save_renders_post_reload_availability(tmp_path, monkeypatch):
+    store(
+        tmp_path,
+        {"sources": {"omron": {"url": "https://omron.test", "token": "synthetic-token"}}},
+    )
+    app, _ = build(tmp_path, monkeypatch, sources={"omron": FakeSource("omron")})
+
+    # Disable omron on save: after reload_sources(), the checklist must show not configured,
+    # not the stale pre-save "reachable".
+    response = request(
+        app,
+        "POST",
+        SETTINGS_PATH,
+        headers={**session_headers(), "origin": BASE},
+        data=form(**{"sources.omron.url": "https://omron.test"}),
+    )
+
+    assert response.status_code == 200
+    assert "Applied." in response.text
+    assert "omron: not configured" in response.text
+
+
+def test_an_unreadable_settings_file_renders_an_alert_instead_of_raising(tmp_path, monkeypatch):
+    (tmp_path / "settings.json").mkdir()
+    app, _ = build(tmp_path, monkeypatch)
+
+    response = request(app, "GET", SETTINGS_PATH, headers=session_headers())
+
+    assert response.status_code == 500
+    assert 'role="alert"' in response.text
+
+
+def test_priority_dropdowns_only_offer_sources_for_that_metric(tmp_path, monkeypatch):
+    app, _ = build(tmp_path, monkeypatch)
+    response = request(app, "GET", SETTINGS_PATH, headers=session_headers())
+
+    assert response.status_code == 200
+    assert 'name="priority.blood_pressure.1"' in response.text
+    assert 'name="priority.blood_pressure.3"' not in response.text
+    bp_section = response.text.split('name="priority.blood_pressure.1"')[1].split("</select>")[0]
+    assert 'value="omron"' in bp_section
+    assert 'value="records"' in bp_section
+    assert 'value="strong"' not in bp_section

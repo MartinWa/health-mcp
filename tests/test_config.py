@@ -19,8 +19,15 @@ def test_settings_construct_without_any_source_credentials(tmp_path):
 def test_mcp_path_must_be_a_path_and_not_healthz(tmp_path):
     with pytest.raises(ValueError, match="must start"):
         Settings(_env_file=None, mcp_path="mcp", cache_dir=str(tmp_path))
-    with pytest.raises(ValueError, match="/healthz"):
-        Settings(_env_file=None, mcp_path="/healthz", cache_dir=str(tmp_path))
+    for reserved in (
+        "/healthz",
+        "/settings",
+        "/settings/sub",
+        "/accounts/login/",
+        "/accounts/logout/",
+    ):
+        with pytest.raises(ValueError, match=reserved):
+            Settings(_env_file=None, mcp_path=reserved, cache_dir=str(tmp_path))
 
 
 def test_invalid_timezone_fails_at_startup(tmp_path):
@@ -97,3 +104,14 @@ def test_the_settings_path_comes_from_dotenv(tmp_path, monkeypatch):
     (tmp_path / ".env").write_text(f"HEALTH_MCP_SETTINGS={target}\n", encoding="utf-8")
 
     assert settings_path() == target
+
+
+def test_a_file_companion_in_dotenv_is_honoured(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("HEALTH_MCP_SECRET_KEY", raising=False)
+    monkeypatch.delenv("HEALTH_MCP_SECRET_KEY_FILE", raising=False)
+    key = tmp_path / "secret-key"
+    key.write_text("synthetic-key-from-dotenv-file\n", encoding="utf-8")
+    (tmp_path / ".env").write_text(f"HEALTH_MCP_SECRET_KEY_FILE={key}\n", encoding="utf-8")
+
+    assert read_setting("HEALTH_MCP_SECRET_KEY") == "synthetic-key-from-dotenv-file"

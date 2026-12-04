@@ -105,10 +105,11 @@ _dotenv_cache: dict[Path, tuple[int, int, dict[str, str]]] = {}
 
 def read_setting(name: str) -> str | None:
     """`NAME`, then `.env`, then `NAME_FILE`: stripped, blank is unset."""
-    value = os.environ.get(name, "").strip() or _dotenv().get(name, "").strip()
+    env_file = _dotenv()
+    value = os.environ.get(name, "").strip() or env_file.get(name, "").strip()
     if value:
         return value
-    path = os.environ.get(f"{name}_FILE", "").strip()
+    path = os.environ.get(f"{name}_FILE", "").strip() or env_file.get(f"{name}_FILE", "").strip()
     if not path:
         return None
     try:
@@ -198,7 +199,7 @@ def _read_registry_version() -> int | None:
     except (OSError, ValueError):
         return None
     version = value.get("registry_version") if isinstance(value, dict) else None
-    return version if isinstance(version, int) else None
+    return version if isinstance(version, int) and not isinstance(version, bool) else None
 
 
 class SourceEntry(BaseModel):
@@ -211,7 +212,7 @@ class SourceEntry(BaseModel):
     user_id: str | None = None
     owner_id: str | None = None
     enabled: bool = True
-    cache_ttl_hours: int | None = None
+    cache_ttl_hours: int | None = Field(default=None, ge=1)
 
     @field_validator("*", mode="before")
     @classmethod
@@ -299,7 +300,7 @@ class SettingsFile(BaseModel):
                 entry = self.sources.get(source)
                 if entry is not None and not entry.enabled:
                     raise ValueError(f"priority.{name} names {source!r}, which the file disables")
-            resolved[code] = list(order)
+            resolved[code] = list(dict.fromkeys(order))
         self.priority = resolved
         return self
 
@@ -379,8 +380,13 @@ class Settings(BaseSettings):
     def _valid_path(cls, value: str) -> str:
         if not value.startswith("/"):
             raise ValueError("MCP_PATH must start with '/'")
-        if value == "/healthz":
-            raise ValueError("MCP_PATH must not be /healthz")
+        trimmed = value.rstrip("/")
+        if (
+            trimmed in ("/healthz", "/settings")
+            or trimmed.startswith("/settings/")
+            or trimmed.startswith("/accounts/")
+        ):
+            raise ValueError(f"MCP_PATH must not be {value}")
         return value
 
     def source_enabled(self, name: str) -> bool:
@@ -474,15 +480,16 @@ def load_settings(path: Path | None = None) -> Settings:
 
 def _file_overrides(document: SettingsFile, base: Settings) -> dict[str, Any]:
     values: dict[str, Any] = {}
-    for name, entry in document.sources.items():
-        for key, field in SOURCE_FIELDS[name].items():
+    for name, fields in SOURCE_FIELDS.items():
+        entry = document.sources.get(name)
+        for key, field in fields.items():
             explicit = read_setting(field.upper())
             if explicit is not None:
                 values[field] = _typed(field, explicit)
                 continue
             if _owned_by_env(base, field):
                 continue
-            value = getattr(entry, key)
+            value = getattr(entry, key, None) if entry is not None else None
             if value is not None:
                 values[field] = _typed(field, value)
     return values

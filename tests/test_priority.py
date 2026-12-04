@@ -312,7 +312,7 @@ def test_body_composition_keeps_one_point_per_local_day():
         {"metric": "body_weight", "at": "2026-01-06T00:30:00Z", "value": 79.0},
     ]
     out = analysis.body_composition(
-        rows, {"body_weight": "kg"}, "Europe/Stockholm", include_series=True
+        rows, {"body_weight": "kg"}, "Europe/Berlin", include_series=True
     )
     weight = out["metrics"]["body_weight"]
     assert weight["n"] == 1
@@ -326,7 +326,7 @@ def test_a_summer_reading_lands_on_the_day_it_wears_locally():
         {"metric": "body_weight", "at": "2026-07-01T22:30:00Z", "value": 78.0},
         {"metric": "body_weight", "at": "2026-07-03T23:30:00Z", "value": 77.0},
     ]
-    out = analysis.body_composition(rows, {}, "Europe/Stockholm", include_series=True)
+    out = analysis.body_composition(rows, {}, "Europe/Berlin", include_series=True)
     assert out["metrics"]["body_weight"]["series"]["dates"] == ["2026-07-02", "2026-07-04"]
 
 
@@ -335,7 +335,53 @@ def test_day_points_reads_a_date_row_and_a_stamps_local_day():
         {"metric": "body_weight", "date": "2026-01-01", "value": 60.0},
         {"metric": "body_weight", "at": "2026-07-01T22:30:00Z", "value": 78.0},
     ]
-    assert analysis.day_points(rows, "Europe/Stockholm") == [
+    assert analysis.day_points(rows, "Europe/Berlin") == [
         ("2026-01-01", 60.0),
         ("2026-07-02", 78.0),
     ]
+
+
+def test_real_omron_tools_drop_disabled_metrics_and_bp_categories(tmp_path, monkeypatch):
+    from helpers import omron_source
+
+    settings = _settings(tmp_path, monkeypatch, ["blood_pressure", "body_fat_pct", "body_weight"])
+    omron = omron_source(
+        tmp_path,
+        {
+            "metrics": [
+                {"code": "body_weight", "unit": "kg", "kind": "measurement"},
+                {"code": "body_fat_pct", "unit": "%", "kind": "measurement"},
+                {"code": "bmi", "unit": "kg/m2", "kind": "measurement"},
+                {"code": "blood_pressure", "unit": None, "kind": "panel"},
+            ],
+            "measurements": [
+                {"metric": "body_weight", "at": "2026-01-01T08:00:00Z", "value": 80.0},
+                {"metric": "body_weight", "at": "2026-01-02T08:00:00Z", "value": 79.5},
+                {"metric": "body_fat_pct", "at": "2026-01-01T08:00:00Z", "value": 18.0},
+                {"metric": "bmi", "at": "2026-01-01T08:00:00Z", "value": 24.0},
+                {
+                    "metric": "blood_pressure",
+                    "at": "2026-01-01T08:00:00Z",
+                    "components": [
+                        {"metric": "systolic_bp", "value": 122},
+                        {"metric": "diastolic_bp", "value": 78},
+                        {"metric": "pulse", "value": 60},
+                    ],
+                },
+            ],
+        },
+        settings=settings,
+    )
+    mcp = create_server(settings, sources={"omron": omron})
+    answers = _answers(mcp)
+    assert set(answers["get_blood_pressure"]) == {"error"}
+    assert "body_weight" not in answers["get_body_composition"]["metrics"]
+    assert "body_fat_pct" not in answers["get_body_composition"]["metrics"]
+    assert "bmi" in answers["get_body_composition"]["metrics"]
+
+    # Disabling only systolic_bp drops systolic and AHA systolic categories.
+    settings._file.metrics.disabled = ["systolic_bp"]
+    bp = _answers(mcp)["get_blood_pressure"]
+    assert "systolic" not in bp
+    assert "categories" not in bp
+    assert "diastolic" in bp

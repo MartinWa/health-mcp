@@ -113,7 +113,8 @@ def test_the_configured_order_is_used_and_absent_sources_are_skipped(tmp_path, m
         )
     )
 
-    assert [point[2] for point in out["weight"]["points"]] == ["openwearables", "openwearables"]
+    assert out["weight"]["points"] == 2
+    assert [segment["source"] for segment in out["weight"]["segments"]] == ["openwearables"]
     assert "omron" not in out["weight"]["sources_used"]
 
 
@@ -189,13 +190,47 @@ def test_the_body_panel_weight_metric_comes_from_the_resolver(tmp_path, monkeypa
 
     out = run(merged_body_composition({"openwearables": ow}, answer, settings))
 
-    assert out["metrics"]["body_weight"]["points"] == [
-        ["2026-01-01", 81.0, "openwearables"],
-        ["2026-01-02", 80.5, "openwearables"],
-    ]
+    assert out["metrics"]["body_weight"]["points"] == 2
+    assert out["metrics"]["body_weight"]["start_kg"] == 81.0
+    assert out["metrics"]["body_weight"]["end_kg"] == 80.5
+    assert out["metrics"]["body_weight"]["sources_used"] == ["openwearables"]
     assert out["metrics"]["body_weight"]["unit"] == "kg"
     assert out["metrics"]["bmi"] == {"n": 2}
-    assert out["sources_used"] == ["openwearables"]
+    assert out["sources_used"] == ["omron", "openwearables"]
+
+
+def test_empty_merged_weight_leaves_the_panel_alone(tmp_path, monkeypatch):
+    settings = disabled(tmp_path, monkeypatch, [])
+    ow = FakeSource("openwearables", weight_points=[])
+    answer = {
+        "period": {"start": "2026-01-01", "end": "2026-01-02"},
+        "metrics": {"bmi": {"n": 2}},
+        "sources_used": ["omron"],
+    }
+
+    out = run(merged_body_composition({"openwearables": ow}, answer, settings))
+
+    assert out["metrics"] == {"bmi": {"n": 2}}
+    assert out["sources_used"] == ["omron"]
+
+
+def test_merged_body_composition_propagates_weight_truncation(tmp_path, monkeypatch):
+    settings = disabled(tmp_path, monkeypatch, [])
+    ow = FakeSource("openwearables")
+
+    async def capped(start: str, end: str):
+        return [("2026-01-01", 81.0), ("2026-01-02", 80.5)], True
+
+    ow.weight_points = capped  # type: ignore[method-assign]
+    answer = {
+        "period": {"start": "2026-01-01", "end": "2026-01-02"},
+        "metrics": {"body_weight": {"unit": "kg", "n": 1}},
+        "sources_used": ["omron"],
+        "fetch_truncated": False,
+    }
+
+    out = run(merged_body_composition({"openwearables": ow}, answer, settings))
+    assert out["fetch_truncated"] is True
 
 
 def test_one_merged_reading_leaves_the_panel_own_weight_stats_alone(tmp_path, monkeypatch):
@@ -209,3 +244,27 @@ def test_one_merged_reading_leaves_the_panel_own_weight_stats_alone(tmp_path, mo
     out = run(merged_body_composition({"openwearables": ow}, answer, settings))
 
     assert out["metrics"]["body_weight"] == {"unit": "kg", "n": 1}
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "code", "kwargs"),
+    [
+        ("get_weight_trend", "body_weight", {}),
+        ("get_blood_pressure", "blood_pressure", {}),
+        ("get_workouts", "workout_sessions", {}),
+        ("get_timeseries", "body_weight", {"metric": "weight"}),
+        ("get_timeseries", "pulse", {"metric": "heart_rate"}),
+    ],
+)
+def test_single_metric_source_tools_are_refused_when_their_metric_is_disabled(
+    tmp_path, monkeypatch, tool_name, code, kwargs
+):
+    settings = disabled(tmp_path, monkeypatch, [code])
+
+    async def stub(metric: str = "steps") -> dict[str, object]:
+        return {"start_kg": 80.0, "count": 5, "metric": metric}
+
+    stub.__name__ = tool_name
+    out = run(_selection(stub, settings)(**kwargs))
+    assert set(out) == {"error"}
+    assert code in out["error"]

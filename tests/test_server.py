@@ -125,8 +125,9 @@ def test_overview_composite_merges_sources_and_marks_missing(tmp_path):
     assert out["period"] == {"start": "2026-01-01", "end": "2026-01-31", "days": 31}
     assert out["weight"]["start_kg"] == 80.0
     assert out["weight"]["change_kg"] == -1.0
+    assert out["weight"]["points"] == 2
     assert out["weight"]["sources_used"] == ["openwearables"]
-    assert [point[2] for point in out["weight"]["points"]] == ["openwearables"] * 2
+    assert [segment["source"] for segment in out["weight"]["segments"]] == ["openwearables"]
     assert out["lifting"]["total_volume_kg"] == 1000.0
     assert out["missing"] == []
 
@@ -197,6 +198,7 @@ def test_checkin_composite_adds_lifting_fields(tmp_path):
             "workout_minutes": 45.0,
             "recovery_score": 68,
         },
+        weight_points=[("2026-01-05", 80.1)],
     )
     strong = FakeSource(
         "strong",
@@ -212,6 +214,23 @@ def test_checkin_composite_adds_lifting_fields(tmp_path):
     assert out["lifting_sets"] == 18
     assert out["last_session"]["id"] == 1
     assert out["missing"] == []
+
+
+def test_checkin_does_not_leak_openwearables_weight_when_priority_excludes_it(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    settings = load_settings(write_file(tmp_path, {"priority": {"weight": ["omron"]}}))
+    ow = FakeSource(
+        "openwearables",
+        daily={"weight_kg": 80.1, "sleep_hours": 7.2},
+        weight_points=[("2026-01-05", 80.1)],
+    )
+    omron = FakeSource("omron", weight_points=[])
+
+    out = run(compose_checkin({"openwearables": ow, "omron": omron}, "2026-01-05", settings))
+    assert out["weight_kg"] is None
+    assert "weight_sources" not in out
 
 
 def test_correlation_composite_returns_n_r_and_period():

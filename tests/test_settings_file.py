@@ -215,3 +215,28 @@ def test_the_settings_path_itself_can_come_from_a_file(tmp_path, monkeypatch):
     monkeypatch.setenv("HEALTH_MCP_SETTINGS_FILE", str(pointer))
 
     assert settings_path() == chosen
+
+
+def test_a_secret_file_works_when_no_settings_file_exists(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("OMRON_API_TOKEN", raising=False)
+    token_file = tmp_path / "omron-token"
+    token_file.write_text("synthetic-only-from-file\n", encoding="utf-8")
+    monkeypatch.setenv("OMRON_API_URL", "https://omron.example.com")
+    monkeypatch.setenv("OMRON_API_TOKEN_FILE", str(token_file))
+
+    settings = load_settings(tmp_path / "absent.json")
+
+    assert settings.omron_api_token is not None
+    assert settings.omron_api_token.get_secret_value() == "synthetic-only-from-file"
+
+
+def test_a_non_positive_cache_ttl_is_refused():
+    for bad in (0, -1):
+        with pytest.raises(ValueError):
+            SettingsFile.model_validate({"sources": {"omron": {"cache_ttl_hours": bad}}})
+
+
+def test_duplicate_priority_entries_are_deduplicated():
+    document = SettingsFile.model_validate({"priority": {"weight": ["omron", "omron", "records"]}})
+    assert document.priority["body_weight"] == ["omron", "records"]

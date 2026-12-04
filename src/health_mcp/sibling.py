@@ -128,14 +128,14 @@ class SiblingClient:
             raise SiblingError(f"Unexpected response envelope from {self.name}")
         self.contract_version = version
         registry = payload.get("registry_version")
-        if isinstance(registry, int):
+        if isinstance(registry, int) and not isinstance(registry, bool):
             previous = self.registry_version
             self.registry_version = registry
             if previous != registry:
                 # The file holds what an earlier process saw; this one only since it started.
                 stored = remember_registry_version(registry)
                 reported = previous if previous is not None else stored
-                if reported is not None:
+                if reported is not None and reported != registry:
                     self.registry_changed = {"previous": reported, "current": registry}
                     log.warning(
                         f"{self.name} registry_version changed; metric codes are append-only",

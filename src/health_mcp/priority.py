@@ -36,14 +36,22 @@ ANSWER_KEYS: dict[str, tuple[str, ...]] = {
         "diastolic_bp",
         "avg_systolic",
         "avg_diastolic",
+        "categories",
     ),
     "body_fat_pct": ("body_fat_pct",),
     "body_weight": ("body_weight", "weight", "weight_kg"),
     "diastolic_bp": ("diastolic", "diastolic_bp"),
     "pulse": ("pulse", "heart_rate", "avg_resting_hr", "resting_heart_rate_bpm"),
-    "systolic_bp": ("systolic", "systolic_bp"),
+    "systolic_bp": ("systolic", "systolic_bp", "categories"),
     "waist_cm": ("waist", "waist_cm"),
     "workout_sessions": ("workout_sessions", "workouts"),
+}
+
+# Tools whose entire payload is one metric: refused when that metric is switched off.
+TOOL_METRIC: dict[str, str] = {
+    "get_weight_trend": "body_weight",
+    "get_blood_pressure": "blood_pressure",
+    "get_workouts": "workout_sessions",
 }
 
 # Default order per local day, best first: health-info's `Metric.authority` with the
@@ -79,6 +87,23 @@ def require(name: str) -> str:
     if code is None:
         raise ValueError(f"Unknown metric {name!r}; valid codes: {', '.join(CODES)}")
     return code
+
+
+def disabled_tool_error(
+    tool_name: str, disabled: Iterable[str], *, metric_arg: str | None = None
+) -> dict[str, str] | None:
+    """Refuse a dedicated single-metric tool when its metric is switched off."""
+    off = set(disabled)
+    code = TOOL_METRIC.get(tool_name)
+    if code is None and tool_name == "get_timeseries" and metric_arg is not None:
+        code = normalise(metric_arg)
+    if code and code in off:
+        return {
+            "error": (
+                f"{code} is intentionally not recorded: it is switched off in the settings file"
+            )
+        }
+    return None
 
 
 def apply_disabled(payload: Any, disabled: Iterable[str], *, path: tuple[str, ...] = ()) -> Any:

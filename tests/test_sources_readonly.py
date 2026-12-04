@@ -25,7 +25,7 @@ WRITE_VERBS = re.compile(
 # Never allowed, in an allowed module or not: nothing here deletes, and nothing here
 # leaves the shared client for a hand-rolled request.
 NEVER = re.compile(
-    r"""["'](PUT|DELETE)["']|\.(put|delete|request|send|stream)\b"""
+    r"""["'](PUT|PATCH|DELETE)["']|\.(put|patch|delete|request|send|stream)\b"""
     r"""|urlopen|urllib\.request|http\.client|import socket""",
     re.IGNORECASE,
 )

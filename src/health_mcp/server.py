@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import inspect
 import logging
 import time
 from collections.abc import AsyncIterator, Mapping
@@ -176,8 +177,11 @@ def weight_block(
     tz: str,
     start_date: str,
     end_date: str,
+    *,
+    include_series: bool = False,
+    max_points: int = 0,
 ) -> dict[str, Any]:
-    """The stats a single source would report, over the merged points, plus the seams."""
+    """The stats a single source would report, over the merged points, plus provenance."""
     frame = filter_range(
         pd.DataFrame(
             {
@@ -190,15 +194,23 @@ def weight_block(
         end_date,
         tz,
     )
-    out = A.attach_series(A.weight_stats(frame), False, 0)
-    out.pop("series_included", None)
-    out.pop("total_points", None)
-    out.update(resolved)
+    out = A.attach_series(A.weight_stats(frame), include_series, max_points)
+    if not include_series:
+        out.pop("series_included", None)
+        out.pop("total_points", None)
+    for key in ("segments", "seams", "switches", "sources_used"):
+        if key in resolved:
+            out[key] = resolved[key]
     return out
 
 
 async def merged_body_composition(
-    sources: Mapping[str, Source], answer: dict[str, Any], settings: Settings
+    sources: Mapping[str, Source],
+    answer: dict[str, Any],
+    settings: Settings,
+    *,
+    include_series: bool = False,
+    max_points: int | None = None,
 ) -> dict[str, Any]:
     """The panel's weight metric from the resolver, so it agrees with every other weight answer."""
     period = answer.get("period") or {}
@@ -206,14 +218,65 @@ async def merged_body_composition(
     start_date, end_date = period.get("start"), period.get("end")
     if "error" in answer or not start_date or not end_date or not isinstance(metrics, dict):
         return answer
-    points, resolved, _truncated = await merged_weight(sources, start_date, end_date, settings)
-    block = weight_block(points, resolved, settings.tz, start_date, end_date) if points else {}
-    if "error" in block:
+    points, resolved, truncated = await merged_weight(sources, start_date, end_date, settings)
+    if not points:
+        if truncated:
+            answer["fetch_truncated"] = True
         return answer
-    block["unit"] = (metrics.get("body_weight") or {}).get("unit")
+    block = weight_block(
+        points,
+        resolved,
+        settings.tz,
+        start_date,
+        end_date,
+        include_series=include_series,
+        max_points=max_points or settings.default_max_points,
+    )
+    if "error" in block:
+        if truncated:
+            answer["fetch_truncated"] = True
+        return answer
+    block["unit"] = (metrics.get("body_weight") or {}).get("unit") or "kg"
     answer["metrics"] = {**metrics, "body_weight": block}
-    answer["sources_used"] = resolved["sources_used"]
+    other_metrics = set(metrics) - {"body_weight"}
+    existing = list(answer.get("sources_used") or ())
+    answer["sources_used"] = (
+        list(dict.fromkeys([*existing, *resolved["sources_used"]]))
+        if other_metrics
+        else list(resolved["sources_used"])
+    )
+    if truncated:
+        answer["fetch_truncated"] = True
     return answer
+
+
+async def merged_weight_trend(
+    sources: Mapping[str, Source],
+    settings: Settings,
+    start_date: str,
+    end_date: str,
+    include_series: bool = False,
+    max_points: int | None = None,
+) -> dict[str, Any]:
+    """Weight trend over the merged daily weight series."""
+    try:
+        validate_range(start_date, end_date)
+    except ValueError as exc:
+        return {"error": str(exc)}
+    points, resolved, truncated = await merged_weight(sources, start_date, end_date, settings)
+    out = weight_block(
+        points,
+        resolved,
+        settings.tz,
+        start_date,
+        end_date,
+        include_series=include_series,
+        max_points=max_points or settings.default_max_points,
+    )
+    out["period"] = {"start": start_date, "end": end_date}
+    if truncated:
+        out["fetch_truncated"] = {"weight": True}
+    return out
 
 
 async def compose_overview(
@@ -284,7 +347,6 @@ async def compose_checkin(
     else:
         block = await _call(openwearables, "daily", date)
         for key in (
-            "weight_kg",
             "sleep_hours",
             "workout_minutes",
             "recovery_score",
@@ -299,6 +361,8 @@ async def compose_checkin(
     if points:
         out["weight_kg"] = points[-1][1]
         out["weight_sources"] = resolved["sources_used"]
+    elif openwearables is not None:
+        out["weight_kg"] = None
     if weight_truncated:
         out["fetch_truncated"] = {**(out.get("fetch_truncated") or {}), "weight": True}
     strong = sources.get("strong")
@@ -1048,16 +1112,42 @@ def create_server(
         """Clear cached API responses. The next query re-fetches."""
         return compose_refresh(built, source)
 
-    def resolved_body_composition(tool: Any) -> Any:
-        """Omron owns the panel, but its weight metric is the merged one."""
-        if tool.__name__ != "get_body_composition":
-            return tool
+    def resolved_tool(tool: Any) -> Any:
+        """Align source weight tools with the per-day resolver."""
+        if tool.__name__ == "get_body_composition":
+            sig = inspect.signature(tool)
 
-        @functools.wraps(tool)
-        async def merge(*args: Any, **kwargs: Any) -> dict[str, Any]:
-            return await merged_body_composition(built, await tool(*args, **kwargs), settings)
+            @functools.wraps(tool)
+            async def merge(*args: Any, **kwargs: Any) -> dict[str, Any]:
+                bound = sig.bind_partial(*args, **kwargs)
+                bound.apply_defaults()
+                return await merged_body_composition(
+                    built,
+                    await tool(*args, **kwargs),
+                    settings,
+                    include_series=bool(bound.arguments.get("include_series", False)),
+                    max_points=bound.arguments.get("max_points"),
+                )
 
-        return merge
+            return merge
+        if tool.__name__ == "get_weight_trend":
+            sig = inspect.signature(tool)
+
+            @functools.wraps(tool)
+            async def trend(*args: Any, **kwargs: Any) -> dict[str, Any]:
+                bound = sig.bind(*args, **kwargs)
+                bound.apply_defaults()
+                return await merged_weight_trend(
+                    built,
+                    settings,
+                    bound.arguments["start_date"],
+                    bound.arguments["end_date"],
+                    include_series=bool(bound.arguments.get("include_series", False)),
+                    max_points=bound.arguments.get("max_points"),
+                )
+
+            return trend
+        return tool
 
     def apply_tools() -> None:
         """Reconcile the registered surface: add what is new, hide what is gone.
@@ -1073,7 +1163,7 @@ def create_server(
             for tool in built[name].tools():
                 wanted[tool.__name__] = (
                     tool,
-                    _selection(resolved_body_composition(tool), settings),
+                    _selection(resolved_tool(tool), settings),
                 )
         if settings.writes_enabled() and isinstance(built.get("records"), RecordsSource):
             wanted["health_info_create"] = (write_tool, _selection(write_tool, settings))
@@ -1124,10 +1214,25 @@ def _selection(tool: Any, settings: Settings) -> Any:
 
     The list is read per call, so a save applies to the next call without a rebuild.
     """
+    name = getattr(tool, "__name__", "")
+    signature = inspect.signature(tool)
 
     @functools.wraps(tool)
     async def wrapper(*args: Any, **kwargs: Any) -> Any:
-        return priority.apply_disabled(await tool(*args, **kwargs), settings.disabled_metrics())
+        disabled = settings.disabled_metrics()
+        if disabled:
+            metric_arg: str | None = None
+            if name == "get_timeseries":
+                try:
+                    bound = signature.bind_partial(*args, **kwargs)
+                    raw_metric = bound.arguments.get("metric")
+                    metric_arg = str(raw_metric) if raw_metric is not None else None
+                except TypeError:
+                    pass
+            refused = priority.disabled_tool_error(name, disabled, metric_arg=metric_arg)
+            if refused is not None:
+                return refused
+        return priority.apply_disabled(await tool(*args, **kwargs), disabled)
 
     return wrapper
 

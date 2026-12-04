@@ -282,10 +282,10 @@ class RecordsSource:
 
     async def _measurement_body(self, body: dict[str, Any]) -> dict[str, Any] | str:
         """The row with its metric code resolved, or the sentence saying why it cannot go."""
-        try:
-            code = priority.require(str(body.get("metric") or ""))
-        except ValueError as exc:
-            return str(exc)
+        raw = str(body.get("metric") or "").strip()
+        if not raw:
+            return "measurements requires a metric code"
+        code = priority.normalise(raw) or raw.casefold()
         try:
             registry = await self.metrics()
         except SiblingNotFound:

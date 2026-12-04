@@ -291,9 +291,27 @@ def test_a_registry_version_change_is_reported_and_survives_a_restart(tmp_path, 
     first = source_with(tmp_path, {"health": {"status": "ok", "registry_version": 1}})
     assert "registry_changed" not in run(first.status())
 
+    unchanged = source_with(tmp_path, {"health": {"status": "ok", "registry_version": 1}})
+    assert "registry_changed" not in run(unchanged.status())
+
     second = source_with(tmp_path, {"health": {"status": "ok", "registry_version": 2}})
     out = run(second.status())
     assert out["registry_changed"] == {"previous": 1, "current": 2}
+
+
+def test_an_append_only_upstream_metric_can_be_written(tmp_path):
+    sent: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        import json
+
+        sent.append(json.loads(request.content))
+        return httpx.Response(201, json={"contract_version": "1.0", "item": {"id": 9}})
+
+    source = source_with(tmp_path, {"measurements": handler})
+    out = run(source.create_record("measurements", {"metric": "mood", "value": 4}))
+    assert "error" not in out
+    assert sent == [{"metric": "mood", "value": 4}]
 
 
 def test_a_create_drops_the_records_cache_so_the_next_read_sees_it(tmp_path):
@@ -330,12 +348,15 @@ def test_a_lost_write_answer_still_drops_the_cache(tmp_path):
 
 def test_a_cache_that_cannot_be_dropped_does_not_change_the_write_answer(tmp_path, monkeypatch):
     source = records_source(tmp_path, {"memory": {"item": {"id": 7}}})
+    called = {"count": 0}
 
-    def broken(_namespace: str) -> int:
+    def broken(_namespace: str):
+        called["count"] += 1
         raise PermissionError("the cache directory is not writable")
 
-    monkeypatch.setattr(source.cache, "refresh", broken)
+    monkeypatch.setattr(source.cache, "namespace_dir", broken)
     out = run(source.create_record("memory", {"claim": "synthetic"}))
+    assert called["count"] == 1
     assert out["created"] == {"id": 7}
 
 
