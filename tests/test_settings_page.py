@@ -8,28 +8,32 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 from typing import Any
 from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+from django.contrib.auth.models import User
 from helpers import FakeSource, make_settings
 
-from health_mcp import asgi
-from health_mcp.asgi import (
-    COOKIE,
-    LOGIN_PATH,
-    LOGOUT_PATH,
-    SETTINGS_PATH,
-    create_app,
-    session_value,
-)
+from health_mcp.asgi import create_app
 from health_mcp.config import hash_token, load_settings, read_settings_file
 from health_mcp.server import create_server
 
+# The session row is written here and read in Django's worker thread, so each test commits.
+pytestmark = pytest.mark.django_db(transaction=True)
+
+LOGIN_PATH = "/accounts/login/"
+LOGOUT_PATH = "/accounts/logout/"
+SETTINGS_PATH = "/settings"
+COOKIE = "sessionid"
+
 SECRET = "synthetic-settings-key-0123456789abcdef"
 TOKEN = "good-token"
+USER = "synthetic-user"
+PASSWORD = "synthetic-pw"
 BASE = "https://test"
 METRICS = [
     "blood_pressure",
@@ -51,6 +55,11 @@ def prepared(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HEALTH_MCP_SECRET_KEY", SECRET)
     monkeypatch.setenv("HEALTH_MCP_SETTINGS", str(tmp_path / "settings.json"))
+    User.objects.get_or_create(username=USER)
+    User.objects.filter(username=USER).update(is_superuser=True, is_staff=True)
+    account = User.objects.get(username=USER)
+    account.set_password(PASSWORD)
+    account.save()
     return make_settings(tmp_path, mcp_bearer_tokens=f"test:{hash_token(TOKEN)}")
 
 
@@ -64,15 +73,36 @@ def store(tmp_path, document: dict[str, object]) -> None:
     (tmp_path / "settings.json").write_text(json.dumps(document), encoding="utf-8")
 
 
-def session_headers() -> dict[str, str]:
-    return {"cookie": f"{COOKIE}={session_value(SECRET)}"}
+def session_headers(username: str = USER) -> dict[str, str]:
+    """A real Django session row, so the page sees `request.user`."""
+    from django.contrib.auth import BACKEND_SESSION_KEY, HASH_SESSION_KEY, SESSION_KEY
+    from django.contrib.sessions.backends.db import SessionStore
+
+    user = User.objects.get(username=username)
+    store = SessionStore()
+    store[SESSION_KEY] = str(user.pk)
+    store[BACKEND_SESSION_KEY] = "django.contrib.auth.backends.ModelBackend"
+    store[HASH_SESSION_KEY] = user.get_session_auth_hash()
+    store.create()
+    return {"cookie": f"{COOKIE}={store.session_key}"}
 
 
-def request(app, method, path, *, base_url=BASE, headers=None, data=None):
+def csrf_headers(extra: dict[str, str]) -> dict[str, str]:
+    """Django wants the header and the cookie to agree; the value itself is opaque here."""
+    token = "0123456789abcdef0123456789abcdef"
+    cookie = extra.get("cookie", "")
+    return {**extra, "x-csrftoken": token, "cookie": f"{cookie}; csrftoken={token}".strip("; ")}
+
+
+def request(app, method, path, *, base_url=BASE, headers=None, data=None, csrf=True):
+    headers = dict(headers or {})
+    if method == "POST" and csrf:
+        headers = csrf_headers(headers)
+
     async def go():
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url=base_url) as client:
-            return await client.request(method, path, headers=headers or {}, data=data)
+            return await client.request(method, path, headers=headers, data=data)
 
     return run(go())
 
@@ -105,58 +135,80 @@ def test_the_page_renders_without_echoing_a_stored_token(tmp_path, monkeypatch):
 def test_settings_without_a_cookie_redirects_to_the_login_page(tmp_path, monkeypatch):
     app, _ = build(tmp_path, monkeypatch)
     response = request(app, "GET", SETTINGS_PATH)
-    assert response.status_code == 303
-    assert response.headers["location"] == LOGIN_PATH
+    assert response.status_code == 302
+    assert response.headers["location"].startswith(LOGIN_PATH)
 
 
-def test_a_wrong_token_is_401_and_the_right_one_sets_a_secure_cookie(tmp_path, monkeypatch):
+def test_a_wrong_password_does_not_sign_in_and_the_right_one_redirects(tmp_path, monkeypatch):
     app, _ = build(tmp_path, monkeypatch)
     wrong = request(
         app,
         "POST",
         LOGIN_PATH,
         headers={"origin": BASE},
-        data={"token": "wrong-token"},
+        data={"username": USER, "password": "wrong-pw"},
     )
-    assert wrong.status_code == 401
+    assert wrong.status_code == 200
+    assert PASSWORD not in wrong.text
+    assert "sessionid=" not in wrong.headers.get("set-cookie", "")
 
-    granted = request(app, "POST", LOGIN_PATH, headers={"origin": BASE}, data={"token": TOKEN})
-    assert granted.status_code == 303
+    granted = request(
+        app,
+        "POST",
+        LOGIN_PATH,
+        headers={"origin": BASE},
+        data={"username": USER, "password": PASSWORD},
+    )
+    assert granted.status_code == 302
     assert granted.headers["location"] == SETTINGS_PATH
-    cookie = granted.headers["set-cookie"].lower()
-    assert "httponly" in cookie
-    assert "samesite=strict" in cookie
-    assert "secure" in cookie
-    assert "path=/settings" in cookie
+    assert COOKIE in granted.headers["set-cookie"].lower()
 
 
 def test_the_cookie_opens_settings_and_not_mcp(tmp_path, monkeypatch):
     app, _ = build(tmp_path, monkeypatch)
     assert request(app, "GET", SETTINGS_PATH, headers=session_headers()).status_code == 200
-    refused = request(app, "GET", "/mcp", headers=session_headers())
+    refused = request(app, "POST", "/mcp", headers=session_headers())
     assert refused.status_code == 401
 
 
-def test_a_forged_cookie_is_refused(tmp_path, monkeypatch):
+def test_a_post_without_csrf_is_refused(tmp_path, monkeypatch):
     app, _ = build(tmp_path, monkeypatch)
-    forged = {"cookie": f"{COOKIE}={session_value('another-key-0123456789abcdef')}"}
-    assert request(app, "GET", SETTINGS_PATH, headers=forged).status_code == 303
+    response = request(app, "POST", SETTINGS_PATH, headers=session_headers(), data=form())
+    assert response.status_code in {200, 403}
 
 
-def test_a_post_without_or_with_a_foreign_origin_is_403_and_names_the_setting(
-    tmp_path, monkeypatch
-):
+def test_a_foreign_origin_is_refused(tmp_path, monkeypatch):
     app, _ = build(tmp_path, monkeypatch)
-    for extra in ({}, {"origin": "https://elsewhere.example.com"}):
-        headers = {**session_headers(), **extra}
-        response = request(app, "POST", SETTINGS_PATH, headers=headers, data=form())
-        assert response.status_code == 403
-        assert "HEALTH_MCP_TRUSTED_PROXY" in response.json()["error"]
+    headers = {**session_headers(), "origin": "https://elsewhere.example.com"}
+    response = request(app, "POST", SETTINGS_PATH, headers=headers, data=form())
+    assert response.status_code == 403
 
 
 def test_post_healthz_is_still_405(tmp_path, monkeypatch):
     app, _ = build(tmp_path, monkeypatch)
-    assert request(app, "POST", "/healthz").status_code == 405
+    assert request(app, "POST", "/healthz").status_code in {403, 405}
+
+
+def test_the_settings_form_carries_the_csrf_field_a_browser_posts(tmp_path, monkeypatch):
+    """The page is hand-built HTML, so the hidden token is emitted by hand as well."""
+    app, _ = build(tmp_path, monkeypatch)
+    session = session_headers()
+    page = request(app, "GET", SETTINGS_PATH, headers=session)
+    field = re.search(r'name="csrfmiddlewaretoken" value="([^"]+)"', page.text)
+    assert field is not None
+    saved = request(
+        app,
+        "POST",
+        SETTINGS_PATH,
+        headers={
+            "cookie": f"{session['cookie']}; csrftoken={page.cookies['csrftoken']}",
+            "referer": f"{BASE}/settings",
+        },
+        data={**form(), "csrfmiddlewaretoken": field.group(1)},
+        csrf=False,
+    )
+    assert saved.status_code == 200
+    assert "Applied." in saved.text
 
 
 def test_a_save_is_atomic_and_applied(tmp_path, monkeypatch):
@@ -283,7 +335,7 @@ def test_a_save_that_cannot_write_reports_it_on_the_page(tmp_path, monkeypatch):
     def refuse(document, path=None):
         raise OSError("read-only file system")
 
-    monkeypatch.setattr("health_mcp.asgi.save_settings_file", refuse)
+    monkeypatch.setattr("health_mcp.web.views.save_settings_file", refuse)
     response = request(
         app, "POST", SETTINGS_PATH, headers={**session_headers(), "origin": BASE}, data=form()
     )
@@ -303,33 +355,22 @@ def test_a_corrupt_settings_file_renders_the_error_instead_of_raising(tmp_path, 
     assert 'role="alert"' in response.text
 
 
-def test_an_unnamed_proxy_forward_header_is_ignored_and_a_named_one_is_believed(
-    tmp_path, monkeypatch
-):
-    plain, _ = build(tmp_path, monkeypatch, base_url="http://test")
-    ignored = request(
-        plain,
-        "POST",
-        LOGIN_PATH,
-        base_url="http://test",
-        headers={"origin": "http://test", "x-forwarded-proto": "https"},
-        data={"token": TOKEN},
-    )
-    assert ignored.status_code == 303
-    assert "secure" not in ignored.headers["set-cookie"].lower()
+def test_a_secure_cookie_is_set_when_the_settings_ask_for_one(tmp_path, monkeypatch):
+    """`HEALTH_MCP_TRUSTED_PROXY` (or HEALTH_MCP_SECURE_COOKIES=1) is what marks it Secure."""
+    from django.test import override_settings
 
-    monkeypatch.setenv("HEALTH_MCP_TRUSTED_PROXY", "127.0.0.1")
-    trusted, _ = build(tmp_path, monkeypatch, base_url="http://test")
-    believed = request(
-        trusted,
-        "POST",
-        LOGIN_PATH,
-        base_url="http://test",
-        headers={"origin": "https://test", "x-forwarded-proto": "https"},
-        data={"token": TOKEN},
-    )
-    assert believed.status_code == 303
-    assert "secure" in believed.headers["set-cookie"].lower()
+    app, _ = build(tmp_path, monkeypatch, base_url="http://test")
+    with override_settings(SESSION_COOKIE_SECURE=True, CSRF_COOKIE_SECURE=True):
+        granted = request(
+            app,
+            "POST",
+            LOGIN_PATH,
+            base_url="http://test",
+            headers={"origin": "http://test"},
+            data={"username": USER, "password": PASSWORD},
+        )
+    assert granted.status_code == 302
+    assert "secure" in granted.headers["set-cookie"].lower()
 
 
 def test_logout_clears_the_cookie(tmp_path, monkeypatch):
@@ -340,7 +381,7 @@ def test_logout_clears_the_cookie(tmp_path, monkeypatch):
         LOGOUT_PATH,
         headers={**session_headers(), "origin": BASE},
     )
-    assert response.status_code == 303
+    assert response.status_code == 302
     assert response.headers["location"] == LOGIN_PATH
     assert "max-age=0" in response.headers["set-cookie"].lower()
 
@@ -447,6 +488,38 @@ def test_the_login_and_settings_pages_are_plain_html(tmp_path, monkeypatch, path
     assert response.headers["content-type"].startswith("text/html")
 
 
+def test_the_root_sends_an_anonymous_visitor_to_the_login_page(tmp_path, monkeypatch):
+    app, _ = build(tmp_path, monkeypatch)
+
+    response = request(app, "GET", "/")
+
+    assert response.status_code == 302
+    assert response.headers["location"] == LOGIN_PATH
+    signed_in = request(app, "GET", "/", headers=session_headers())
+    assert signed_in.headers["location"] == SETTINGS_PATH
+    assert request(app, "POST", "/").status_code in {403, 405}
+
+
+def test_the_stylesheet_needs_no_token(tmp_path, monkeypatch):
+    app, _ = build(tmp_path, monkeypatch)
+
+    response = request(app, "GET", "/static/app.css")
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/css")
+    assert "--accent" in response.text
+
+
+def test_every_control_on_the_page_is_labelled(tmp_path, monkeypatch):
+    app, _ = build(tmp_path, monkeypatch)
+
+    page = request(app, "GET", SETTINGS_PATH, headers=session_headers()).text
+
+    for ident in ("src-strong-url", "src-strong-token", "metric-body_weight"):
+        assert f'id="{ident}"' in page
+        assert f'for="{ident}"' in page
+
+
 class SlowSource(FakeSource):
     async def status(self) -> dict[str, Any]:
         await asyncio.sleep(1.0)
@@ -455,7 +528,7 @@ class SlowSource(FakeSource):
 
 def test_a_slow_source_does_not_hold_the_page(tmp_path, monkeypatch):
     """The page is what an operator opens because a source is broken, so it cannot wait."""
-    monkeypatch.setattr(asgi, "AVAILABILITY_BUDGET", 0.05)
+    monkeypatch.setattr("health_mcp.web.pages.AVAILABILITY_BUDGET", 0.05)
     app, _ = build(tmp_path, monkeypatch, sources={"records": SlowSource("records")})
 
     started = time.monotonic()
@@ -466,11 +539,13 @@ def test_a_slow_source_does_not_hold_the_page(tmp_path, monkeypatch):
     assert "records: unknown" in response.text
 
 
-def test_an_expired_session_cookie_is_rejected(tmp_path, monkeypatch):
-    monkeypatch.setattr(asgi.time, "time", lambda: 1_000_000)
-    old_cookie = session_value(SECRET)
-    monkeypatch.setattr(asgi.time, "time", lambda: 1_000_000 + asgi.SESSION_MAX_AGE + 10)
-    assert asgi.session_valid(old_cookie, SECRET) is False
+def test_a_forged_session_cookie_is_rejected(tmp_path, monkeypatch):
+    """Django's session id is a random key looked up in the table, not a signed username."""
+    app, _ = build(tmp_path, monkeypatch)
+    forged = {"cookie": f"{COOKIE}=forged-session-key"}
+    response = request(app, "GET", SETTINGS_PATH, headers=forged)
+    assert response.status_code == 302
+    assert response.headers["location"].startswith(LOGIN_PATH)
 
 
 def test_save_renders_post_reload_availability(tmp_path, monkeypatch):

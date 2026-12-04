@@ -1,9 +1,9 @@
-"""Reads stay GET everywhere; writes live in exactly three modules and never DELETE.
+"""Reads stay GET everywhere; writes live in exactly two modules and never DELETE.
 
 `health-info` accepts writes from the same bearer token this server uses, so the limit
-cannot come from upstream. It comes from here: only `sibling.py` (the client),
-`sources/records.py` (its one call site) and `asgi.py` (the settings page) may name a
-write verb, and no module may name `PUT`, `DELETE` or reach around the client.
+cannot come from upstream. It comes from here: only `sibling.py` (the client) and
+`sources/records.py` (its one call site) may name a write verb, and no module may name
+`PUT`, `DELETE` or reach around the client.
 """
 
 from __future__ import annotations
@@ -14,22 +14,26 @@ from pathlib import Path
 import pytest
 
 SRC = Path(__file__).resolve().parent.parent / "src" / "health_mcp"
-WRITABLE = frozenset({"sibling.py", "sources/records.py", "asgi.py"})
+WRITABLE = frozenset({"sibling.py", "sources/records.py"})
 # Verb case and the generic request entry points both matter: `_client.request("post", ...)`
 # reaches httpx without naming an HTTP method and without adding a method to SiblingClient,
 # and a saved bound method (`.put` with no call) or the stdlib (`urlopen`) skips both.
+# A quoted verb has to be uppercase, and a generic entry point has to be a call: HTML's
+# `method="post"` and Django's `context_processors.request` are not writes.
 WRITE_VERBS = re.compile(
-    r"""["'](POST|PUT|PATCH|DELETE)["']|\.(post|put|patch|delete|request|send|stream)\b""",
-    re.IGNORECASE,
+    r"""["'](POST|PUT|PATCH|DELETE)["']|\.(post|put|patch|delete)\b"""
+    r"""|\.(request|send|stream)\s*\(""",
 )
 # Never allowed, in an allowed module or not: nothing here deletes, and nothing here
 # leaves the shared client for a hand-rolled request.
 NEVER = re.compile(
-    r"""["'](PUT|PATCH|DELETE)["']|\.(put|patch|delete|request|send|stream)\b"""
+    r"""["'](PUT|PATCH|DELETE)["']|\.(put|patch|delete)\b|\.(request|send|stream)\s*\("""
     r"""|urlopen|urllib\.request|http\.client|import socket""",
-    re.IGNORECASE,
 )
 WRITE_ATTRIBUTES = frozenset({"put", "patch", "delete", "request", "send", "stream"})
+# Django branches on the request method with a bare verb literal. That is a form
+# submission, not a write to a source, so it is removed before the scan runs.
+REQUEST_METHOD = re.compile(r"""request\.method\s*[!=]=\s*["'][A-Z]+["']""")
 
 
 def scan(
@@ -50,7 +54,7 @@ def _scan(path: Path, pattern: re.Pattern[str] = WRITE_VERBS) -> list[tuple[str,
         stripped = line.strip()
         if stripped.startswith("#"):
             continue
-        if pattern.search(line):
+        if pattern.search(REQUEST_METHOD.sub("", line)):
             out.append((path.name, number, stripped))
     return out
 
@@ -110,6 +114,7 @@ def test_write_refusal_is_reported_with_the_method_and_the_path():
         'urllib.request.urlopen(Request(url, data=b"{}"))',
         "import http.client",
         "import socket",
+        'if request.method == "POST":\n    client.post("/api/v1/doses", json={})',
     ],
 )
 def test_the_write_scan_catches_every_way_to_issue_one(tmp_path, line):
@@ -125,6 +130,12 @@ def test_the_never_scan_catches_a_delete_and_leaves_an_app_call_alone(tmp_path, 
     source = tmp_path / "module.py"
     source.write_text(line + "\n", encoding="utf-8")
     assert bool(_scan(source, NEVER)) is line.startswith("await client.delete")
+
+
+def test_the_write_scan_leaves_djangos_method_branch_alone(tmp_path):
+    source = tmp_path / "module.py"
+    source.write_text('if request.method == "POST":\n    save(form)\n', encoding="utf-8")
+    assert _scan(source) == []
 
 
 def test_the_write_scan_leaves_a_plain_get_and_urllib_parse_alone(tmp_path):

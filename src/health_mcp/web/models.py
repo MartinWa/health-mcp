@@ -1,0 +1,114 @@
+"""Tokens beside Django's own `User`; accounts and sessions are `contrib.auth`'s.
+
+A token is kept as its sha256 digest and an 8-character prefix, so the secret exists
+only in the response that created it. Nothing here deletes a row: revoking is the
+security action, and the row stays as history.
+"""
+
+from __future__ import annotations
+
+import secrets
+from datetime import datetime, timedelta
+from typing import Any
+
+from django.conf import settings
+from django.contrib.auth.models import User
+from django.db import models
+from django.db.models.signals import pre_delete, pre_save
+from django.dispatch import receiver
+from django.utils import timezone
+
+from health_mcp.config import hash_token
+
+TOKEN_PREFIX = 8
+MAX_TOKEN_NAME = 64
+MAX_TOKEN_DAYS = 3650
+
+
+class Token(models.Model):
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="tokens"
+    )
+    name = models.CharField(max_length=MAX_TOKEN_NAME)
+    prefix = models.CharField(max_length=TOKEN_PREFIX)
+    digest = models.CharField(max_length=64, unique=True)
+    created = models.DateTimeField(default=timezone.now)
+    expires = models.DateTimeField(null=True, blank=True)
+    revoked = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        unique_together = [("user", "name")]
+        ordering = ["name"]
+
+    def __str__(self) -> str:
+        return self.name
+
+    def is_active(self, moment: datetime | None = None) -> bool:
+        if self.revoked is not None:
+            return False
+        return self.expires is None or self.expires > (moment or timezone.now())
+
+
+def issue(user: Any, name: str, days: int | None = None) -> tuple[Token, str]:
+    """A token and the only copy of its secret."""
+    label = name.strip()
+    if not label or len(label) > MAX_TOKEN_NAME:
+        raise ValueError(f"A token name is 1-{MAX_TOKEN_NAME} characters")
+    if Token.objects.filter(user=user, name=label).exists():
+        raise ValueError(f"{label!r} already exists")
+    if days is not None and not 1 <= days <= MAX_TOKEN_DAYS:
+        raise ValueError(f"An expiry is 1-{MAX_TOKEN_DAYS} days")
+    secret = secrets.token_urlsafe(32)
+    token = Token.objects.create(
+        user=user,
+        name=label,
+        prefix=secret[:TOKEN_PREFIX],
+        digest=hash_token(secret),
+        expires=timezone.now() + timedelta(days=days) if days else None,
+    )
+    return token, secret
+
+
+def revoke(token: Token) -> Token:
+    if token.revoked is None:
+        token.revoked = timezone.now()
+        token.save(update_fields=["revoked"])
+    return token
+
+
+def active_digests() -> dict[str, str]:
+    """`username:token-name -> digest` for every token that still opens `/mcp`."""
+    moment = timezone.now()
+    live = Token.objects.filter(user__is_active=True, revoked__isnull=True).select_related("user")
+    return {
+        f"{token.user.username}:{token.name}": token.digest
+        for token in live
+        if token.is_active(moment)
+    }
+
+
+def _other_admins(user: Any) -> int:
+    return (
+        User.objects.filter(is_active=True, is_superuser=True)
+        .exclude(pk=getattr(user, "pk", None))
+        .count()
+    )
+
+
+@receiver(pre_save, sender=User)
+def _keep_an_administrator_on_save(sender: Any, instance: Any, **_: Any) -> None:
+    if instance.pk is None:
+        return
+    previous = (
+        sender.objects.filter(pk=instance.pk).values_list("is_superuser", "is_active").first()
+    )
+    if not previous or not (previous[0] and previous[1]):
+        return
+    if not (instance.is_superuser and instance.is_active) and not _other_admins(instance):
+        raise ValueError("This is the last active administrator; make another one first")
+
+
+@receiver(pre_delete, sender=User)
+def _keep_an_administrator_on_delete(sender: Any, instance: Any, **_: Any) -> None:
+    if instance.is_superuser and instance.is_active and not _other_admins(instance):
+        raise ValueError("This is the last active administrator; make another one first")

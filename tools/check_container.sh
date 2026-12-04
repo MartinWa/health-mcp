@@ -51,16 +51,23 @@ urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2).read()
   sleep 1
 done
 
+# The pages are Django's, so a session needs an account; the runtime image keeps no
+# manage.py, so `python -m django` creates the CI account here.
+docker exec   --env DJANGO_SETTINGS_MODULE=health_mcp.web.settings   --env "DJANGO_SUPERUSER_PASSWORD=synthetic-ci-passphrase"   "$container" python -m django createsuperuser --noinput --username ci --email ci@example.com
+
 docker exec --interactive --env "EXPECTED_VERSION=$image_version" "$container" python - <<'PY'
 import http.cookiejar
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
 
 token = "synthetic-ci-token-never-used-for-runtime"
+user = "ci"
+password = "synthetic-ci-passphrase"
 
 expected_version = os.environ.get("EXPECTED_VERSION", "")
 with urllib.request.urlopen("http://127.0.0.1:8000/healthz", timeout=5) as response:
@@ -85,30 +92,82 @@ def status(path, *, token=None, method="GET"):
         return error.code
 
 
+# `/mcp` is a POST endpoint: a GET is refused by the transport before the bearer check
+# runs, so the boundary is only proved with the verb a client actually sends.
+INITIALIZE = json.dumps(
+    {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "container-check", "version": "1"},
+        },
+    }
+).encode()
+
+
+def mcp_status(*, token=None):
+    request = urllib.request.Request(
+        "http://127.0.0.1:8000/mcp",
+        data=INITIALIZE,
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+        },
+        method="POST",
+    )
+    if token:
+        request.add_header("Authorization", f"Bearer {token}")
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            return response.status
+    except urllib.error.HTTPError as error:
+        return error.code
+
+
 expected = {
-    "anonymous /healthz": (status("/healthz"), 200),
-    "/mcp without a token": (status("/mcp"), 401),
-    "/mcp with a wrong token": (status("/mcp", token="wrong-token"), 401),
-    "POST /healthz": (status("/healthz", method="POST"), 405),
+    "anonymous /healthz": (status("/healthz"), {200}),
+    "POST /mcp without a token": (mcp_status(), {401}),
+    "POST /mcp with a wrong token": (mcp_status(token="wrong-token"), {401}),
+    # Django's CSRF middleware refuses the POST before any view or method check runs.
+    "POST /healthz": (status("/healthz", method="POST"), {403, 405}),
 }
 for name, (actual, wanted) in expected.items():
-    if actual != wanted:
-        print(f"FAIL: {name} returned {actual}, wanted {wanted}", file=sys.stderr)
+    if actual not in wanted:
+        print(f"FAIL: {name} returned {actual}, wanted {sorted(wanted)}", file=sys.stderr)
         sys.exit(1)
 
-authenticated = status("/mcp", token=token)
-if authenticated == 401:
-    print("FAIL: /mcp rejected the configured bearer token", file=sys.stderr)
+authenticated = mcp_status(token=token)
+if authenticated != 200:
+    print(f"FAIL: /mcp answered the configured bearer token with {authenticated}", file=sys.stderr)
     sys.exit(1)
+
+def csrf_field(page):
+    match = re.search(rb'name="csrfmiddlewaretoken" value="([^"]+)"', page)
+    if match is None:
+        print("FAIL: the page carries no CSRF field", file=sys.stderr)
+        sys.exit(1)
+    return match.group(1).decode()
+
 
 origin = "http://127.0.0.1:8000"
 opener = urllib.request.build_opener(
     urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())
 )
+with opener.open(f"{origin}/accounts/login/", timeout=5) as response:
+    login_form = response.read()
 login = urllib.request.Request(
     f"{origin}/accounts/login/",
-    data=urllib.parse.urlencode({"token": token}).encode(),
-    headers={"Origin": origin},
+    data=urllib.parse.urlencode(
+        {
+            "csrfmiddlewaretoken": csrf_field(login_form),
+            "username": user,
+            "password": password,
+        }
+    ).encode(),
+    headers={"Origin": origin, "Referer": f"{origin}/accounts/login/"},
     method="POST",
 )
 try:
@@ -133,10 +192,11 @@ save_fields = [("metric", code) for code in (
 )]
 save_fields += [(f"sources.{name}.enabled", "on") for name in
                 ("omron", "openwearables", "strong", "records")]
+save_fields += [("csrfmiddlewaretoken", csrf_field(page))]
 save = urllib.request.Request(
     f"{origin}/settings",
     data=urllib.parse.urlencode(save_fields).encode(),
-    headers={"Origin": origin},
+    headers={"Origin": origin, "Referer": f"{origin}/settings"},
     method="POST",
 )
 try:

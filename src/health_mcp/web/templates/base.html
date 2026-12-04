@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>health-mcp &middot; {% block title %}settings{% endblock %}</title>
+<link rel="stylesheet" href="/static/app.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%231f6b4a'/%3E%3Cpath d='M8 21l4-9 5 8 3-4 4 5' fill='none' stroke='%23fff' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+</head>
+<body>
+<header class="bar">
+  <span class="brand">health-mcp</span>
+  {% if user.is_authenticated %}
+  <nav class="nav" aria-label="Sections">
+    <a href="/settings">Settings</a>
+    <a href="/tokens">Tokens</a>
+    {% if user.is_staff %}<a href="/admin/">Users</a>{% endif %}
+  </nav>
+  <form method="post" action="/accounts/logout/">
+    {% csrf_token %}
+    <button class="ghost" type="submit">Log out {{ user.username }}</button>
+  </form>
+  {% endif %}
+</header>
+<main class="sheet">
+{% block body %}{% endblock %}
+</main>
+<footer class="foot">version {{ version }}</footer>
+</body>
+</html>

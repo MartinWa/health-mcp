@@ -90,10 +90,11 @@ where the stream carries nothing else.)
   single-consumer `MCP_BEARER_TOKEN` alias is hashed to `default`. HTTP mode
   fails closed when both are empty.
 - The MCP endpoint is `MCP_PATH` (default `/mcp`).
-- Exactly three routes are anonymous: `GET`/`HEAD /healthz`, `GET`+`POST
-  /accounts/login/` and `POST /accounts/logout/`. `/settings` takes the session cookie
-  or the bearer header, and `/mcp` takes the header only. Any other method on an
-  anonymous path is `405`.
+- Django answers every path but `MCP_PATH`. `GET`/`HEAD` on `/`, `/healthz` and
+  `/static/app.css` are anonymous; `/accounts/login/`, `/settings`, `/tokens` and
+  `/admin/` are the session cookie's, and an anonymous visit is redirected to the login
+  page. `/mcp` takes the bearer header only. HTTP mode refuses to start with neither an
+  account nor a token.
 - One process, one cache. Do not run multiple workers: the cache has no
   cross-process locking.
 
@@ -114,13 +115,13 @@ server: the next tool call uses the new credentials and the tool list is reconci
 without a restart. A client that keeps its old tool list needs to reconnect; the page
 says so.
 
-Login is one field, the bearer token, at `/accounts/login/`. The session cookie is
-signed with `HEALTH_MCP_SECRET_KEY` (or `HEALTH_MCP_SECRET_KEY_FILE`), which HTTP mode
-requires: without it the process refuses to start. Rotating the key logs every browser
-out. Behind a proxy that terminates TLS, name its address in
-`HEALTH_MCP_TRUSTED_PROXY`; only then is `X-Forwarded-Proto: https` believed and the
-cookie marked `Secure`. `*` buys no trust here. Writes are additionally checked
-against `Origin` (or `Sec-Fetch-Site: same-origin`), and a cross-origin `POST` is `403`.
+The session cookie is signed with `HEALTH_MCP_SECRET_KEY` (or
+`HEALTH_MCP_SECRET_KEY_FILE`), which HTTP mode requires: without it the process refuses
+to start. Rotating the key logs every browser out. Behind a proxy that terminates TLS,
+name its address in `HEALTH_MCP_TRUSTED_PROXY`; only then is `X-Forwarded-Proto: https`
+believed and the cookie marked `Secure`. `*` buys no trust here. Writes are additionally
+checked against `Origin` (or `Sec-Fetch-Site: same-origin`), and a cross-origin `POST` is
+`403`.
 
 The file holds three switches worth knowing:
 
@@ -139,6 +140,55 @@ The file holds three switches worth knowing:
 
 In stdio mode there is no page: edit the same file by hand. The same validation
 applies, and an unknown source, metric or collection is refused by name.
+
+## Accounts and tokens
+
+The pages are behind a username and a password, and `/mcp` is behind a bearer token.
+The two are separate on purpose: a password signs a browser in, a token authorizes a
+client, and revoking one leaves the other alone.
+
+Accounts, sessions, the login lockout and the user admin are Django's
+(`contrib.auth` and `django-axes`) — the same stack the sibling services run, rather
+than a fourth implementation of the same four features. There is no open registration,
+so the first account comes from the command line:
+
+```bash
+uv run python manage.py migrate            # first run only; the server also does it at boot
+uv run python manage.py createsuperuser    # prompts for a name, an e-mail and a password
+```
+
+Both import the Django settings, so they need `HEALTH_MCP_SECRET_KEY` (or its `_FILE`)
+in the environment, exactly as HTTP mode does; without it the command stops with an
+error rather than creating an account. Keep the key out of `.env` — the suite's
+"refuses to start without one" test fails on the host if it is there — and export it,
+or put it in `.env.dev` for the container.
+
+That account is an administrator, so `/admin/` opens for it: create, disable, promote
+and delete accounts, and set a password. The last active administrator cannot be
+disabled, demoted or deleted, so the admin cannot lock itself out. Accounts and tokens
+live in SQLite at `data/db.sqlite3`, or wherever `HEALTH_MCP_DB` points. Django hashes
+the passwords; nothing is stored in plaintext.
+
+- `/tokens` is every signed-in person's own page: name a token, give it an expiry in
+  days or none, and copy the secret that is shown once. Only a sha256 digest and an
+  8-character prefix are stored, so a lost secret is reissued rather than recovered.
+  Revoking takes effect on the next request; the row stays as history.
+
+Point an MCP client at `MCP_PATH` with the secret from `/tokens`:
+
+```json
+{
+  "mcpServers": {
+    "health": {
+      "url": "https://health.example.com/mcp",
+      "headers": { "Authorization": "Bearer <the secret from /tokens>" }
+    }
+  }
+}
+```
+
+Five failed passwords lock that username or address for fifteen minutes. The counter
+is in the database, so a restart does not clear it.
 
 ## Upgrading
 
@@ -388,6 +438,30 @@ uv run pyright
 bash scripts/pii_audit.sh    # PII / secret scan
 bash scripts/check.sh        # all of the above
 ```
+
+### Development container
+
+`compose.development.yaml` runs the server from the working copy in HTTP mode, with
+the dev dependencies and the `check.sh` tooling in the image:
+
+```bash
+docker compose -f compose.development.yaml up --build      # then http://127.0.0.1:8040/settings
+docker compose -f compose.development.yaml exec app bash   # then the commands above
+docker compose -f compose.development.yaml restart app     # after editing src/
+```
+
+`/` redirects to `/settings`, which sends a browser without a session to the login page;
+`/healthz` stays anonymous and `/mcp` takes the bearer header.
+
+The container reads the gitignored `.env` from the working copy, so the sources and
+`TZ` come from there. Two more values go in `.env.dev`, which compose passes as the
+environment and which takes the same two names the HTTP example above sets:
+`HEALTH_MCP_SECRET_KEY`, without which HTTP mode refuses to start, and
+`MCP_BEARER_TOKEN`, a token `/mcp` accepts without any account existing. Keep them out
+of `.env`: a secret key there makes the suite's "refuses to start without one" test
+fail on the host. The venv lives at `/opt/venv`, outside the bind mount, so the
+mounted `src/` is the editable install and `data/` stays on the host.
+`HEALTH_MCP_DEV_PORT` moves the published port off 8040.
 
 `planning/` is private working material and is not tracked. Tests use synthetic
 payloads only; never commit `.env`, caches or real health data. [SECURITY.md](SECURITY.md)

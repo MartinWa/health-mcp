@@ -382,7 +382,7 @@ class Settings(BaseSettings):
             raise ValueError("MCP_PATH must start with '/'")
         trimmed = value.rstrip("/")
         if (
-            trimmed in ("/healthz", "/settings")
+            trimmed in ("", "/healthz", "/settings", "/static/app.css")
             or trimmed.startswith("/settings/")
             or trimmed.startswith("/accounts/")
         ):
@@ -447,10 +447,15 @@ def read_settings_file(path: Path | None = None) -> SettingsFile:
 
 
 def save_settings_file(document: SettingsFile, path: Path | None = None) -> Path:
-    """Write the whole document once: temp file, fsync, replace."""
-    target = path or settings_path()
+    return write_private_json(document, path or settings_path())
+
+
+def write_private_json(document: BaseModel, target: Path) -> Path:
+    """Write the whole document once: temp file, fsync, replace, mode 0600."""
     target.parent.mkdir(parents=True, exist_ok=True)
-    handle, temporary = tempfile.mkstemp(dir=target.parent, prefix=".settings-", suffix=".json")
+    handle, temporary = tempfile.mkstemp(
+        dir=target.parent, prefix=f".{target.stem}-", suffix=".json"
+    )
     try:
         with os.fdopen(handle, "w", encoding="utf-8") as stream:
             stream.write(json.dumps(document.model_dump(mode="json"), indent=2) + "\n")
