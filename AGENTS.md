@@ -74,7 +74,7 @@ without them, so export both first.
   serves `MCP_PATH`, and one `Gateway` dispatches between them
 - `src/health_mcp/web/` — the Django app: `settings.py`, `urls.py`, `views.py` (the
   settings, tokens and small anonymous pages), `models.py` (the `Token` and settings
-  tables, and the last-administrator guard), `admin.py`, `pages.py`, `templates/`,
+  tables, and the last-administrator guard), `pages.py`, `templates/`,
   `migrations/`
 - `src/health_mcp/mcp_auth.py` — the `/mcp` verifier: FastMCP's `TokenVerifier` over
   the `Token` table and the `MCP_BEARER_TOKENS` digests

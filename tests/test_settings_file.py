@@ -50,6 +50,28 @@ def test_a_missing_row_is_the_default_document():
     assert read_settings() == SettingsDocument()
 
 
+def test_a_missing_row_allows_no_write():
+    """The collection list is the switch, so a fresh document writes nothing."""
+    assert SettingsDocument().writes.collections == []
+
+
+def test_a_retired_writes_switch_off_leaves_no_collection_writable():
+    """`enabled` was the master switch: an install that had writes off must stay off."""
+    document = SettingsDocument.model_validate(
+        {"writes": {"enabled": False, "collections": ["memory", "notes"]}}
+    )
+
+    assert document.writes.collections == []
+
+
+def test_a_retired_writes_switch_on_keeps_the_collections_it_allowed():
+    document = SettingsDocument.model_validate(
+        {"writes": {"enabled": True, "collections": ["notes"]}}
+    )
+
+    assert document.writes.collections == ["notes"]
+
+
 def test_a_missing_row_serves_the_default_priority_orders():
     """The old file carried all three orders explicitly: an absent row serves the same."""
     document = read_settings()
@@ -336,7 +358,7 @@ def test_the_old_file_is_imported_intact_and_then_deleted(tmp_path, monkeypatch)
     assert document.sources["omron"].url == "https://omron.example.com"
     assert document.categories.disabled == ["waist_cm"]
     assert document.priority["body_weight"] == ["omron", "openwearables"]
-    assert document.writes.enabled is True
+    assert document.writes.collections == ["memory", "measurements"]
     assert read_settings() == document
     assert not path.exists()
 
@@ -371,9 +393,11 @@ def test_the_default_legacy_path_is_the_data_directory(tmp_path, monkeypatch):
     monkeypatch.delenv("HEALTH_MCP_SETTINGS", raising=False)
     legacy = tmp_path / "data" / "settings.json"
     legacy.parent.mkdir()
-    legacy.write_text(json.dumps({"version": 1, "writes": {"enabled": True}}), encoding="utf-8")
+    legacy.write_text(
+        json.dumps({"version": 1, "writes": {"collections": ["notes"]}}), encoding="utf-8"
+    )
 
-    assert read_settings().writes.enabled is True
+    assert read_settings().writes.collections == ["notes"]
     assert not legacy.exists()
 
 
@@ -428,7 +452,6 @@ def test_the_file_is_kept_when_the_row_does_not_read_back_equal(tmp_path, monkey
     with caplog.at_level(logging.ERROR, logger="health_mcp.config"):
         document = read_settings()
 
-    assert document.writes.enabled is True
     assert document.writes.collections == ["memory"]
     assert path.exists()
     assert SettingsRow.objects.get(pk=1).document == {"version": 1}

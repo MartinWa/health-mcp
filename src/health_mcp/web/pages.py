@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import html
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from fastmcp import FastMCP
@@ -20,6 +20,7 @@ from health_mcp import priority, runtime
 from health_mcp.config import (
     SOURCE_DISPLAY,
     SOURCE_FIELDS,
+    WRITE_COLLECTIONS,
     SettingsDocument,
     load_settings,
 )
@@ -246,10 +247,32 @@ def _owners(code: str) -> tuple[str, ...]:
     return tuple(spec.name for spec in MODULES if tools & set(spec.exposure))
 
 
-def _sources_note(code: str, availability: Mapping[str, str]) -> str:
-    """`(omron: reachable; records: unreachable)`, for a category with a source."""
-    labels = "; ".join(f"{name}: {availability.get(name, UNKNOWN)}" for name in _owners(code))
-    return f" ({labels})" if labels else ""
+def _provided(code: str, availability: Mapping[str, str]) -> bool:
+    """Whether a source that can fill `code` is not skipped right now.
+
+    A skipped source reads "not configured" for either reason it will not run — no token,
+    or the switch off — while an unreachable one is configured and fills its categories
+    again once it answers. A category whose owner this build cannot name is left alone
+    rather than switched off on a guess, and so is one read before `get_status` answered.
+    """
+    owners = _owners(code)
+    return not owners or any(availability.get(name) != NOT_CONFIGURED for name in owners)
+
+
+def _enabled(document: SettingsDocument) -> set[str]:
+    """The sources the document switches on; an absent entry counts as on."""
+    return {
+        name
+        for name in SOURCE_FIELDS
+        if (entry := document.sources.get(name)) is None or entry.enabled
+    }
+
+
+def _choices(code: str, defaults: Sequence[str], document: SettingsDocument) -> list[str]:
+    """The sources a metric can rank, best first: a switched-off source is not one of them."""
+    enabled = _enabled(document)
+    stored = document.priority.get(code) or ()
+    return [name for name in dict.fromkeys([*defaults, *stored]) if name in enabled]
 
 
 def sources_form(
@@ -300,14 +323,26 @@ def _categories(document: SettingsDocument, availability: Mapping[str, str]) -> 
             '<div class="checks">'
         )
         for code in codes:
-            checked = "" if code in document.categories.disabled else " checked"
-            note = _sources_note(code, availability)
-            shown = f'<small class="hint">{html.escape(note)}</small>' if note else ""
+            off = code in document.categories.disabled
+            checked = "" if off else " checked"
             ident = f"category-{code}"
+            label = f"<span>{html.escape(code)}</span></label>"
+            if _provided(code, availability):
+                parts.append(
+                    f'<label class="check" for="{ident}">'
+                    f'<input id="{ident}" type="checkbox" name="category" value="{code}"{checked}>'
+                    f"{label}"
+                )
+                continue
+            # Shown clear, because nothing fills it now, and a browser omits a disabled
+            # box: a hidden one carries the state the row holds, so the category comes
+            # back ticked with its source instead of being switched off by a save.
+            parts.append("" if off else f'<input type="hidden" name="category" value="{code}">')
             parts.append(
                 f'<label class="check" for="{ident}">'
-                f'<input id="{ident}" type="checkbox" name="category" value="{code}"{checked}>'
-                f"<span>{html.escape(code)}{shown}</span></label>"
+                f'<input id="{ident}" type="checkbox" name="category" value="{code}"'
+                ' disabled title="No source that fills this is available">'
+                f"{label}"
             )
         parts.append("</div></fieldset>")
     parts.append("</section>")
@@ -315,6 +350,12 @@ def _categories(document: SettingsDocument, availability: Mapping[str, str]) -> 
 
 
 def _priority(document: SettingsDocument) -> str:
+    """One rank per source that can win a day, best first, with no empty rank to post.
+
+    A switched-off source is not a choice, so a metric it alone fills leaves the page
+    rather than offering a rank nothing can take. Every select holds a source, so the
+    browser posts a full order and `settings_from_form` is what refuses a short one.
+    """
     parts: list[str] = [
         '<section class="group" aria-labelledby="priority-h">'
         '<h2 id="priority-h">Priority</h2>'
@@ -322,24 +363,46 @@ def _priority(document: SettingsDocument) -> str:
         "(applied live to body_weight).</p>"
     ]
     for code, defaults in priority.ORDER.items():
-        order = list(document.priority.get(code) or defaults)
-        choices = list(dict.fromkeys([*defaults, *order]))
+        choices = _choices(code, defaults, document)
+        if not choices:
+            continue
+        stored = [name for name in document.priority.get(code) or () if name in choices]
+        ranked = stored + [name for name in choices if name not in stored]
         parts.append(f'<div class="priority"><p class="metric-name">{html.escape(code)}</p>')
         parts.append('<div class="ranks">')
-        for rank in range(1, len(choices) + 1):
-            chosen = order[rank - 1] if rank <= len(order) else ""
+        for rank, chosen in enumerate(ranked, start=1):
             ident = f"priority-{code}-{rank}"
-            options = ['<option value=""></option>']
-            for source in choices:
-                mark = " selected" if source == chosen else ""
-                options.append(f'<option value="{source}"{mark}>{source}</option>')
+            options = "".join(
+                f'<option value="{source}"{" selected" if source == chosen else ""}>'
+                f"{source}</option>"
+                for source in choices
+            )
             parts.append(
                 f'<label for="{ident}">{rank}</label>'
-                f'<select id="{ident}" name="priority.{code}.{rank}">'
-                f"{''.join(options)}</select>"
+                f'<select id="{ident}" name="priority.{code}.{rank}">{options}</select>'
             )
         parts.append("</div></div>")
     parts.append("</section>")
+    return "".join(parts)
+
+
+def _writes(document: SettingsDocument) -> str:
+    """The collections the write tool may fill: a ticked box is one, and none is off."""
+    chosen = set(document.writes.collections)
+    parts: list[str] = [
+        '<section class="card" aria-labelledby="writes-h">'
+        '<h2 id="writes-h">Allowed writes</h2>'
+        '<div class="checks" role="group" aria-labelledby="writes-h">',
+    ]
+    for name in WRITE_COLLECTIONS:
+        ident = f"writes-{name}"
+        checked = " checked" if name in chosen else ""
+        parts.append(
+            f'<label class="check" for="{ident}">'
+            f'<input id="{ident}" type="checkbox" name="writes.collection" value="{name}"{checked}>'
+            f"<span>{html.escape(name)}</span></label>"
+        )
+    parts.append("</div></section>")
     return "".join(parts)
 
 
@@ -360,12 +423,7 @@ def settings_form(
         "Saving applies the change to the running server.</p></div>",
         _categories(document, availability),
         _priority(document),
-        '<section class="card" aria-labelledby="writes-h"><h2 id="writes-h">Writes</h2>'
-        '<p class="lede">'
-        + ("Enabled" if document.writes.enabled else "Off")
-        + " ("
-        + html.escape(", ".join(document.writes.collections))
-        + "). Edited in the admin.</p></section>"
+        _writes(document),
         '<div class="actions"><button class="primary" type="submit">Save changes</button>'
         '<span class="hint">Applies on save.</span></div></form>',
     ]
@@ -496,25 +554,43 @@ def sources_from_form(form: Any, current: SettingsDocument) -> SettingsDocument:
     return SettingsDocument.model_validate(raw)
 
 
+def _checked_order(code: str, chosen: list[str], choices: list[str]) -> list[str]:
+    """A metric's ranks as posted, refused unless every source takes exactly one of them."""
+    blank = [str(rank) for rank, name in enumerate(chosen, start=1) if not name]
+    if blank:
+        raise ValueError(f"{code} needs a source at every rank; unset: {', '.join(blank)}")
+    unknown = [name for name in chosen if name not in choices]
+    if unknown:
+        raise ValueError(f"{code} ranks {', '.join(unknown)}, which no enabled source fills")
+    twice = [name for name in dict.fromkeys(chosen) if chosen.count(name) > 1]
+    if twice:
+        raise ValueError(f"{code} ranks {', '.join(twice)} twice; each source takes one rank")
+    return chosen
+
+
 def settings_from_form(form: Any, current: SettingsDocument) -> SettingsDocument:
-    """The settings page's document: the sources block is carried over unchanged."""
+    """The settings page's document: the sources block is carried over unchanged.
+
+    Every metric a source can win is ranked in full: a rank left empty, a source ranked
+    twice or one the document switches off is refused, so a save cannot leave a day
+    without its order and the stored block never names a source that will not run. The
+    writes block is the page's too, so a collection the box did not tick is dropped here
+    and the document validator is what names an unknown one.
+    """
     raw = current.model_dump(mode="json")
     raw["categories"] = {
         "disabled": [code for code in priority.CODES if code not in form.getlist("category")]
     }
-    enabled = {
-        name
-        for name in SOURCE_FIELDS
-        if (entry := current.sources.get(name)) is None or entry.enabled
-    }
     chosen_order: dict[str, list[str]] = {}
     for code, defaults in priority.ORDER.items():
-        slots = max(len(defaults), len(current.priority.get(code) or ()))
-        chosen = (_text(form.get(f"priority.{code}.{rank}")) for rank in range(1, slots + 1))
-        kept = _only_enabled(dict.fromkeys(name for name in chosen if name), enabled)
-        if kept:
-            chosen_order[code] = kept
+        choices = _choices(code, defaults, current)
+        if not choices:
+            continue
+        chosen = [_text(form.get(f"priority.{code}.{rank}")) for rank in range(1, len(choices) + 1)]
+        chosen_order[code] = _checked_order(code, chosen, choices)
     raw["priority"] = chosen_order
+    ticked = form.getlist("writes.collection")
+    raw["writes"] = {"collections": [name for name in WRITE_COLLECTIONS if name in ticked]}
     return SettingsDocument.model_validate(raw)
 
 

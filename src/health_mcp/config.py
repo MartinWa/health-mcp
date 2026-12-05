@@ -71,7 +71,7 @@ SECRET_KEY_PLACEHOLDERS = frozenset(
     }
 )
 
-# health-info's writable collections, and the subset a save enables by default.
+# health-info's writable collections. A document that lists one of them may write it.
 WRITE_COLLECTIONS: tuple[str, ...] = (
     "goals",
     "programs",
@@ -85,14 +85,6 @@ WRITE_COLLECTIONS: tuple[str, ...] = (
     "notes",
     "appointments",
     "memory",
-)
-DEFAULT_WRITE_COLLECTIONS: tuple[str, ...] = (
-    "memory",
-    "measurements",
-    "checkins",
-    "symptoms",
-    "doses",
-    "events",
 )
 
 # The Settings field per key, so a document's `sources.omron.url` lands in `omron_api_url`
@@ -318,10 +310,25 @@ class CategoriesBlock(BaseModel):
 
 
 class WritesBlock(BaseModel):
+    """The collections the write tool may fill: the list is the switch, so none means off."""
+
     model_config = ConfigDict(extra="forbid")
 
-    enabled: bool = False
-    collections: list[str] = Field(default_factory=lambda: list(DEFAULT_WRITE_COLLECTIONS))
+    collections: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _retired_enabled(cls, data: Any) -> Any:
+        """`enabled` was the master switch; a document that had it off allowed no collection.
+
+        Dropped rather than honoured, because two ways to say "off" can disagree: an install
+        that switched writes off must not start writing because a list sits beside it. A
+        document that had it on keeps the list it was writing.
+        """
+        if not isinstance(data, dict) or "enabled" not in data:
+            return data
+        kept = {key: value for key, value in data.items() if key != "enabled"}
+        return kept if data["enabled"] else {**kept, "collections": []}
 
     @field_validator("collections")
     @classmethod
@@ -551,11 +558,10 @@ class Settings(BaseSettings):
         return tuple(self._document.priority.get(code) or priority.ORDER.get(code) or ())
 
     def writes_enabled(self) -> bool:
-        return self._document.writes.enabled
+        return bool(self._document.writes.collections)
 
     def write_collections(self) -> tuple[str, ...]:
-        # memory is the write boundary the tool exists for, so it is never switched off.
-        return tuple(dict.fromkeys((*self._document.writes.collections, "memory")))
+        return tuple(self._document.writes.collections)
 
     def bearer_digests(self) -> dict[str, str]:
         """Map consumer name -> sha256(token) hex. Empty means fail closed in HTTP mode."""
