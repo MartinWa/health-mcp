@@ -336,12 +336,13 @@ def _categories(document: SettingsDocument, availability: Mapping[str, str]) -> 
                 continue
             # Shown clear, because nothing fills it now, and a browser omits a disabled
             # box: a hidden one carries the state the row holds, so the category comes
-            # back ticked with its source instead of being switched off by a save.
+            # back ticked with its source instead of being switched off by a save. The
+            # reason sits on the label, because a disabled control takes no tooltip.
             parts.append("" if off else f'<input type="hidden" name="category" value="{code}">')
             parts.append(
-                f'<label class="check" for="{ident}">'
-                f'<input id="{ident}" type="checkbox" name="category" value="{code}"'
-                ' disabled title="No source that fills this is available">'
+                f'<label class="check" for="{ident}" '
+                'title="No source that fills this is available">'
+                f'<input id="{ident}" type="checkbox" name="category" value="{code}" disabled>'
                 f"{label}"
             )
         parts.append("</div></fieldset>")

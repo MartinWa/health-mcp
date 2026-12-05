@@ -230,7 +230,7 @@ def test_an_absent_row_renders_every_category_and_the_writes_block(tmp_path, mon
     assert "checked" in category_box(response.text, "lifting")
     assert "disabled" in category_box(response.text, "body_weight")
     assert "checked" not in category_box(response.text, "body_weight")
-    assert "No source that fills this is available" in category_box(response.text, "labs")
+    assert 'for="category-labs" title="No source that fills this is available"' in (response.text)
     assert "Allowed writes" in response.text
     for name in WRITE_COLLECTIONS:
         box = response.text.split(f'id="writes-{name}"', 1)[1].split(">", 1)[0]
@@ -1139,6 +1139,9 @@ def test_the_login_and_settings_pages_are_plain_html(tmp_path, monkeypatch, path
     headers = {} if path == LOGIN_PATH else session_headers()
     response = request(app, "GET", path, headers=headers)
     assert response.headers["content-type"].startswith("text/html")
+    # A tag that ends twice leaves a stray ">" as text at the top of the body.
+    assert '%3C/svg%3E">\n' in response.text
+    assert '%3C/svg%3E">>' not in response.text
 
 
 def test_the_root_sends_an_anonymous_visitor_to_the_login_page(tmp_path, monkeypatch):
@@ -1231,7 +1234,7 @@ def test_save_renders_post_reload_availability(tmp_path, monkeypatch):
     # The settings page greys the categories omron filled instead of naming them.
     page = request(app, "GET", SETTINGS_PATH, headers=session_headers()).text
     assert "disabled" in category_box(page, "body_weight")
-    assert "No source that fills this is available" in category_box(page, "body_weight")
+    assert 'for="category-body_weight" title="No source that fills this is available"' in (page)
 
 
 def test_priority_dropdowns_only_offer_sources_for_that_metric(tmp_path, monkeypatch):

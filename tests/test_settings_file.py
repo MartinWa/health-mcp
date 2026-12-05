@@ -72,6 +72,20 @@ def test_a_retired_writes_switch_on_keeps_the_collections_it_allowed():
     assert document.writes.collections == ["notes"]
 
 
+def test_a_retired_writes_switch_on_with_no_list_keeps_the_old_defaults():
+    """`{"enabled": true}` alone used to mean the six boxes that build offered."""
+    document = SettingsDocument.model_validate({"writes": {"enabled": True}})
+
+    assert document.writes.collections == [
+        "memory",
+        "measurements",
+        "checkins",
+        "symptoms",
+        "doses",
+        "events",
+    ]
+
+
 def test_a_missing_row_serves_the_default_priority_orders():
     """The old file carried all three orders explicitly: an absent row serves the same."""
     document = read_settings()

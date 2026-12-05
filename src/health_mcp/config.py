@@ -86,6 +86,16 @@ WRITE_COLLECTIONS: tuple[str, ...] = (
     "appointments",
     "memory",
 )
+# What a document that said `enabled: true` and listed nothing allowed, back when the
+# switch was a switch: the set that build defaulted to. Read only by the migration below.
+LEGACY_WRITE_COLLECTIONS: tuple[str, ...] = (
+    "memory",
+    "measurements",
+    "checkins",
+    "symptoms",
+    "doses",
+    "events",
+)
 
 # The Settings field per key, so a document's `sources.omron.url` lands in `omron_api_url`
 # and every consumer keeps its signature. The `token` entries describe what a
@@ -323,12 +333,17 @@ class WritesBlock(BaseModel):
 
         Dropped rather than honoured, because two ways to say "off" can disagree: an install
         that switched writes off must not start writing because a list sits beside it. A
-        document that had it on keeps the list it was writing.
+        document that had it on keeps the list it was writing, or the defaults that build
+        supplied when it named none.
         """
         if not isinstance(data, dict) or "enabled" not in data:
             return data
         kept = {key: value for key, value in data.items() if key != "enabled"}
-        return kept if data["enabled"] else {**kept, "collections": []}
+        if not data["enabled"]:
+            return {**kept, "collections": []}
+        if "collections" in kept:
+            return kept
+        return {**kept, "collections": list(LEGACY_WRITE_COLLECTIONS)}
 
     @field_validator("collections")
     @classmethod

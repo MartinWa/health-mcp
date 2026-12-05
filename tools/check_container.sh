@@ -160,6 +160,35 @@ def csrf_field(page):
     return match.group(1).decode()
 
 
+def settings_fields(page):
+    """Every field the settings page would post: its ticked boxes and each select's choice.
+
+    Read out of the rendered page rather than written out here, so a form the page cannot
+    re-post — a rank with no source, a box with no name — fails this gate instead of
+    passing it. The page refuses a save that leaves a rank empty, and a hand-written body
+    would be exactly that.
+    """
+    fields = [("csrfmiddlewaretoken", csrf_field(page))]
+
+    for tag in re.findall(rb"<input[^>]*>", page):
+        name = re.search(rb'name="([^"]+)"', tag)
+        value = re.search(rb'value="([^"]*)"', tag)
+        wanted = (b"category", b"writes.collection")
+        if name is None or value is None or name.group(1) not in wanted:
+            continue
+        if b'type="hidden"' in tag or b"checked" in tag:
+            fields.append((name.group(1).decode(), value.group(1).decode()))
+
+    for name, body in re.findall(rb'<select[^>]*name="([^"]+)"[^>]*>(.*?)</select>', page, re.S):
+        chosen = re.search(rb'value="([^"]+)" selected', body)
+        if chosen is None:
+            print(f"FAIL: {name.decode()} holds no source", file=sys.stderr)
+            sys.exit(1)
+        fields.append((name.decode(), chosen.group(1).decode()))
+
+    return fields
+
+
 origin = "http://127.0.0.1:8000"
 opener = urllib.request.build_opener(
     urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())
@@ -188,17 +217,7 @@ if b"/accounts/logout/" not in page:
     print("FAIL: the cookie session did not reach the settings page", file=sys.stderr)
     sys.exit(1)
 
-save_fields = [("category", code) for code in (
-    "blood_pressure",
-    "body_fat_pct",
-    "body_weight",
-    "diastolic_bp",
-    "pulse",
-    "systolic_bp",
-    "waist_cm",
-    "workout_sessions",
-)]
-save_fields += [("csrfmiddlewaretoken", csrf_field(page))]
+save_fields = settings_fields(page)
 save = urllib.request.Request(
     f"{origin}/settings",
     data=urllib.parse.urlencode(save_fields).encode(),
