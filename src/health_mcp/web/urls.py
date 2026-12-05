@@ -1,4 +1,4 @@
-"""One URL table: Django's auth views, the two health-mcp pages, and the admin."""
+"""One URL table: Django's auth views, the three health-mcp pages, and the admin."""
 
 from __future__ import annotations
 
@@ -28,6 +28,7 @@ urlpatterns = [
     ),
     path("accounts/logout/", LogoutView.as_view(), name="logout"),
     path("settings", views.settings_page),
+    path("sources", views.sources_page),
     path("tokens", views.tokens_page),
     path("admin/", admin.site.urls),
 ]

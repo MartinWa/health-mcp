@@ -79,7 +79,7 @@ class SiblingClient:
     """Client for one sibling app. Owns its connection, never its cache.
 
     A `registry_version` change is noticed across restarts because the last seen value
-    is persisted beside the settings file, not in the cache the sweep empties.
+    is persisted in the data directory beside the database, not in the cache the sweep empties.
     """
 
     def __init__(

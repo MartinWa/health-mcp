@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 
 import pytest
-from helpers import FakeSource, all_settings, write_file
+from helpers import FakeSource, all_settings, write_settings
 
 from health_mcp import analysis, priority
 from health_mcp.config import load_settings
 from health_mcp.server import create_server
+
+pytestmark = pytest.mark.django_db
 
 
 def test_every_spelling_resolves_to_its_registry_code():
@@ -133,6 +135,29 @@ def test_the_answer_map_covers_the_keys_the_panels_really_use():
     assert {"avg_resting_hr", "resting_heart_rate_bpm"} <= set(priority.ANSWER_KEYS["pulse"])
 
 
+def test_a_series_is_dropped_by_the_type_name_it_is_answered_under():
+    payload = {
+        "by_type": {
+            "heart_rate": {"count": 3},
+            "steps": {"count": 3},
+            "active_energy": {"count": 3},
+            "distance": {"count": 3},
+            "heart_rate_variability_rmssd": {"count": 3},
+        }
+    }
+    activity = priority.apply_disabled(payload, ["activity"])["by_type"]
+    assert set(activity) == {"heart_rate", "heart_rate_variability_rmssd"}
+    recovery = priority.apply_disabled(payload, ["recovery"])["by_type"]
+    assert set(recovery) == {"heart_rate", "steps", "active_energy", "distance"}
+
+
+def test_a_lifted_distance_survives_where_the_walked_distance_does_not():
+    payload = {"by_type": {"distance": {"count": 3}}, "records": [{"distance": 500.0}]}
+    dropped = priority.apply_disabled(payload, ["activity"])
+    assert "distance" not in dropped["by_type"]
+    assert dropped["records"] == [{"distance": 500.0}]
+
+
 def test_nothing_is_dropped_when_nothing_is_disabled():
     payload = {"weight": {"start_kg": 80.0}}
     assert priority.apply_disabled(payload, []) == payload
@@ -249,9 +274,10 @@ def _metric_names() -> set[str]:
     return {name.casefold() for name in names}
 
 
-def _settings(tmp_path, monkeypatch, disabled_metrics: list[str]):
+def _settings(tmp_path, monkeypatch, disabled: list[str]):
     monkeypatch.chdir(tmp_path)
-    return load_settings(write_file(tmp_path, {"metrics": {"disabled": disabled_metrics}}))
+    write_settings({"categories": {"disabled": disabled}})
+    return load_settings()
 
 
 def _stub_server(settings):
@@ -380,8 +406,101 @@ def test_real_omron_tools_drop_disabled_metrics_and_bp_categories(tmp_path, monk
     assert "bmi" in answers["get_body_composition"]["metrics"]
 
     # Disabling only systolic_bp drops systolic and AHA systolic categories.
-    settings._file.metrics.disabled = ["systolic_bp"]
+    settings._document.categories.disabled = ["systolic_bp"]
     bp = _answers(mcp)["get_blood_pressure"]
     assert "systolic" not in bp
     assert "categories" not in bp
     assert "diastolic" in bp
+
+
+def test_every_category_sits_in_exactly_one_group():
+    grouped = [code for _heading, codes in priority.GROUPS for code in codes]
+
+    assert sorted(grouped) == sorted(priority.CODES)
+
+
+def test_a_switched_off_category_refuses_the_tools_that_are_only_it():
+    for tool, code in priority.TOOL_CATEGORY.items():
+        refusal = priority.disabled_tool_error(tool, [code])
+        assert refusal is not None and code in refusal["error"]
+        assert priority.disabled_tool_error(tool, []) is None
+
+
+def test_a_switched_off_category_leaves_the_composites_that_carry_it(tmp_path, monkeypatch):
+    answers = _answers(_stub_server(_settings(tmp_path, monkeypatch, ["sleep"])))
+
+    assert "sleep" not in answers["get_overview"]
+    assert "activity" in answers["get_overview"]
+    assert "sleep_hours" not in answers["get_daily_checkin"]
+
+
+# -- structure is never an answer key --------------------------------------------------
+
+
+def test_no_category_lists_a_structural_name_as_an_answer_key():
+    for code, keys in priority.ANSWER_KEYS.items():
+        shared = sorted(set(keys) & priority.STRUCTURAL_KEYS)
+        assert not shared, f"{code} lists payload structure as an answer: {shared}"
+
+
+def test_disabling_a_category_keeps_the_structure_of_answers_that_survive():
+    workouts = {
+        "count": 3,
+        "returned": 1,
+        "offset": 0,
+        "has_more": False,
+        "weeks": [{"week_start": "2026-01-05", "count": 2, "minutes": 90.0}],
+    }
+    body = {"as_of": "2026-01-31", "weight": {"start_kg": 80.0}}
+    status = {
+        "sources": {"strong": {"ok": True}, "records": {"ok": True}},
+        "skipped": {"omron": "no omron token stored"},
+        "year": 2026,
+        "pace": [{"year": 2026}],
+        "totals_by_year": [{"year": 2026}],
+        "groups": [{"label": "legs"}],
+        "flag": "in_range",
+        "suggestions": ["add a rest day"],
+        "next_offset": 50,
+        "limit": 50,
+    }
+
+    assert priority.apply_disabled(workouts, ["lifting"]) == workouts
+    assert priority.apply_disabled(body, ["lifting"]) == body
+    assert priority.apply_disabled(status, ["medicine", "lifting"]) == status
+
+
+def test_disabling_lifting_still_drops_the_lifting_answers_beside_that_structure():
+    body = {"as_of": "2026-01-31", "lifting_volume_kg": 500.0, "weight": {"start_kg": 80.0}}
+    workouts = {"weeks": [], "workouts": 3}
+
+    assert priority.apply_disabled(body, ["lifting"]) == {
+        "as_of": "2026-01-31",
+        "weight": {"start_kg": 80.0},
+    }
+    assert priority.apply_disabled(workouts, ["workout_sessions"]) == {"weeks": []}
+
+
+def test_the_readiness_and_checkin_lifting_answers_are_filtered_too():
+    readiness = {
+        "averages": {"prior_day_volume_kg": 480.0, "recovery_score": 62},
+        "days": [{"prior_day_volume_kg": 500.0, "sleep_hours": 7.0}],
+    }
+    checkin = {"date": "2026-01-05", "workout_minutes": 45, "sleep_hours": 7.0}
+
+    assert priority.apply_disabled(readiness, ["lifting"]) == {
+        "averages": {"recovery_score": 62},
+        "days": [{"sleep_hours": 7.0}],
+    }
+    assert priority.apply_disabled(checkin, ["workout_sessions"]) == {
+        "date": "2026-01-05",
+        "sleep_hours": 7.0,
+    }
+
+
+def test_the_correlation_is_refused_with_either_side_switched_off():
+    for code in ("sleep", "lifting"):
+        refusal = priority.disabled_tool_error("get_sleep_training_correlation", [code])
+        assert refusal is not None
+        assert code in refusal["error"]
+    assert priority.disabled_tool_error("get_sleep_training_correlation", ["medicine"]) is None

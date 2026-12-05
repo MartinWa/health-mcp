@@ -1,242 +1,519 @@
-"""The settings file: round trip, precedence over it, and refusal by name."""
+"""The settings row: round trip, the one-time import of the old file, and refusal by name."""
 
 from __future__ import annotations
 
 import json
-import os
-import stat
+import logging
 
 import pytest
-from helpers import write_file
+from django.db import DatabaseError, IntegrityError, transaction
+from helpers import write_settings
 
+from health_mcp import priority
 from health_mcp.config import (
     FILE_VERSION,
     Settings,
-    SettingsFile,
-    environment_owned,
+    SettingsDocument,
     load_settings,
-    read_settings_file,
-    save_settings_file,
-    settings_path,
+    read_settings,
+    save_settings,
 )
+from health_mcp.sources import UNREADABLE_SKIP_REASON, plan_sources
+from health_mcp.web.models import SettingsRow
+from health_mcp.web.source_config import get_source_config, set_source_config
+
+pytestmark = pytest.mark.django_db
 
 
-def test_a_document_round_trips_through_the_file(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    document = SettingsFile.model_validate(
+def test_a_document_round_trips_through_the_row():
+    document = SettingsDocument.model_validate(
         {
-            "sources": {
-                "omron": {
-                    "url": "https://omron.example.com",
-                    "token": "synthetic-token",
-                    "cache_ttl_hours": 12,
-                }
-            },
+            "sources": {"omron": {"url": "https://omron.example.com"}},
             "metrics": {"disabled": ["waist"]},
             "priority": {"weight": ["openwearables", "omron"]},
             "writes": {"enabled": True, "collections": ["memory", "measurements"]},
         }
     )
-    path = save_settings_file(document, tmp_path / "settings.json")
 
-    assert read_settings_file(path) == document
-    settings = load_settings(path)
+    save_settings(document)
+
+    assert read_settings() == document
+    settings = load_settings()
     assert settings.omron_api_url == "https://omron.example.com"
-    assert settings.omron_api_token.get_secret_value() == "synthetic-token"
-    assert settings.omron_cache_ttl_hours == 12
-    assert settings.disabled_metrics() == ["waist_cm"]
+    assert settings.disabled_categories() == ["waist_cm"]
     assert settings.priority_order("body_weight") == ("openwearables", "omron")
     assert settings.writes_enabled() is True
     assert settings.write_collections() == ("memory", "measurements")
 
 
-def test_the_file_is_readable_by_its_owner_only_on_posix(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    path = save_settings_file(SettingsFile(), tmp_path / "settings.json")
-    if os.name != "posix":
-        pytest.skip("Windows chmod is close to a no-op, so the mode reads 0o666 there")
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+def test_a_missing_row_is_the_default_document():
+    assert read_settings() == SettingsDocument()
 
 
-def test_a_save_replaces_the_file_and_leaves_no_temporary_behind(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    path = tmp_path / "settings.json"
-    save_settings_file(SettingsFile.model_validate({"version": 1}), path)
-    save_settings_file(
-        SettingsFile.model_validate({"sources": {"omron": {"url": "https://omron.example.com"}}}),
-        path,
-    )
-    written = json.loads(path.read_text(encoding="utf-8"))
-    assert written["sources"]["omron"]["url"] == "https://omron.example.com"
-    assert list(tmp_path.glob(".settings-*")) == []
+def test_a_missing_row_serves_the_default_priority_orders():
+    """The old file carried all three orders explicitly: an absent row serves the same."""
+    document = read_settings()
+
+    assert document.priority == {code: list(order) for code, order in priority.ORDER.items()}
+    settings = load_settings()
+    for code, order in priority.ORDER.items():
+        assert settings.priority_order(code) == order
 
 
-def test_a_missing_file_is_an_empty_document(tmp_path):
-    assert read_settings_file(tmp_path / "absent.json") == SettingsFile()
+def test_a_document_that_switches_a_source_off_never_defaults_to_it():
+    """Defaults naming a source the same document disables would be refused by the validator."""
+    document = SettingsDocument.model_validate({"sources": {"omron": {"enabled": False}}})
+
+    assert document.priority["body_weight"] == ["openwearables", "records"]
+    assert all("omron" not in order for order in document.priority.values())
 
 
-def test_the_environment_beats_the_file_field_by_field(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("OMRON_API_URL", "https://env.example.com")
-    document = write_file(
-        tmp_path,
-        {
-            "sources": {
-                "omron": {"url": "https://file.example.com", "token": "file-token"},
-            }
-        },
+def test_a_save_replaces_the_row_and_the_table_holds_one_document():
+    save_settings(SettingsDocument.model_validate({"version": 1}))
+    save_settings(
+        SettingsDocument.model_validate(
+            {"sources": {"omron": {"url": "https://omron.example.com"}}}
+        )
     )
 
-    settings = load_settings(document)
-
-    assert settings.omron_api_url == "https://env.example.com"
-    assert settings.omron_api_token.get_secret_value() == "file-token"
-    assert environment_owned("omron_api_url") is True
-    assert environment_owned("omron_api_token") is False
+    assert SettingsRow.objects.count() == 1
+    assert read_settings().sources["omron"].url == "https://omron.example.com"
 
 
-def test_a_blank_environment_variable_falls_through_to_the_file(tmp_path, monkeypatch):
+def test_the_table_cannot_hold_a_second_document():
+    SettingsRow.objects.create(document={"version": 1})
+
+    with pytest.raises(IntegrityError), transaction.atomic():
+        SettingsRow.objects.create(document={"version": 1, "writes": {"enabled": True}})
+
+    assert SettingsRow.objects.count() == 1
+
+
+def test_a_document_that_still_says_metrics_is_read_and_stored_as_categories():
+    document = SettingsDocument.model_validate({"version": 1, "metrics": {"disabled": ["weight"]}})
+    assert document.categories.disabled == ["body_weight"]
+
+    save_settings(document)
+
+    stored = SettingsRow.objects.get(pk=1).document
+    assert stored["categories"] == {"disabled": ["body_weight"]}
+    assert "metrics" not in stored
+
+
+def test_a_source_field_comes_from_the_document_and_never_the_environment(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("OMRON_API_URL", "   ")
-    document = write_file(tmp_path, {"sources": {"omron": {"url": "https://file.example.com"}}})
+    monkeypatch.setenv("OMRON_API_URL", "https://from-environment.example.com")
+    write_settings({"sources": {"omron": {"url": "https://document.example.com"}}})
 
-    assert load_settings(document).omron_api_url == "https://file.example.com"
+    assert load_settings().omron_api_url == "https://document.example.com"
 
 
-def test_a_secret_file_beats_the_document(tmp_path, monkeypatch):
+def test_no_environment_variable_reaches_any_source_field(tmp_path, monkeypatch):
+    """The settings page is the only place a source is configured."""
     monkeypatch.chdir(tmp_path)
-    token_file = tmp_path / "omron-token"
-    token_file.write_text("synthetic-from-file\n", encoding="utf-8")
-    monkeypatch.setenv("OMRON_API_TOKEN_FILE", str(token_file))
-    document = write_file(
-        tmp_path,
-        {"sources": {"omron": {"url": "https://omron.example.com", "token": "inline"}}},
-    )
+    for name in (
+        "OMRON_API_URL",
+        "OMRON_API_TOKEN",
+        "STRONG_API_URL",
+        "STRONG_API_TOKEN",
+        "OW_API_KEY",
+        "OW_USER_ID",
+        "OW_BASE_URL",
+        "RECORDS_API_URL",
+        "RECORDS_API_TOKEN",
+    ):
+        monkeypatch.setenv(name, "https://from-environment.example.com")
+    monkeypatch.setenv("OMRON_CACHE_TTL_HOURS", "99")
+    monkeypatch.setenv("STRONG_CACHE_TTL_HOURS", "99")
 
-    settings = load_settings(document)
+    settings = load_settings()
 
-    assert settings.omron_api_token.get_secret_value() == "synthetic-from-file"
-    assert environment_owned("omron_api_token") is True
+    assert settings.omron_api_url is None
+    assert settings.omron_api_token is None
+    assert settings.strong_api_url is None
+    assert settings.strong_api_token is None
+    assert not hasattr(settings, "omron_cache_ttl_hours")
+    assert not hasattr(settings, "strong_cache_ttl_hours")
+    assert not hasattr(settings, "cache_ttl_hours")
+    assert settings.ow_api_key is None
+    assert settings.ow_user_id is None
+    assert settings.ow_base_url is None
+    assert settings.records_api_url is None
+    assert settings.records_api_token is None
 
 
-def test_an_unknown_source_is_refused_by_name(tmp_path):
+def test_a_token_file_companion_is_not_read_for_a_source(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    secret = tmp_path / "omron-token"
+    secret.write_text("synthetic-token-from-file\n", encoding="utf-8")
+    monkeypatch.setenv("OMRON_API_TOKEN_FILE", str(secret))
+
+    assert load_settings().omron_api_token is None
+
+
+def test_an_unknown_source_is_refused_by_name():
     with pytest.raises(ValueError, match="hevy"):
-        SettingsFile.model_validate({"sources": {"hevy": {"url": "https://hevy.example.com"}}})
+        SettingsDocument.model_validate({"sources": {"hevy": {"url": "https://hevy.example.com"}}})
 
 
-def test_an_unknown_metric_is_refused_by_name(tmp_path):
+def test_an_unknown_metric_is_refused_by_name():
     with pytest.raises(ValueError, match="waistline"):
-        SettingsFile.model_validate({"metrics": {"disabled": ["waistline"]}})
+        SettingsDocument.model_validate({"categories": {"disabled": ["waistline"]}})
 
 
-def test_an_unknown_collection_is_refused_by_name(tmp_path):
+def test_an_unknown_collection_is_refused_by_name():
     with pytest.raises(ValueError, match="bloods"):
-        SettingsFile.model_validate({"writes": {"collections": ["bloods"]}})
+        SettingsDocument.model_validate({"writes": {"collections": ["bloods"]}})
 
 
-def test_a_priority_list_naming_an_unknown_source_is_refused(tmp_path):
+def test_a_priority_list_naming_an_unknown_source_is_refused():
     with pytest.raises(ValueError, match="hevy"):
-        SettingsFile.model_validate({"priority": {"weight": ["hevy"]}})
+        SettingsDocument.model_validate({"priority": {"weight": ["hevy"]}})
 
 
-def test_a_priority_list_naming_a_disabled_source_is_refused(tmp_path):
+def test_a_priority_list_naming_a_disabled_source_is_refused():
     with pytest.raises(ValueError, match="omron"):
-        SettingsFile.model_validate(
+        SettingsDocument.model_validate(
             {"sources": {"omron": {"enabled": False}}, "priority": {"weight": ["omron"]}}
         )
-
-
-def test_the_settings_path_comes_from_the_environment(tmp_path, monkeypatch):
-    monkeypatch.setenv("HEALTH_MCP_SETTINGS", str(tmp_path / "custom.json"))
-    assert settings_path() == tmp_path / "custom.json"
 
 
 def test_sources_is_no_longer_a_setting():
     assert "sources" not in Settings.model_fields
 
 
-def test_a_blank_environment_variable_for_a_number_is_unset(tmp_path, monkeypatch):
+def test_a_document_value_is_stripped_and_blank_is_unset(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("OMRON_CACHE_TTL_HOURS", "")
-    assert load_settings().omron_cache_ttl_hours == 24
+    write_settings({"sources": {"omron": {"url": "  https://omron.example.com  "}}})
 
-
-def test_an_environment_value_is_stripped(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("OMRON_API_URL", "  https://omron.example.com  ")
     assert load_settings().omron_api_url == "https://omron.example.com"
 
 
-def test_an_unknown_key_in_a_source_entry_is_refused_by_name(tmp_path):
-    with pytest.raises(ValueError, match="cache_ttl_hours"):
-        SettingsFile.model_validate(
-            {"sources": {"openwearables": {"url": "https://ow.test", "cache_ttl_hours": 4}}}
+def test_an_unknown_key_in_a_source_entry_is_refused_by_name():
+    with pytest.raises(ValueError, match="cache_ttl_minutes"):
+        SettingsDocument.model_validate(
+            {"sources": {"openwearables": {"url": "https://ow.test", "cache_ttl_minutes": 4}}}
         )
 
 
-def test_a_typo_in_a_top_level_key_is_refused_by_name(tmp_path):
-    with pytest.raises(ValueError, match="source"):
-        SettingsFile.model_validate({"source": {"omron": {"url": "https://omron.example.com"}}})
-
-
-def test_a_typo_inside_the_metrics_block_is_refused_by_name(tmp_path):
-    with pytest.raises(ValueError, match="disabeld"):
-        SettingsFile.model_validate({"metrics": {"disabeld": ["waist_cm"]}})
-
-
-def test_a_typo_inside_the_writes_block_is_refused_by_name(tmp_path):
-    with pytest.raises(ValueError, match="enabeld"):
-        SettingsFile.model_validate({"writes": {"enabeld": True}})
-
-
-def test_a_version_this_build_does_not_write_is_refused_naming_both(tmp_path):
-    with pytest.raises(ValueError, match=f"version 99; this build writes version {FILE_VERSION}"):
-        SettingsFile.model_validate({"version": 99})
-
-
-def test_a_whitespace_value_in_the_file_is_unset(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    document = write_file(
-        tmp_path,
-        {"sources": {"omron": {"url": "  https://omron.example.com  ", "token": "   "}}},
+def test_a_document_still_carrying_a_cache_ttl_loads_with_the_key_dropped():
+    """A row written by an older build holds it under omron, strong and records."""
+    document = SettingsDocument.model_validate(
+        {
+            "version": 1,
+            "sources": {
+                "omron": {"url": "https://omron.example.com", "cache_ttl_hours": None},
+                "openwearables": {"url": "https://ow.test", "user_id": "synthetic-user"},
+                "strong": {"url": "https://strong.test", "enabled": False, "cache_ttl_hours": 6},
+                "records": {"url": "https://records.test", "cache_ttl_hours": 1},
+            },
+            "priority": {"weight": ["openwearables", "omron"]},
+        }
     )
 
-    settings = load_settings(document)
+    stored = document.model_dump(mode="json")
 
-    assert settings.omron_api_token is None
-    assert settings.omron_api_url == "https://omron.example.com"
-
-
-def test_the_settings_path_itself_can_come_from_a_file(tmp_path, monkeypatch):
-    monkeypatch.delenv("HEALTH_MCP_SETTINGS", raising=False)
-    chosen = tmp_path / "elsewhere.json"
-    pointer = tmp_path / "settings-path"
-    pointer.write_text(f"{chosen}\n", encoding="utf-8")
-    monkeypatch.setenv("HEALTH_MCP_SETTINGS_FILE", str(pointer))
-
-    assert settings_path() == chosen
+    assert all("cache_ttl_hours" not in entry for entry in stored["sources"].values())
+    assert stored["sources"]["omron"]["url"] == "https://omron.example.com"
+    assert stored["sources"]["openwearables"]["user_id"] == "synthetic-user"
+    assert stored["sources"]["strong"]["enabled"] is False
+    assert stored["sources"]["strong"]["url"] == "https://strong.test"
+    assert stored["sources"]["records"]["url"] == "https://records.test"
+    assert stored["priority"]["body_weight"] == ["openwearables", "omron"]
 
 
-def test_a_secret_file_works_when_no_settings_file_exists(tmp_path, monkeypatch):
+def test_a_stored_row_still_carrying_a_cache_ttl_is_read_with_the_key_dropped():
+    """The owner's live row: the key under three sources, all null. It must not brick a boot."""
+    SettingsRow.objects.create(
+        document={
+            "version": 1,
+            "sources": {
+                "omron": {"url": None, "cache_ttl_hours": None, "enabled": True},
+                "strong": {"url": "https://strong.test", "cache_ttl_hours": None},
+                "records": {"cache_ttl_hours": None},
+            },
+            "categories": {"disabled": ["waist"]},
+        }
+    )
+
+    document = read_settings()
+
+    assert all(
+        "cache_ttl_hours" not in entry for entry in document.model_dump()["sources"].values()
+    )
+    assert document.sources["strong"].url == "https://strong.test"
+    assert document.categories.disabled == ["waist_cm"]
+    assert load_settings().omron_api_url is None
+
+
+def test_a_typo_in_a_top_level_key_is_refused_by_name():
+    with pytest.raises(ValueError, match="source"):
+        SettingsDocument.model_validate({"source": {"omron": {"url": "https://omron.example.com"}}})
+
+
+def test_a_typo_inside_the_metrics_block_is_refused_by_name():
+    with pytest.raises(ValueError, match="disabeld"):
+        SettingsDocument.model_validate({"metrics": {"disabeld": ["waist_cm"]}})
+
+
+def test_a_typo_inside_the_writes_block_is_refused_by_name():
+    with pytest.raises(ValueError, match="enabeld"):
+        SettingsDocument.model_validate({"writes": {"enabeld": True}})
+
+
+def test_a_version_this_build_does_not_write_is_refused_naming_both():
+    with pytest.raises(ValueError, match=f"version 99; this build writes version {FILE_VERSION}"):
+        SettingsDocument.model_validate({"version": 99})
+
+
+def test_a_whitespace_value_in_the_document_is_unset(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("OMRON_API_TOKEN", raising=False)
-    token_file = tmp_path / "omron-token"
-    token_file.write_text("synthetic-only-from-file\n", encoding="utf-8")
-    monkeypatch.setenv("OMRON_API_URL", "https://omron.example.com")
-    monkeypatch.setenv("OMRON_API_TOKEN_FILE", str(token_file))
+    write_settings({"sources": {"openwearables": {"url": "  https://ow.test  ", "user_id": "   "}}})
 
-    settings = load_settings(tmp_path / "absent.json")
+    settings = load_settings()
 
-    assert settings.omron_api_token is not None
-    assert settings.omron_api_token.get_secret_value() == "synthetic-only-from-file"
-
-
-def test_a_non_positive_cache_ttl_is_refused():
-    for bad in (0, -1):
-        with pytest.raises(ValueError):
-            SettingsFile.model_validate({"sources": {"omron": {"cache_ttl_hours": bad}}})
+    assert settings.ow_base_url == "https://ow.test"
+    assert settings.ow_user_id is None
+    assert settings.ow_api_key is None
 
 
 def test_duplicate_priority_entries_are_deduplicated():
-    document = SettingsFile.model_validate({"priority": {"weight": ["omron", "omron", "records"]}})
+    document = SettingsDocument.model_validate(
+        {"priority": {"weight": ["omron", "omron", "records"]}}
+    )
     assert document.priority["body_weight"] == ["omron", "records"]
+
+
+def test_an_unknown_category_is_refused_by_name():
+    with pytest.raises(ValueError, match="Unknown category"):
+        SettingsDocument.model_validate({"categories": {"disabled": ["sleepiness"]}})
+
+
+def test_the_document_alone_supplies_a_source_url_even_when_a_token_row_exists():
+    write_settings({"sources": {"omron": {"url": "https://omron.example.com"}}})
+    set_source_config("omron", token="synthetic-token")
+
+    settings = load_settings()
+
+    assert settings.omron_api_url == "https://omron.example.com"
+    assert settings.omron_api_token.get_secret_value() == "synthetic-token"
+
+
+@pytest.mark.parametrize("field", ["url", "owner_id", "user_id", "enabled"])
+def test_a_field_the_row_does_not_own_is_refused_rather_than_ignored(field):
+    """The url, the ids and the switch have one home: the document."""
+    with pytest.raises(ValueError, match=field):
+        set_source_config("omron", **{field: "synthetic" if field != "enabled" else False})
+    assert get_source_config("omron") is None
+
+
+def legacy_file(tmp_path, monkeypatch, document: object) -> object:
+    """An older version's `data/settings.json`, at the path the importer reads."""
+    path = tmp_path / "settings.json"
+    path.write_text(
+        document if isinstance(document, str) else json.dumps(document), encoding="utf-8"
+    )
+    monkeypatch.setenv("HEALTH_MCP_SETTINGS", str(path))
+    return path
+
+
+def test_the_old_file_is_imported_intact_and_then_deleted(tmp_path, monkeypatch):
+    """The priority orders, categories and writes block are the owner's: they must survive."""
+    path = legacy_file(
+        tmp_path,
+        monkeypatch,
+        {
+            "version": 1,
+            "sources": {"omron": {"url": "https://omron.example.com"}},
+            "categories": {"disabled": ["waist"]},
+            "priority": {"weight": ["omron", "openwearables"]},
+            "writes": {"enabled": True, "collections": ["memory", "measurements"]},
+        },
+    )
+
+    document = read_settings()
+
+    assert document.sources["omron"].url == "https://omron.example.com"
+    assert document.categories.disabled == ["waist_cm"]
+    assert document.priority["body_weight"] == ["omron", "openwearables"]
+    assert document.writes.enabled is True
+    assert read_settings() == document
+    assert not path.exists()
+
+
+def test_the_old_file_survives_a_row_that_cannot_be_written(tmp_path, monkeypatch):
+    """The file is deleted after the row is written, never before."""
+    path = legacy_file(tmp_path, monkeypatch, {"version": 1, "writes": {"enabled": True}})
+
+    def boom(document):
+        raise DatabaseError("database is locked")
+
+    monkeypatch.setattr("health_mcp.config.save_settings", boom)
+    with pytest.raises(DatabaseError):
+        read_settings()
+
+    assert path.exists()
+    assert SettingsRow.objects.count() == 0
+
+
+def test_the_import_runs_once_and_a_later_file_is_left_alone(tmp_path, monkeypatch):
+    path = legacy_file(tmp_path, monkeypatch, {"version": 1, "writes": {"enabled": True}})
+    imported = read_settings()
+
+    path.write_text(json.dumps({"version": 1, "writes": {"enabled": False}}), encoding="utf-8")
+
+    assert read_settings() == imported
+    assert path.exists()
+
+
+def test_the_default_legacy_path_is_the_data_directory(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("HEALTH_MCP_SETTINGS", raising=False)
+    legacy = tmp_path / "data" / "settings.json"
+    legacy.parent.mkdir()
+    legacy.write_text(json.dumps({"version": 1, "writes": {"enabled": True}}), encoding="utf-8")
+
+    assert read_settings().writes.enabled is True
+    assert not legacy.exists()
+
+
+def test_a_malformed_old_file_is_kept_and_the_defaults_are_served(tmp_path, monkeypatch, caplog):
+    path = legacy_file(tmp_path, monkeypatch, "{not json")
+
+    with caplog.at_level(logging.ERROR, logger="health_mcp.config"):
+        assert read_settings() == SettingsDocument()
+
+    assert path.exists()
+    assert SettingsRow.objects.count() == 0
+    assert "left in place" in caplog.text
+
+
+def test_the_import_logs_the_document_before_removing_the_file(tmp_path, monkeypatch, caplog):
+    """A file this removes must stay rebuildable from the log."""
+    path = legacy_file(
+        tmp_path,
+        monkeypatch,
+        {
+            "version": 1,
+            "sources": {"omron": {"url": "https://omron.example.com"}},
+            "priority": {"weight": ["records", "omron"]},
+            "writes": {"enabled": True, "collections": ["memory", "measurements"]},
+        },
+    )
+
+    with caplog.at_level(logging.WARNING, logger="health_mcp.config"):
+        read_settings()
+
+    logged = " ".join(record.getMessage() for record in caplog.records)
+    assert str(path) in logged
+    assert "https://omron.example.com" in logged
+    assert "records" in logged
+    assert "measurements" in logged
+    assert not path.exists()
+
+
+def test_the_file_is_kept_when_the_row_does_not_read_back_equal(tmp_path, monkeypatch, caplog):
+    """Nothing is deleted on the strength of a write nobody checked."""
+    path = legacy_file(
+        tmp_path,
+        monkeypatch,
+        {"version": 1, "writes": {"enabled": True, "collections": ["memory"]}},
+    )
+
+    def save_something_else(document):
+        SettingsRow.objects.update_or_create(pk=1, defaults={"document": {"version": 1}})
+
+    monkeypatch.setattr("health_mcp.config.save_settings", save_something_else)
+
+    with caplog.at_level(logging.ERROR, logger="health_mcp.config"):
+        document = read_settings()
+
+    assert document.writes.enabled is True
+    assert document.writes.collections == ["memory"]
+    assert path.exists()
+    assert SettingsRow.objects.get(pk=1).document == {"version": 1}
+    assert "left in place" in caplog.text
+
+
+def test_a_document_the_validators_refuse_is_not_imported(tmp_path, monkeypatch):
+    path = legacy_file(tmp_path, monkeypatch, {"sources": {"hevy": {"url": "https://hevy.test"}}})
+
+    assert read_settings() == SettingsDocument()
+    assert path.exists()
+    assert SettingsRow.objects.count() == 0
+
+
+def test_an_old_file_carrying_a_token_is_imported_without_it(tmp_path, monkeypatch):
+    path = legacy_file(
+        tmp_path,
+        monkeypatch,
+        {
+            "version": 1,
+            "sources": {
+                "omron": {"url": "https://omron.example.com", "token": "synthetic-token"},
+                "records": {"url": "https://records.example.com"},
+            },
+            "categories": {"disabled": ["waist"]},
+        },
+    )
+
+    document = read_settings()
+
+    assert document.sources["omron"].url == "https://omron.example.com"
+    assert document.sources["records"].url == "https://records.example.com"
+    assert document.categories.disabled == ["waist_cm"]
+    assert "token" not in document.model_dump()["sources"]["omron"]
+    assert "token" not in SettingsRow.objects.get(pk=1).document["sources"]["omron"]
+    assert not path.exists()
+
+
+def test_an_old_file_with_a_null_token_imports_cleanly(tmp_path, monkeypatch):
+    path = legacy_file(
+        tmp_path,
+        monkeypatch,
+        {"version": 1, "sources": {"omron": {"url": "https://omron.example.com", "token": None}}},
+    )
+
+    assert read_settings().sources["omron"].url == "https://omron.example.com"
+    assert not path.exists()
+
+
+# -- a token this key ring cannot open degrades that source, and only that one ---------
+
+SUITE_KEY = "EuQD9NGoN0cBBR-Llr6bX6xLPo7p_dljwf1YMkhGTMQ="
+OTHER_KEY = "11x1nQbajnrPI0LIZ0UqDToAnatwT9UKJ7zM3YhR-E8="
+
+
+def encryption(monkeypatch, key: str) -> None:
+    monkeypatch.setenv("HEALTH_MCP_ENCRYPTION_KEYS", key)
+
+
+def test_a_token_this_key_ring_cannot_open_does_not_stop_the_load(monkeypatch, caplog):
+    encryption(monkeypatch, OTHER_KEY)
+    set_source_config("omron", token="synthetic-omron-token")
+    encryption(monkeypatch, SUITE_KEY)
+
+    with caplog.at_level(logging.WARNING):
+        settings = load_settings()
+
+    assert settings.omron_api_token is None
+    assert settings.source_token_unreadable("omron") is True
+    assert "omron" in caplog.text
+    assert "synthetic-omron-token" not in caplog.text
+
+
+def test_one_unreadable_token_leaves_the_other_sources_configured(monkeypatch):
+    encryption(monkeypatch, OTHER_KEY)
+    set_source_config("omron", token="synthetic-omron-token")
+    encryption(monkeypatch, SUITE_KEY)
+    set_source_config("strong", token="synthetic-strong-token")
+    write_settings({"sources": {"strong": {"url": "https://strong.test"}}})
+
+    settings = load_settings()
+    running = plan_sources(settings)
+
+    assert settings.strong_api_token.get_secret_value() == "synthetic-strong-token"
+    assert "strong" in running.names
+    assert "omron" not in running.names
+    assert running.skipped["omron"] == UNREADABLE_SKIP_REASON
+    assert running.skipped["openwearables"] != UNREADABLE_SKIP_REASON

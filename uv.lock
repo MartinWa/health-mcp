@@ -560,6 +560,7 @@ name = "health-mcp"
 version = "0.3.0"
 source = { editable = "." }
 dependencies = [
+    { name = "cryptography" },
     { name = "django" },
     { name = "django-axes", extra = ["ipware"] },
     { name = "fastmcp" },
@@ -583,6 +584,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "cryptography", specifier = ">=43" },
     { name = "django", specifier = ">=5.2,<5.3" },
     { name = "django-axes", extras = ["ipware"], specifier = ">=9,<10" },
     { name = "fastmcp", specifier = ">=4,<5" },

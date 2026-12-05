@@ -34,7 +34,9 @@ def test_configured_needs_both_url_and_token(tmp_path):
     assert records_module.configured(make_settings(tmp_path)) is False
     partial = make_settings(tmp_path, records_api_url="https://records.test")
     assert records_module.configured(partial) is False
-    assert "RECORDS_API_TOKEN" in records_module.skip_reason(partial)
+    assert "the token must both be entered on the sources page" in records_module.skip_reason(
+        partial
+    )
     full = make_settings(tmp_path, records_api_url="https://records.test", records_api_token="t")
     assert records_module.configured(full) is True
 
@@ -509,7 +511,7 @@ def test_an_unconfigured_source_does_not_construct_a_client(tmp_path):
     from health_mcp.store import CacheStore
 
     with pytest.raises(Exception, match="token"):
-        records_module.build(settings, CacheStore(settings.cache_dir, {"records": 1}))
+        records_module.build(settings, CacheStore(settings.cache_dir))
 
 
 def test_last_collected_at_covers_every_row_read_not_just_the_capped_slice(tmp_path):

@@ -9,6 +9,11 @@
 # Each entry below is deliberately narrow and must stay that way.
 README\.md:.*github\.com/MartinWa/strong-data|public source repo of this project; the owner handle is the intentional public namespace
 README\.md:.*MartinWa/health-mcp|badges for this project; the owner handle is the intentional public namespace
+config\.py:.*github\.com/MartinWa/omron-data|link from the source card to this project's omron-data repo; the owner handle is the intentional public namespace
+config\.py:.*github\.com/MartinWa/strong-data|link from the source card to this project's strong-data repo; the owner handle is the intentional public namespace
+config\.py:.*github\.com/MartinWa/health-info|link from the source card to this project's health-info repo; the owner handle is the intentional public namespace
+README\.md:.*github\.com/MartinWa/omron-data|public source repo of this project; the owner handle is the intentional public namespace
+README\.md:.*github\.com/MartinWa/health-info|public source repo of this project; the owner handle is the intentional public namespace
 SECURITY\.md:.*MartinWa/health-mcp|private advisory reporting form for this project; the owner handle is the intentional public namespace
 CLA\.md:.*MartinWa/health-mcp|names the licensor repository; the owner handle is the intentional public namespace
 check_container\.sh:.*"synthetic-ci-token-never-used-for-runtime"|the container gate's own placeholder token, exercised only against the image healthcheck; never a credential
@@ -32,10 +37,18 @@ test_asgi\.py:.*synthetic-settings-key-0123456789abcdef|synthetic session-signin
 test_settings_page\.py:.*synthetic-settings-key-0123456789abcdef|synthetic session-signing key used to exercise the cookie path; never a credential
 test_settings_page\.py:.*"token": "synthetic-stored-token"|synthetic settings-file fixture: this file exists to prove a stored token is not echoed
 test_settings_page\.py:.*"token": "synthetic-token"|synthetic settings-file fixture
+test_settings_page\.py:.*_api_token": "synthetic-token"|synthetic fixture under the environment field name, so it proves a source is configured
 test_settings_file\.py:.*"token": "synthetic-token"|synthetic settings-file fixture
+test_settings_file\.py:.*token="synthetic-token"|synthetic stored-token fixture for the database row; never a credential
 base\.html:.*http://www\.w3\.org$|the SVG namespace URI inside the inline favicon: a spec identifier, not a host this project contacts
 test_asgi\.py:.*TOKEN = "synthetic-token"|synthetic bearer token that exercises the digest path; never a credential
 test_settings_page\.py:.*0123456789abcdef0123456789abcdef|synthetic CSRF value sent in a test header; the value is opaque here and never a credential
 test_asgi\.py:.*synthetic-passphrase|the login password used by the auth tests; a placeholder, never a credential
 test_web_auth\.py:.*synthetic-passphrase|the login password used by the auth tests; a placeholder, never a credential
 test_web_tokens\.py:.*synthetic-passphrase|the login password used by the auth tests; a placeholder, never a credential
+test_fresh_data_dir\.py:.*synthetic-settings-key-0123456789abcdef|synthetic session-signing key for the fresh-data-directory boot test; never a credential
+test_server\.py:.*token="synthetic-omron-token"|synthetic stored-token fixture for the per-source reload test; never a credential
+test_server\.py:.*token="synthetic-strong-token"|synthetic stored-token fixture for the per-source reload test; never a credential
+test_settings_file\.py:.*token="synthetic-omron-token"|synthetic stored-token fixture for the unreadable-key tests; never a credential
+test_settings_file\.py:.*token="synthetic-strong-token"|synthetic stored-token fixture for the unreadable-key tests; never a credential
+test_web_admin_settings\.py:.*synthetic-passphrase|the admin login password used by the admin tests; a placeholder, never a credential

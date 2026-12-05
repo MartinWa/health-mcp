@@ -25,7 +25,7 @@ Instructions for automated agents working in this repository.
   `sources/records.py`, and `tests/test_sources_readonly.py` fails the build if that
   changes. The one write verb is `post`, reached only from
   `health_info_create` via `sources/records.py`; it creates a row in a collection
-  `data/settings.json` enables, and nothing updates or deletes. `health-info` accepts
+  the settings document enables, and nothing updates or deletes. `health-info` accepts
   writes from the same token we use, so do not add a second write path, and do not
   add a source whose client can write. Authoring stays in that service's own UI.
 - Accounts, sessions, the login lockout and the user admin are Django's — `contrib.auth`,
@@ -51,6 +51,8 @@ bash scripts/check.sh        # lint + format + types + tests + PII audit
 Local server:
 
 ```bash
+export HEALTH_MCP_SECRET_KEY=...        # generate one, keep it
+export HEALTH_MCP_ENCRYPTION_KEYS=...   # generate one, keep it
 uv run python -m health_mcp.server
 ```
 
@@ -61,8 +63,9 @@ uv run python manage.py migrate          # the server also migrates at boot
 uv run python manage.py createsuperuser  # the first account, and an administrator
 ```
 
-Both import `web/settings.py`, which needs `HEALTH_MCP_SECRET_KEY` exactly as the
-server does, so export it first.
+One boot path (`prepare()`, `migrate`, `load_settings()`) means stdio needs both keys and
+the migrated database exactly as these commands do: `web/settings.py` refuses to import
+without them, so export both first.
 
 ## Layout
 
@@ -70,8 +73,9 @@ server does, so export it first.
 - `src/health_mcp/asgi.py` — the ASGI entrypoint: Django serves the pages, FastMCP
   serves `MCP_PATH`, and one `Gateway` dispatches between them
 - `src/health_mcp/web/` — the Django app: `settings.py`, `urls.py`, `views.py` (the
-  settings, tokens and small anonymous pages), `models.py` (the `Token` table and the
-  last-administrator guard), `admin.py`, `pages.py`, `templates/`, `migrations/`
+  settings, tokens and small anonymous pages), `models.py` (the `Token` and settings
+  tables, and the last-administrator guard), `admin.py`, `pages.py`, `templates/`,
+  `migrations/`
 - `src/health_mcp/mcp_auth.py` — the `/mcp` verifier: FastMCP's `TokenVerifier` over
   the `Token` table and the `MCP_BEARER_TOKENS` digests
 - `src/health_mcp/runtime.py` — the running FastMCP instance the Django views reach
@@ -85,11 +89,13 @@ server does, so export it first.
 - `src/health_mcp/strong_client.py` — `strong-data` API client
 - `src/health_mcp/sibling.py` — shared client for the sibling apps (envelope,
   paging, GET, and the one `post` that creates a row; no other verb)
-- `src/health_mcp/store.py` — cache primitives (paths, TTL, bounded sweep)
+- `src/health_mcp/store.py` — cache primitives: paths, one fixed five-minute freshness
+  window, and the bounded sweep
 - `src/health_mcp/analysis.py` — pure shaping/statistics, no I/O
 - `src/health_mcp/utils.py` — date validation, filtering, caps
-- `src/health_mcp/config.py` — the one settings loader, the settings file, its
-  atomic save, and the env/`_FILE`/file precedence
+- `src/health_mcp/config.py` — the one settings loader: the settings document stored in
+  the `SettingsRow`, its save, the env/`_FILE`/document precedence, and the one-time
+  import of a legacy `settings.json`
 - `src/health_mcp/priority.py` — the metric vocabulary, the per-day source resolver
   and the disabled-metric filter; pure
 - `src/health_mcp/tools.py` — tool-name generator for docs and agent config

@@ -52,7 +52,7 @@ def session_item(number: int) -> dict:
 
 def make_source(tmp_path, handler, **overrides):
     settings = strong_settings(tmp_path, **overrides)
-    cache = CacheStore(tmp_path / "cache", {"strong": 6})
+    cache = CacheStore(tmp_path / "cache")
     client = strong_client(handler)
     return StrongSource(settings, cache, client=client), client
 

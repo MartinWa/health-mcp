@@ -76,6 +76,9 @@ RUN uv sync --frozen --no-dev --no-editable \
 RUN /usr/local/bin/python -m pip uninstall --yes pip \
     && /usr/local/bin/python -c "import ensurepip, pathlib, shutil; shutil.rmtree(pathlib.Path(ensurepip.__file__).parent / '_bundled')"
 
+# No secret is baked into the image: HEALTH_MCP_SECRET_KEY and
+# HEALTH_MCP_ENCRYPTION_KEYS are supplied per run, and the server refuses to start
+# without either. The database lives in /app/data, created above.
 USER 1000:100
 EXPOSE 8000
 

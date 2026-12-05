@@ -3,7 +3,7 @@
 Person, environment, goals, programme, conditions, injuries, allergies, regimen,
 doses, measurements, symptoms, check-ins, notes, labs and memory live in that
 service, behind `/api/v1`. This module reads them, and creates one row per call
-when the settings file enables writes: it never updates and never deletes, and
+when the settings document enables writes: it never updates and never deletes, and
 `tests/test_sources_readonly.py` fails the build if that scope widens.
 
 The scheduling grid for expected doses and adherence lives there too, so this
@@ -45,8 +45,8 @@ def configured(settings: Settings) -> bool:
 
 def skip_reason(settings: Settings) -> str:
     if not settings.source_enabled(NAME):
-        return "disabled in the settings file"
-    return "RECORDS_API_URL and RECORDS_API_TOKEN must both be set"
+        return "turned off on the sources page"
+    return "the URL and the token must both be entered on the sources page"
 
 
 class RecordsSource:

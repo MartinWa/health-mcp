@@ -1,7 +1,10 @@
-"""The settings page's HTML, kept out of the Django views.
+"""The settings pages' HTML, kept out of the Django views.
 
-These builders emit the same markup as before the port; a later change can turn them
-into templates without touching what the page does.
+Two pages share this module: `/sources` holds the four source entries and how reachable
+each one is, `/settings` holds the categories this installation serves, the per-day source
+order and the writes block. Each page saves its own section and carries the other's over,
+so neither can be saved from stale data the other page owns. Both edit the one settings
+row; neither writes a file.
 """
 
 from __future__ import annotations
@@ -14,10 +17,33 @@ from typing import Any
 from fastmcp import FastMCP
 
 from health_mcp import priority, runtime
-from health_mcp.config import SOURCE_FIELDS, SettingsFile, environment_owned
+from health_mcp.config import (
+    SOURCE_DISPLAY,
+    SOURCE_FIELDS,
+    SettingsDocument,
+    load_settings,
+)
+from health_mcp.sources import MODULES, Plan, plan_sources
+from health_mcp.web.source_config import (
+    get_all_source_configs,
+    get_source_config,
+    set_source_config,
+)
 
 UNKNOWN = "unknown"
+UNREACHABLE = "unreachable"
+REACHABLE = "reachable"
+SAVED_NOTICE = (
+    '<p class="notice ok" role="status">Applied. '
+    "Reconnect the client if it still shows the old tools.</p>"
+)
 NOT_CONFIGURED = "not configured"
+OFF = "off"
+TOKEN_NOT_SET = "not set"
+TOKEN_SET = "set"
+# Said instead of "set" when the row holds something this key ring cannot open, so a
+# rotated-away key shows up on the page rather than at the first request to the source.
+UNREADABLE_WITH_KEY = "unreadable with this key"
 # A source that cannot be reached is retried upstream, which can take longer than a
 # browser or a healthcheck will wait; the checklist reads "unknown" rather than blocking
 # the one page an operator opens when a source is broken.
@@ -28,64 +54,146 @@ SOURCE_LABELS = {
     "token": "Token",
     "user_id": "User ID",
     "owner_id": "Owner ID",
-    "cache_ttl_hours": "Cache TTL, hours",
+}
+
+# The fields a source cannot run without: an enabled source must have all of them.
+REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
+    "omron": ("url", "token"),
+    "openwearables": ("url", "token", "user_id"),
+    "strong": ("url", "token"),
+    "records": ("url", "token"),
 }
 
 
-def _source_inputs(name: str, entry: Any, availability: Mapping[str, str]) -> str:
-    slug = f"src-{name}"
-    enabled = entry is None or entry.enabled
-    parts: list[str] = [
-        f'<section class="card" aria-labelledby="{slug}">',
-        f'<div class="card-head"><h3 id="{slug}">{html.escape(name)}</h3>'
-        f'<span class="badge">{html.escape(availability.get(name, UNKNOWN))}</span></div>',
-        f'<label class="check" for="{slug}-enabled">'
-        f'<input id="{slug}-enabled" type="checkbox" name="sources.{name}.enabled"'
-        f"{' checked' if enabled else ''}> Enabled</label>",
-        '<div class="grid">',
+def _stored(name: str, entry: Any) -> dict[str, Any]:
+    """The source's values in the document, `None` where it has none. The token is not one."""
+    return {key: getattr(entry, key, None) for key in SOURCE_FIELDS[name] if key != "token"}
+
+
+def _missing(name: str, values: Mapping[str, Any], has_token: bool) -> list[str]:
+    """The required fields this source still needs, by the label the page shows."""
+    return [
+        SOURCE_LABELS[key]
+        for key in REQUIRED_FIELDS[name]
+        if not (has_token if key == "token" else values.get(key))
     ]
-    for key, field in SOURCE_FIELDS[name].items():
+
+
+def stored_tokens() -> dict[str, str]:
+    """How each stored token reads, by source name, for the card to show.
+
+    `set` means the row decrypts with the key ring this process holds, so a wrong or
+    rotated-away key reads as unreadable instead of looking healthy.
+    """
+    states: dict[str, str] = {}
+    for name, row in get_all_source_configs().items():
+        if not row.has_token:
+            states[name] = TOKEN_NOT_SET
+        elif row.token_readable:
+            states[name] = TOKEN_SET
+        else:
+            states[name] = UNREADABLE_WITH_KEY
+    return states
+
+
+def plan() -> Plan:
+    """The sources this installation will actually run, as the server itself decides.
+
+    The loader degrades a token this key ring cannot open to a missing one, per source, so
+    the page needs no fallback of its own and a healthy source is never hidden by another's
+    token.
+    """
+    return plan_sources(load_settings())
+
+
+def _source_card(
+    name: str,
+    entry: Any,
+    availability: Mapping[str, str],
+    csrf: str,
+    token_state: str,
+    plan: Plan,
+    *,
+    expanded: bool,
+) -> str:
+    """One source card: a head row always, and the form only while `?edit=` names it.
+
+    Collapsed is the resting state, so the page does not grow a form per source and an
+    owner can see at a glance which sources run. Editing is a link, not a tick, so the
+    enable control and the reveal are separate: the box inside the form says whether the
+    source runs, and nothing about the box hides or shows a field. After a save the card
+    comes back collapsed on purpose. The name is plain text, and the project address is a
+    reference link inside the form, because a link hidden in a heading reads as neither.
+    """
+    slug = f"src-{name}"
+    display, home = SOURCE_DISPLAY[name]
+    stored = _stored(name, entry)
+    has_token = token_state != TOKEN_NOT_SET
+    running = name in plan.names
+    enabled = entry.enabled if entry is not None else True
+    switched_off = entry is not None and not entry.enabled
+    badge = availability.get(name, UNKNOWN) if running else OFF if switched_off else NOT_CONFIGURED
+
+    heading = f'<h3 id="{slug}">{html.escape(display)}</h3>'
+    badge_html = f'<span class="badge{"" if running else " off"}">{html.escape(badge)}</span>'
+
+    if not expanded:
+        return "".join(
+            [
+                f'<section class="card source-card" aria-labelledby="{slug}">',
+                '<div class="card-head">',
+                heading,
+                badge_html,
+                f'<a class="action" href="/sources?edit={html.escape(name)}">Edit</a>',
+                "</div>",
+                "</section>",
+            ]
+        )
+
+    field_parts: list[str] = []
+    for key in SOURCE_FIELDS[name]:
         target = f"sources.{name}.{key}"
         ident = f"{slug}-{key.replace('_', '-')}"
         label = SOURCE_LABELS.get(key, key)
-        value = getattr(entry, key, None) if entry is not None else None
-        if environment_owned(field):
-            parts.append(
-                f'<div class="field"><label for="{ident}">{label}</label>'
-                f'<input id="{ident}" name="{target}" value="" readonly '
-                f'aria-describedby="{ident}-hint">'
-                f'<p id="{ident}-hint" class="hint">Set by the environment</p></div>'
-            )
-            continue
+        value = stored.get(key)
         if key == "token":
-            state = "set" if value else "not set"
-            parts.append(
-                f'<div class="field"><label for="{ident}">{label}</label>'
-                f'<input id="{ident}" name="{target}" type="password" placeholder="{state}" '
-                'autocomplete="off" autocapitalize="none" spellcheck="false">'
+            shown = (
+                f'<input id="{ident}" name="{target}" type="password" placeholder="{token_state}" '
+                'autocomplete="off" autocapitalize="none" spellcheck="false" value="">'
             )
-            if value:
-                parts.append(
-                    f'<label class="check" for="{ident}-clear">'
-                    f'<input id="{ident}-clear" type="checkbox" name="{target}.clear">'
-                    " Clear the stored token</label>"
-                )
-            parts.append("</div>")
-            continue
-        if key == "cache_ttl_hours":
-            shown = "" if value is None else str(value)
-            parts.append(
-                f'<div class="field"><label for="{ident}">{label}</label>'
-                f'<input id="{ident}" name="{target}" type="number" min="1" value="{shown}">'
-                "</div>"
+        else:
+            shown = f'<input id="{ident}" name="{target}" value="{html.escape(str(value or ""))}">'
+        field_parts.append(f'<div class="field"><label for="{ident}">{label}</label>{shown}</div>')
+        if key == "token" and has_token:
+            field_parts.append(
+                f'<label class="check" for="{ident}-clear">'
+                f'<input id="{ident}-clear" type="checkbox" name="{target}.clear">'
+                " Clear the stored token</label>"
             )
-            continue
-        parts.append(
-            f'<div class="field"><label for="{ident}">{label}</label>'
-            f'<input id="{ident}" name="{target}" value="{html.escape(str(value or ""))}">'
-            "</div>"
-        )
-    parts.append("</div></section>")
+
+    parts: list[str] = [
+        f'<section class="card source-card expanded" aria-labelledby="{slug}">',
+        f'<div class="card-head">{heading}{badge_html}</div>',
+        # The edit parameter stays on the action, so a refused save reopens the same card.
+        f'<form class="source-form" method="post" action="/sources?edit={html.escape(name)}">',
+        f'<input type="hidden" name="csrfmiddlewaretoken" value="{html.escape(csrf)}">',
+        f'<input type="hidden" name="source" value="{html.escape(name)}">',
+        '<input type="hidden" name="field" value="all">',
+        f'<p class="project"><a class="action" href="{html.escape(home)}" target="_blank" '
+        f'rel="noopener noreferrer">Project page</a></p>',
+        f'<label class="check" for="{slug}-enabled">'
+        f'<input id="{slug}-enabled" type="checkbox" name="sources.{name}.enabled"'
+        f"{' checked' if enabled else ''}> Enabled</label>",
+        f'<div class="source-fields" id="{slug}-fields">',
+    ]
+    parts.extend(field_parts)
+    parts.append('<div class="field-actions">')
+    parts.append('<button class="primary" type="submit">Save</button>')
+    parts.append('<a class="action" href="/sources">Cancel</a>')
+    parts.append("</div>")
+    parts.append("</div>")
+    parts.append("</form>")
+    parts.append("</section>")
     return "".join(parts)
 
 
@@ -93,8 +201,9 @@ async def _availability(mcp: FastMCP) -> dict[str, str]:
     """Per source availability for the checklist, from each source's own `status()`.
 
     `get_status` already gathers every built source's `status()` and turns one that
-    raises into `{"ok": False}`, so a source that is down, slow or missing reads
-    "unknown" here instead of failing the page.
+    raises into `{"ok": False, "error": ...}`, so a source that is down reads
+    "unreachable" here and only a reading that never came back reads "unknown", instead
+    of either failing the page.
     """
     try:
         result = await asyncio.wait_for(
@@ -116,67 +225,102 @@ async def _availability(mcp: FastMCP) -> dict[str, str]:
 
 
 def _availability_note(status: Any) -> str:
-    if not isinstance(status, Mapping) or status.get("ok") is not True:
+    """One word answering "can this source be used right now", the same for every source.
+
+    A count a source happens to report belongs in `get_status` and the quality tool, not
+    in a badge that would then read differently per source.
+    """
+    if not isinstance(status, Mapping):
         return UNKNOWN
-    codes = status.get("metric_codes")
-    registry = status.get("metric_registry")
-    if isinstance(codes, int):
-        return f"{codes} metric codes"
-    if isinstance(registry, Mapping) and isinstance(registry.get("codes"), int):
-        return f"{registry['codes']} metric codes"
-    return "reachable"
+    if status.get("ok") is True:
+        return REACHABLE
+    return UNREACHABLE if status.get("ok") is False and status.get("error") else UNKNOWN
+
+
+def _owners(code: str) -> tuple[str, ...]:
+    """The sources that can fill a category, best first: a choice, or the one owner."""
+    order = priority.ORDER.get(code)
+    if order:
+        return order
+    tools = {tool for tool, owner in priority.TOOL_CATEGORY.items() if owner == code}
+    return tuple(spec.name for spec in MODULES if tools & set(spec.exposure))
 
 
 def _sources_note(code: str, availability: Mapping[str, str]) -> str:
-    """`(omron: 12 metric codes; openwearables: reachable)`, for a metric with a choice."""
-    order = priority.ORDER.get(code, ())
-    if not order:
-        return ""
-    labels = "; ".join(f"{name}: {availability.get(name, UNKNOWN)}" for name in order)
-    return f" ({labels})"
+    """`(omron: reachable; records: unreachable)`, for a category with a source."""
+    labels = "; ".join(f"{name}: {availability.get(name, UNKNOWN)}" for name in _owners(code))
+    return f" ({labels})" if labels else ""
 
 
-def settings_form(document: SettingsFile, availability: Mapping[str, str], csrf: str) -> str:
+def sources_form(
+    document: SettingsDocument,
+    availability: Mapping[str, str],
+    csrf: str,
+    edit: str | None = None,
+    saved: str | None = None,
+) -> str:
+    """`/sources`: every card collapsed but the one `?edit=` names; an unknown one is ignored.
+
+    `saved` is the marker a successful save redirected with: it renders the confirmation and
+    nothing else, so a refresh of this GET changes nothing.
+    """
+    tokens = stored_tokens()
+    running = plan()
+    opened = edit if edit in SOURCE_FIELDS else None
     parts: list[str] = [
-        '<form class="stack" method="post" action="/settings">',
-        f'<input type="hidden" name="csrfmiddlewaretoken" value="{html.escape(csrf)}">',
-        '<div class="page-head"><h1>Settings</h1>'
-        '<p class="lede">Sources, metrics, and which source wins a day. '
-        "Saving applies the change to the running server.</p></div>",
-        '<section class="group" aria-labelledby="sources-h">'
-        '<h2 id="sources-h">Sources</h2>'
-        '<p class="lede">A token shows only whether one is stored. A field that says it is '
-        "set by the environment comes from the container and cannot be edited here.</p>",
+        SAVED_NOTICE if saved in SOURCE_FIELDS else "",
+        '<div class="page-head"><h1>Sources</h1></div>',
     ]
     for name in SOURCE_FIELDS:
-        parts.append(_source_inputs(name, document.sources.get(name), availability))
-    parts.append("</section>")
-
-    parts.append(
-        '<section class="group" aria-labelledby="metrics-h">'
-        '<h2 id="metrics-h">Metrics</h2>'
-        '<p class="lede">Unticked means intentionally not recorded, so the agent stops '
-        'asking.</p><fieldset class="metrics">'
-        '<legend class="visually-hidden">Recorded metrics</legend>'
-    )
-    for code in priority.CODES:
-        checked = "" if code in document.metrics.disabled else " checked"
-        note = _sources_note(code, availability)
-        shown = f'<small class="hint">{html.escape(note)}</small>' if note else ""
-        ident = f"metric-{code}"
         parts.append(
-            f'<label class="check" for="{ident}">'
-            f'<input id="{ident}" type="checkbox" name="metric" value="{code}"{checked}>'
-            f"<span>{html.escape(code)}{shown}</span></label>"
+            _source_card(
+                name,
+                document.sources.get(name),
+                availability,
+                csrf,
+                tokens.get(name, TOKEN_NOT_SET),
+                running,
+                expanded=name == opened,
+            )
         )
-    parts.append("</fieldset></section>")
+    return "".join(parts)
 
-    parts.append(
+
+def _categories(document: SettingsDocument, availability: Mapping[str, str]) -> str:
+    parts: list[str] = [
+        '<section class="group" aria-labelledby="categories-h">'
+        '<h2 id="categories-h">Categories</h2>'
+        '<p class="lede">Unticked means intentionally not recorded: the tools that answer '
+        "only that category refuse, and its keys are dropped from every other answer, so "
+        "the agent stops asking.</p>"
+    ]
+    for heading, codes in priority.GROUPS:
+        parts.append(
+            f'<fieldset class="categories"><legend>{html.escape(heading)}</legend>'
+            '<div class="checks">'
+        )
+        for code in codes:
+            checked = "" if code in document.categories.disabled else " checked"
+            note = _sources_note(code, availability)
+            shown = f'<small class="hint">{html.escape(note)}</small>' if note else ""
+            ident = f"category-{code}"
+            parts.append(
+                f'<label class="check" for="{ident}">'
+                f'<input id="{ident}" type="checkbox" name="category" value="{code}"{checked}>'
+                f"<span>{html.escape(code)}{shown}</span></label>"
+            )
+        parts.append("</div></fieldset>")
+    parts.append("</section>")
+    return "".join(parts)
+
+
+def _priority(document: SettingsDocument) -> str:
+    parts: list[str] = [
         '<section class="group" aria-labelledby="priority-h">'
         '<h2 id="priority-h">Priority</h2>'
         '<p class="lede">The first source that has a value for a day wins it '
         "(applied live to body_weight).</p>"
-    )
+    ]
     for code, defaults in priority.ORDER.items():
         order = list(document.priority.get(code) or defaults)
         choices = list(dict.fromkeys([*defaults, *order]))
@@ -196,73 +340,186 @@ def settings_form(document: SettingsFile, availability: Mapping[str, str], csrf:
             )
         parts.append("</div></div>")
     parts.append("</section>")
+    return "".join(parts)
 
-    parts.append(
+
+def settings_form(
+    document: SettingsDocument,
+    availability: Mapping[str, str],
+    csrf: str,
+    edit: str | None = None,
+    saved: str | None = None,
+) -> str:
+    """The settings page: no card to open, and `saved` is the only word it redirects with."""
+    parts: list[str] = [
+        SAVED_NOTICE if saved == "settings" else "",
+        '<form class="stack" method="post" action="/settings">',
+        f'<input type="hidden" name="csrfmiddlewaretoken" value="{html.escape(csrf)}">',
+        '<div class="page-head"><h1>Settings</h1>'
+        '<p class="lede">What this installation serves, and which source wins a day. '
+        "Saving applies the change to the running server.</p></div>",
+        _categories(document, availability),
+        _priority(document),
         '<section class="card" aria-labelledby="writes-h"><h2 id="writes-h">Writes</h2>'
         '<p class="lede">'
         + ("Enabled" if document.writes.enabled else "Off")
         + " ("
         + html.escape(", ".join(document.writes.collections))
-        + "). Edited in the settings file.</p></section>"
-    )
-    parts.append(
+        + "). Edited in the admin.</p></section>"
         '<div class="actions"><button class="primary" type="submit">Save changes</button>'
-        '<span class="hint">Applies on save.</span></div></form>'
-    )
+        '<span class="hint">Applies on save.</span></div></form>',
+    ]
     return "".join(parts)
 
 
-def document_from_form(form: Any, current: SettingsFile) -> SettingsFile:
-    raw: dict[str, Any] = {
-        "version": current.version,
-        "sources": {},
-        "metrics": {
-            "disabled": [code for code in priority.CODES if code not in form.getlist("metric")]
-        },
-        "priority": {},
-        "writes": current.writes.model_dump(),
+def _one_source(name: str, form: Any, entry: Any, field: str, has_token: bool) -> dict[str, Any]:
+    """The source with the one field the form named changed, every other value kept."""
+    keys = SOURCE_FIELDS[name]
+    if field != "enabled" and field not in keys:
+        valid = ", ".join(["enabled", *keys])
+        raise ValueError(f"Unknown field {field!r} for {name}; valid fields: {valid}")
+    source = _stored(name, entry)
+    source["enabled"] = entry is not None and entry.enabled
+    target = f"sources.{name}.{field}"
+    if field == "enabled":
+        source["enabled"] = form.get(target) == "on"
+    elif field == "token":
+        # Nothing to write: a token goes to the database, never to this document.
+        pass
+    else:
+        source[field] = _text(form.get(target)) or None
+    missing = _missing(name, source, has_token)
+    if source["enabled"] and missing:
+        raise ValueError(f"{name} needs {', '.join(missing)} before it can be enabled")
+    return source
+
+
+def _only_enabled(order: Any, enabled: set[str]) -> list[str]:
+    return [source for source in order if source in enabled]
+
+
+def _all_source_fields(name: str, form: Any, entry: Any, has_token: bool) -> dict[str, Any]:
+    """Build a source entry with all fields from the form, for the 'all' save action."""
+    keys = SOURCE_FIELDS[name]
+    target_enabled = f"sources.{name}.enabled"
+    # The expanded card always renders the box, and a browser omits an unticked one, so an
+    # absent key is "off" — that is how a source is switched off.
+    enabled = form.get(target_enabled) == "on"
+
+    source: dict[str, Any] = {"enabled": enabled}
+
+    for key in keys:
+        if key == "token":
+            continue
+        target = f"sources.{name}.{key}"
+        source[key] = _text(form.get(target)) or None
+
+    # Validate: if enabled, all required fields must be present
+    if source["enabled"]:
+        missing = _missing(name, source, has_token)
+        if missing:
+            raise ValueError(f"{name} needs {', '.join(missing)} before it can be enabled")
+
+    return source
+
+
+def _token_write(form: Any) -> tuple[str, str | None] | None:
+    """The token this save writes: the source name, and its value or `None` to clear it.
+
+    `None` when the save is of another field, because one Save writes one field, and
+    when the field is blank: an empty box keeps the token that is already stored.
+    """
+    name = _text(form.get("source"))
+    if name not in SOURCE_FIELDS or _text(form.get("field")) not in ("token", "all"):
+        return None
+    target = f"sources.{name}.token"
+    if form.get(f"{target}.clear"):
+        return name, None
+    value = _text(form.get(target))
+    return (name, value) if value else None
+
+
+def _has_token_after(name: str, form: Any) -> bool:
+    """Whether the source holds a token this process can use once the save is done.
+
+    A stored token this key ring cannot open is no token: the source would still be
+    skipped afterwards, so counting it as present would let the save answer "Applied."
+    for a source that is not configured. A token submitted here is judged as submitted.
+    """
+    write = _token_write(form)
+    if write is not None:
+        return write[1] is not None
+    row = get_source_config(name)
+    return row is not None and row.token_readable
+
+
+def store_token(form: Any) -> None:
+    """Write the submitted token to the database, and never to the settings document."""
+    write = _token_write(form)
+    if write is None:
+        return
+    set_source_config(write[0], token=write[1])
+
+
+def sources_from_form(form: Any, current: SettingsDocument) -> SettingsDocument:
+    """The sources page's document: one source saved, the others carried over unchanged.
+
+    Handles both single field saves and the 'all' fields save. The token is not in it:
+    `store_token` puts that in the database, and the view calls the two together.
+    """
+    name = _text(form.get("source"))
+    if name not in SOURCE_FIELDS:
+        raise ValueError(f"Unknown source {name!r}; valid names: {', '.join(SOURCE_FIELDS)}")
+
+    field_name = _text(form.get("field"))
+    raw = current.model_dump(mode="json")
+    entry = current.sources.get(name)
+    has_token = _has_token_after(name, form)
+
+    if field_name == "all":
+        # Save all fields for this source
+        raw["sources"][name] = _all_source_fields(name, form, entry, has_token)
+    else:
+        # Save a single field (old behavior, still needed for toggle)
+        raw["sources"][name] = _one_source(name, form, entry, field_name, has_token)
+
+    enabled = {
+        other
+        for other in SOURCE_FIELDS
+        if (raw["sources"].get(other) or {"enabled": True})["enabled"]
     }
-    for name, fields in SOURCE_FIELDS.items():
-        entry = current.sources.get(name)
-        source: dict[str, Any] = {"enabled": form.get(f"sources.{name}.enabled") == "on"}
-        for key, field in fields.items():
-            if environment_owned(field):
-                source[key] = getattr(entry, key, None)
-                continue
-            target = f"sources.{name}.{key}"
-            if key == "token":
-                if form.get(f"{target}.clear"):
-                    source["token"] = None
-                else:
-                    source["token"] = _text(form.get(target)) or (entry.token if entry else None)
-                continue
-            text = _text(form.get(target))
-            if key == "cache_ttl_hours":
-                source[key] = int(text) if text else None
-            else:
-                source[key] = text or None
-        raw["sources"][name] = source
-    enabled = {name for name, source in raw["sources"].items() if source["enabled"]}
+    raw["priority"] = {
+        code: kept
+        for code, order in raw["priority"].items()
+        if (kept := _only_enabled(order, enabled))
+    }
+    return SettingsDocument.model_validate(raw)
+
+
+def settings_from_form(form: Any, current: SettingsDocument) -> SettingsDocument:
+    """The settings page's document: the sources block is carried over unchanged."""
+    raw = current.model_dump(mode="json")
+    raw["categories"] = {
+        "disabled": [code for code in priority.CODES if code not in form.getlist("category")]
+    }
+    enabled = {
+        name
+        for name in SOURCE_FIELDS
+        if (entry := current.sources.get(name)) is None or entry.enabled
+    }
+    chosen_order: dict[str, list[str]] = {}
     for code, defaults in priority.ORDER.items():
         slots = max(len(defaults), len(current.priority.get(code) or ()))
         chosen = (_text(form.get(f"priority.{code}.{rank}")) for rank in range(1, slots + 1))
-        order = list(dict.fromkeys(name for name in chosen if name in enabled))
-        if order:
-            raw["priority"][code] = order
-    return SettingsFile.model_validate(raw)
+        kept = _only_enabled(dict.fromkeys(name for name in chosen if name), enabled)
+        if kept:
+            chosen_order[code] = kept
+    raw["priority"] = chosen_order
+    return SettingsDocument.model_validate(raw)
 
 
 def _text(value: Any) -> str:
     return value.strip() if isinstance(value, str) else ""
-
-
-def _notice(text: str, ok: bool) -> str:
-    if not text:
-        return ""
-    return (
-        f'<p class="{"notice ok" if ok else "notice"}" role="{"status" if ok else "alert"}">'
-        f"{html.escape(text)}</p>"
-    )
 
 
 async def availability() -> dict[str, str]:

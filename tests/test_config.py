@@ -4,7 +4,7 @@ import hashlib
 
 import pytest
 
-from health_mcp.config import Settings, hash_token, read_setting, settings_path
+from health_mcp.config import Settings, data_dir, database_path, hash_token, read_setting
 
 
 def test_settings_construct_without_any_source_credentials(tmp_path, monkeypatch):
@@ -15,7 +15,6 @@ def test_settings_construct_without_any_source_credentials(tmp_path, monkeypatch
     assert settings.strong_api_url is None
     assert settings.bearer_digests() == {}
     assert settings.records_api_url is None
-    assert settings.records_cache_ttl_hours == 1
 
 
 def test_mcp_path_must_be_a_path_and_not_healthz(tmp_path):
@@ -101,13 +100,20 @@ def test_a_blank_dotenv_value_falls_through_to_its_file_companion(tmp_path, monk
     assert read_setting("HEALTH_MCP_SECRET_KEY") == "synthetic-key-from-file"
 
 
-def test_the_settings_path_comes_from_dotenv(tmp_path, monkeypatch):
+def test_the_data_directory_comes_from_dotenv(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("HEALTH_MCP_SETTINGS", raising=False)
-    target = tmp_path / "custom.json"
-    (tmp_path / ".env").write_text(f"HEALTH_MCP_SETTINGS={target}\n", encoding="utf-8")
+    monkeypatch.delenv("HEALTH_MCP_DATA_DIR", raising=False)
+    target = tmp_path / "elsewhere"
+    (tmp_path / ".env").write_text(f"HEALTH_MCP_DATA_DIR={target}\n", encoding="utf-8")
 
-    assert settings_path() == target
+    assert data_dir() == target
+    assert database_path() == target / "db.sqlite3"
+
+
+def test_the_database_path_can_be_named_directly(tmp_path, monkeypatch):
+    monkeypatch.setenv("HEALTH_MCP_DB", str(tmp_path / "chosen.sqlite3"))
+
+    assert database_path() == tmp_path / "chosen.sqlite3"
 
 
 def test_a_file_companion_in_dotenv_is_honoured(tmp_path, monkeypatch):

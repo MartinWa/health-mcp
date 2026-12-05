@@ -14,6 +14,8 @@ from .base import Source
 log = logging.getLogger(__name__)
 
 AGENTS = ("health", "health-coach")
+# The one reason the registry adds itself: the token is there, this process cannot open it.
+UNREADABLE_SKIP_REASON = "its stored token cannot be read with this key; enter it again on /sources"
 
 
 @dataclass(frozen=True)
@@ -71,27 +73,23 @@ def exposure() -> dict[str, frozenset[str]]:
 
 
 def plan_sources(settings: Settings) -> Plan:
+    """What runs, and why the rest does not. A token this key ring cannot open says so."""
     enabled: list[SourceSpec] = []
     skipped: dict[str, str] = {}
     for spec in MODULES:
         if spec.configured(settings):
             enabled.append(spec)
             continue
-        skipped[spec.name] = spec.skip_reason(settings)
+        skipped[spec.name] = (
+            UNREADABLE_SKIP_REASON
+            if settings.source_token_unreadable(spec.name)
+            else spec.skip_reason(settings)
+        )
     return Plan(tuple(enabled), skipped)
 
 
 def configured_modules(settings: Settings) -> list[SourceSpec]:
     return list(plan_sources(settings).enabled)
-
-
-def ttls(settings: Settings) -> dict[str, int]:
-    return {
-        "openwearables": settings.cache_ttl_hours,
-        "strong": settings.strong_cache_ttl_hours,
-        "records": settings.records_cache_ttl_hours,
-        "omron": settings.omron_cache_ttl_hours,
-    }
 
 
 def build_sources(
@@ -103,7 +101,7 @@ def build_sources(
 
 
 def log_sources(plan: Plan) -> None:
-    """One startup line naming what is live, so a missing file is not invisible."""
+    """One startup line naming what is live, so a missing source is not invisible."""
     log.info(
         "sources",
         extra={
@@ -114,4 +112,4 @@ def log_sources(plan: Plan) -> None:
         },
     )
     if not plan.enabled:
-        log.warning("no source is configured; set one up on /settings or in .env")
+        log.warning("no source is configured; set one up on /sources")

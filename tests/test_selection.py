@@ -1,11 +1,11 @@
-"""A metric switched off in the settings file is absent, not empty."""
+"""A metric switched off on the settings page is absent, not empty."""
 
 from __future__ import annotations
 
 import asyncio
 
 import pytest
-from helpers import FakeSource, make_settings, write_file
+from helpers import FakeSource, make_settings, write_settings
 
 from health_mcp import priority
 from health_mcp.config import load_settings
@@ -20,20 +20,22 @@ from health_mcp.server import (
 )
 from health_mcp.store import CacheStore
 
+pytestmark = pytest.mark.django_db
+
 
 def run(coro):
     return asyncio.run(coro)
 
 
-def disabled(tmp_path, monkeypatch, disabled_metrics: list[str]):
+def disabled(tmp_path, monkeypatch, off: list[str]):
     monkeypatch.chdir(tmp_path)
-    document = {"metrics": {"disabled": disabled_metrics}}
-    return load_settings(write_file(tmp_path, document))
+    write_settings({"categories": {"disabled": off}})
+    return load_settings()
 
 
 def test_the_disabled_list_is_normalised_to_registry_codes(tmp_path, monkeypatch):
     settings = disabled(tmp_path, monkeypatch, ["weight", "bp"])
-    assert settings.disabled_metrics() == ["body_weight", "blood_pressure"]
+    assert settings.disabled_categories() == ["body_weight", "blood_pressure"]
 
 
 def test_a_source_tool_answer_loses_the_disabled_metric(tmp_path, monkeypatch):
@@ -82,18 +84,18 @@ def test_the_checkin_weight_disappears_with_the_metric(tmp_path, monkeypatch):
 
 def test_the_profile_and_status_report_the_disabled_list(tmp_path, monkeypatch):
     settings = disabled(tmp_path, monkeypatch, ["body_fat_pct"])
-    cache = CacheStore(tmp_path / "cache", {})
+    cache = CacheStore(tmp_path / "cache")
 
     profile = run(compose_profile({}, settings))
     status = run(compose_status({}, cache, settings, 3))
 
     assert profile["disabled"] == ["body_fat_pct"]
-    assert status["disabled_metrics"] == ["body_fat_pct"]
+    assert status["disabled_categories"] == ["body_fat_pct"]
 
 
 def test_a_settings_object_without_a_file_has_nothing_disabled(tmp_path):
     settings = make_settings(tmp_path)
-    assert settings.disabled_metrics() == []
+    assert settings.disabled_categories() == []
     assert settings.priority_order("body_weight") == ("omron", "openwearables", "records")
 
 
@@ -103,7 +105,8 @@ def test_the_configured_order_is_used_and_absent_sources_are_skipped(tmp_path, m
         "metrics": {},
         "priority": {"weight": ["openwearables", "omron"]},
     }
-    settings = load_settings(write_file(tmp_path, document))
+    write_settings(document)
+    settings = load_settings()
     omron = FakeSource("omron", weight_points=[("2026-01-01", 79.0), ("2026-01-02", 79.2)])
     ow = FakeSource("openwearables", weight_points=[("2026-01-01", 80.0), ("2026-01-02", 80.2)])
 
@@ -145,6 +148,18 @@ def test_a_source_tool_registered_under_selection_loses_the_disabled_key(tmp_pat
     assert out == {"sleep_hours": 7.0}
 
 
+def test_the_correlation_tool_is_refused_through_the_one_filter(tmp_path, monkeypatch):
+    settings = disabled(tmp_path, monkeypatch, ["lifting"])
+
+    async def get_sleep_training_correlation() -> dict[str, object]:
+        return {"n": 5, "r": 0.4}
+
+    out = run(_selection(get_sleep_training_correlation, settings)())
+
+    assert "r" not in out
+    assert "lifting" in out["error"]
+
+
 def test_the_disabled_list_is_read_per_call_so_a_save_applies_without_a_rebuild(
     tmp_path, monkeypatch
 ):
@@ -152,7 +167,7 @@ def test_the_disabled_list_is_read_per_call_so_a_save_applies_without_a_rebuild(
     wrapped = _selection(_answer, settings)
     assert run(wrapped())["weight"]
 
-    settings._file.metrics.disabled = ["body_weight"]
+    settings._document.categories.disabled = ["body_weight"]
     assert run(wrapped()) == {"sleep": 7.0}
 
 
@@ -247,24 +262,22 @@ def test_one_merged_reading_leaves_the_panel_own_weight_stats_alone(tmp_path, mo
 
 
 @pytest.mark.parametrize(
-    ("tool_name", "code", "kwargs"),
+    ("tool_name", "code"),
     [
-        ("get_weight_trend", "body_weight", {}),
-        ("get_blood_pressure", "blood_pressure", {}),
-        ("get_workouts", "workout_sessions", {}),
-        ("get_timeseries", "body_weight", {"metric": "weight"}),
-        ("get_timeseries", "pulse", {"metric": "heart_rate"}),
+        ("get_weight_trend", "body_weight"),
+        ("get_blood_pressure", "blood_pressure"),
+        ("get_workouts", "workout_sessions"),
     ],
 )
 def test_single_metric_source_tools_are_refused_when_their_metric_is_disabled(
-    tmp_path, monkeypatch, tool_name, code, kwargs
+    tmp_path, monkeypatch, tool_name, code
 ):
     settings = disabled(tmp_path, monkeypatch, [code])
 
-    async def stub(metric: str = "steps") -> dict[str, object]:
-        return {"start_kg": 80.0, "count": 5, "metric": metric}
+    async def stub() -> dict[str, object]:
+        return {"start_kg": 80.0, "count": 5}
 
     stub.__name__ = tool_name
-    out = run(_selection(stub, settings)(**kwargs))
+    out = run(_selection(stub, settings)())
     assert set(out) == {"error"}
     assert code in out["error"]

@@ -6,11 +6,13 @@ import asyncio
 
 import httpx
 import pytest
-from helpers import make_settings, records_envelope, records_source, write_file
+from helpers import make_settings, records_envelope, records_source, write_settings
 
 from health_mcp.config import load_settings
 from health_mcp.server import create_server, health_info_create_tool
 from health_mcp.sibling import SiblingClient
+
+pytestmark = pytest.mark.django_db
 
 REGISTRY = [
     {"code": "body_weight", "unit": "kg", "use": ["log"]},
@@ -38,7 +40,8 @@ def writing_settings(tmp_path, monkeypatch, **extra):
         "writes": {"enabled": True, "collections": ["memory", "measurements"]},
         **extra,
     }
-    return load_settings(write_file(tmp_path, document))
+    write_settings(document)
+    return load_settings()
 
 
 def post_client(tmp_path, handler, **kwargs):
@@ -287,7 +290,6 @@ def test_a_registry_entry_this_build_does_not_know_is_reported_not_refused(tmp_p
 
 def test_a_registry_version_change_is_reported_and_survives_a_restart(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("HEALTH_MCP_SETTINGS", str(tmp_path / "settings.json"))
     first = source_with(tmp_path, {"health": {"status": "ok", "registry_version": 1}})
     assert "registry_changed" not in run(first.status())
 
@@ -407,7 +409,6 @@ def test_measurements_rows_are_cached_until_the_cache_is_dropped(tmp_path):
 
 def test_the_tool_is_absent_when_writes_are_off(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("HEALTH_MCP_SETTINGS", str(tmp_path / "settings.json"))
     settings = make_settings(
         tmp_path, records_api_url="https://records.test", records_api_token="t"
     )
@@ -429,7 +430,8 @@ def test_the_tool_is_registered_and_refuses_an_unknown_collection_by_name(tmp_pa
 def test_memory_is_writable_even_when_the_file_does_not_list_it(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     document = {"writes": {"enabled": True, "collections": ["measurements"]}}
-    settings = load_settings(write_file(tmp_path, document))
+    write_settings(document)
+    settings = load_settings()
     assert "memory" in settings.write_collections()
 
 

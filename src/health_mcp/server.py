@@ -13,6 +13,7 @@ from datetime import date, timedelta
 from typing import Annotated, Any, Literal
 
 import pandas as pd
+from asgiref.sync import sync_to_async
 from fastmcp import FastMCP
 from fastmcp.server.auth import AuthProvider
 from fastmcp.server.middleware import Middleware, MiddlewareContext
@@ -21,13 +22,13 @@ from pydantic import Field
 from . import __version__, priority
 from . import analysis as A
 from . import sources as registry
-from .config import WRITE_COLLECTIONS, Settings, load_settings
+from .config import WRITE_COLLECTIONS, Settings, load_settings, read_setting
 from .log import configure_logging
 from .sources.base import AGENTS_ALL, DateStr, Source
 from .sources.openwearables import OpenWearablesSource
 from .sources.records import RecordsSource
 from .sources.strong import StrongSource
-from .store import CacheStore
+from .store import CACHE_TTL_MINUTES, CacheStore
 from .utils import filter_range, parse_date, today_local, validate_range
 
 log = logging.getLogger("health_mcp.server")
@@ -428,8 +429,8 @@ async def compose_profile(
         context = {
             "available": False,
             "note": (
-                "health-info is not configured; goals, constraints and regimen live there "
-                "(RECORDS_API_URL/RECORDS_API_TOKEN)."
+                "health-info is not configured; enter its URL and token on the sources page "
+                "(/sources). Goals, constraints and regimen live in health-info."
             ),
         }
     openwearables = sources.get("openwearables")
@@ -452,7 +453,7 @@ async def compose_profile(
     return {
         "person": person,
         "context": context,
-        "disabled": settings.disabled_metrics() if settings else [],
+        "disabled": settings.disabled_categories() if settings else [],
         **versions,
     }
 
@@ -533,18 +534,18 @@ async def compose_goal_progress(
         validate_range(start_date, end_date)
     except ValueError as exc:
         return {"error": str(exc)}
-    if metric == "weight" and settings and "body_weight" in settings.disabled_metrics():
+    if metric == "weight" and settings and "body_weight" in settings.disabled_categories():
         return {
             "error": (
-                "body_weight is intentionally not recorded: it is switched off in the "
-                "settings file, so there is no weight progress to report"
+                "body_weight is intentionally not recorded: it is switched off on the "
+                "settings page, so there is no weight progress to report"
             )
         }
-    if metric != "weight" and settings and "workout_sessions" in settings.disabled_metrics():
+    if metric != "weight" and settings and "workout_sessions" in settings.disabled_categories():
         return {
             "error": (
-                "workout_sessions is intentionally not recorded: it is switched off in the "
-                "settings file, so there is no workout progress to report"
+                "workout_sessions is intentionally not recorded: it is switched off on the "
+                "settings page, so there is no workout progress to report"
             )
         }
     openwearables = sources.get("openwearables")
@@ -883,7 +884,7 @@ async def compose_status(
         "tool_count": tool_count,
         "sources": per_source,
         "skipped": dict(skipped or {}),
-        "disabled_metrics": settings.disabled_metrics(),
+        "disabled_categories": settings.disabled_categories(),
         "cache": cache.info(),
         "context": context,
     }
@@ -913,7 +914,7 @@ def compose_data_quality(
             "enabled": True,
             "cache_entries": block.get("files", 0),
             "newest_entry_age_hours": block.get("newest_age_hours"),
-            "cache_ttl_hours": cache.ttl_hours(name),
+            "cache_ttl_minutes": CACHE_TTL_MINUTES,
         }
     return {
         "today": today_local(settings.tz),
@@ -939,7 +940,7 @@ def compose_refresh(sources: Mapping[str, Source], source: str = "all") -> dict[
 
 
 def health_info_create_tool(sources: Mapping[str, Source], settings: Settings) -> Any:
-    """The one write tool: one collection per call, validated against the settings file."""
+    """The one write tool: one collection per call, validated against the settings document."""
 
     async def health_info_create(
         fields: Annotated[
@@ -963,7 +964,7 @@ def health_info_create_tool(sources: Mapping[str, Source], settings: Settings) -
 
         What belongs here: memory holds the agent's own conclusions, symptoms and check-ins
         hold events, measurements hold numbers. A note is the person's own text, written only
-        if the settings file lists that collection, and clinical intent is never authored
+        if the settings document lists that collection, and clinical intent is never authored
         here. Nothing is ever deleted.
         """
         records = sources.get("records")
@@ -973,7 +974,7 @@ def health_info_create_tool(sources: Mapping[str, Source], settings: Settings) -
             allowed = list(settings.write_collections())
             if collection in WRITE_COLLECTIONS:
                 return {
-                    "error": f"{collection} is not enabled for writes in the settings file",
+                    "error": f"{collection} is not enabled for writes; tick it in the admin",
                     "allowed": allowed,
                 }
             return {"error": f"Unknown collection {collection!r}", "allowed": allowed}
@@ -991,7 +992,7 @@ def create_server(
 ) -> FastMCP:
     settings = settings or load_settings()
     plan = registry.plan_sources(settings)
-    cache_store = cache or CacheStore(settings.cache_dir, registry.ttls(settings))
+    cache_store = cache or CacheStore(settings.cache_dir)
     built: dict[str, Source] = (
         dict(sources)
         if sources is not None
@@ -1183,7 +1184,9 @@ def create_server(
 
     async def reload_sources() -> dict[str, Any]:
         """Apply the saved file: swap the sources, then the tool list, without a restart."""
-        fresh = load_settings()
+        # A source token lives in the database, so the read is an ORM call, which Django
+        # refuses on the event loop.
+        fresh = await sync_to_async(load_settings, thread_sensitive=True)()
         next_plan = registry.plan_sources(fresh)
         rebuilt = registry.build_sources(fresh, cache_store, plan=next_plan)
         dropped = [source for name, source in built.items() if rebuilt.get(name) is not source]
@@ -1195,8 +1198,8 @@ def create_server(
         )
         for field in Settings.model_fields:
             setattr(settings, field, getattr(fresh, field))
-        settings._file = fresh._file
-        cache_store.ttls.update(registry.ttls(settings))
+        settings._document = fresh._document
+        settings._unreadable_tokens = fresh._unreadable_tokens
         mcp.instructions = instructions_for(sorted(built))
         apply_tools()
         for source in dropped:
@@ -1213,26 +1216,17 @@ def create_server(
 
 
 def _selection(tool: Any, settings: Settings) -> Any:
-    """The one filter around every registered tool: no disabled metric key in its answer.
+    """The one filter around every registered tool: no switched-off category in its answer.
 
     The list is read per call, so a save applies to the next call without a rebuild.
     """
     name = getattr(tool, "__name__", "")
-    signature = inspect.signature(tool)
 
     @functools.wraps(tool)
     async def wrapper(*args: Any, **kwargs: Any) -> Any:
-        disabled = settings.disabled_metrics()
+        disabled = settings.disabled_categories()
         if disabled:
-            metric_arg: str | None = None
-            if name == "get_timeseries":
-                try:
-                    bound = signature.bind_partial(*args, **kwargs)
-                    raw_metric = bound.arguments.get("metric")
-                    metric_arg = str(raw_metric) if raw_metric is not None else None
-                except TypeError:
-                    pass
-            refused = priority.disabled_tool_error(name, disabled, metric_arg=metric_arg)
+            refused = priority.disabled_tool_error(name, disabled)
             if refused is not None:
                 return refused
         return priority.apply_disabled(await tool(*args, **kwargs), disabled)
@@ -1241,17 +1235,24 @@ def _selection(tool: Any, settings: Settings) -> Any:
 
 
 def main() -> None:
+    """One boot path: Django first, the database second, then the transport."""
     import sys
 
+    from django.core.management import call_command
+
+    from .asgi import prepare
+
+    prepare()
+    call_command("migrate", verbosity=0, interactive=False)
+    # `django.setup()` installs Django's own logging config, which drops the JSON handler,
+    # and the loader warns about an imported legacy document as it runs. Configure first,
+    # on stderr: stdio speaks JSON-RPC on stdout, and the transport is not known yet.
+    configure_logging(read_setting("LOG_LEVEL") or "INFO")
     settings = load_settings()
     if settings.mcp_transport == "http":
         import uvicorn
-        from django.core.management import call_command
 
-        from .asgi import create_app, prepare
-
-        prepare()
-        call_command("migrate", verbosity=0, interactive=False)
+        from .asgi import create_app
 
         configure_logging(settings.log_level, stream=sys.stdout)
         log.info(
