@@ -11,6 +11,7 @@ import secrets
 from datetime import datetime, timedelta
 from typing import Any
 
+from cryptography.fernet import InvalidToken
 from django.conf import settings
 from django.contrib.auth.models import User
 from django.core.exceptions import PermissionDenied
@@ -19,7 +20,8 @@ from django.db.models.signals import pre_delete, pre_save
 from django.dispatch import receiver
 from django.utils import timezone
 
-from health_mcp.config import hash_token
+from health_mcp.config import SETTINGS_ROW, hash_token
+from health_mcp.crypto import decrypt_secret, encrypt_secret
 
 TOKEN_PREFIX = 8
 MAX_TOKEN_NAME = 64
@@ -116,3 +118,81 @@ def _keep_an_administrator_on_save(sender: Any, instance: Any, **_: Any) -> None
 def _keep_an_administrator_on_delete(sender: Any, instance: Any, **_: Any) -> None:
     if instance.is_superuser and instance.is_active and not _other_admins(instance):
         raise PermissionDenied("This is the last active administrator; make another one first")
+
+
+# Source configuration models
+SOURCE_NAMES = ("omron", "openwearables", "strong", "records")
+
+
+class SourceConfig(models.Model):
+    """One source's stored configuration. Its token is `MultiFernet` ciphertext.
+
+    The column is the only place a token exists, and `token` is the only way to read
+    it: `__str__` and the default `__repr__` name the row and nothing else. Whether a
+    source is switched on belongs to the settings document, not to this table.
+    """
+
+    name = models.CharField(max_length=32, unique=True, choices=[(n, n) for n in SOURCE_NAMES])
+    url = models.CharField(max_length=512, blank=True, default="")
+    owner_id = models.CharField(max_length=256, blank=True, default="")
+    user_id = models.CharField(max_length=256, blank=True, default="")
+    _encrypted_token = models.TextField(blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = "Source Configuration"
+        verbose_name_plural = "Source Configurations"
+
+    def __str__(self) -> str:
+        return self.name
+
+    @property
+    def has_token(self) -> bool:
+        return bool(self._encrypted_token)
+
+    @property
+    def token_readable(self) -> bool:
+        """Whether this process holds a key that opens the stored token."""
+        if not self._encrypted_token:
+            return False
+        try:
+            decrypt_secret(self._encrypted_token)
+        except InvalidToken:
+            return False
+        return True
+
+    @property
+    def token(self) -> str:
+        """The stored token, decrypted. A value this key ring cannot open raises."""
+        if not self._encrypted_token:
+            return ""
+        return decrypt_secret(self._encrypted_token)
+
+    @token.setter
+    def token(self, value: str | None) -> None:
+        self._encrypted_token = encrypt_secret(value) if value else ""
+
+
+class SettingsRow(models.Model):
+    """The whole settings document, as `config.SettingsDocument` validated JSON.
+
+    One row, pinned to `SETTINGS_ROW` in `save`, so the table cannot hold a second
+    document that would be silently ignored. The pydantic document stays the only
+    reader and the only validator of this column.
+    """
+
+    id = models.PositiveSmallIntegerField(primary_key=True, default=SETTINGS_ROW, editable=False)
+    document = models.JSONField(default=dict)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = "Settings"
+        verbose_name_plural = "Settings"
+
+    def __str__(self) -> str:
+        return "settings"
+
+    def save(self, *args: Any, **kwargs: Any) -> None:
+        self.pk = SETTINGS_ROW
+        super().save(*args, **kwargs)

@@ -14,47 +14,60 @@ and is designed to run locally (stdio) or as a container behind a reverse proxy
 
 ## Data sources
 
-| Source | Data | Access |
+| Source | Data | Configured on |
 | --- | --- | --- |
-| [Open Wearables](https://openwearables.io) | sleep, weight, activity, recovery, workouts, health scores, time series, identity/body data | `OW_API_KEY`, `OW_USER_ID`, `OW_BASE_URL` |
-| [strong-data](https://github.com/MartinWa/strong-data) | lifting sessions, sets, volume, records, yearly progress | `STRONG_API_URL`, `STRONG_API_TOKEN` |
-| health-info | authored context: person, goals, programme, conditions, injuries, regimen, doses, measurements, symptoms, check-ins, notes, labs | `RECORDS_API_URL`, `RECORDS_API_TOKEN` |
-| omron-data | blood pressure (systolic, diastolic, pulse) and body composition (weight, BMI, fat, muscle, water, visceral fat, metabolism, impedance, temperature) | `OMRON_API_URL`, `OMRON_API_TOKEN` |
+| [Open Wearables](https://openwearables.io) | sleep, weight, activity, recovery, workouts, health scores, time series, identity/body data | `/sources` |
+| [strong-data](https://github.com/MartinWa/strong-data) | lifting sessions, sets, volume, records, yearly progress | `/sources` |
+| [health-info](https://github.com/MartinWa/health-info) | authored context: person, goals, programme, conditions, injuries, regimen, doses, measurements, symptoms, check-ins, notes, labs | `/sources` |
+| [omron-data](https://github.com/MartinWa/omron-data) | blood pressure (systolic, diastolic, pulse) and body composition (weight, BMI, fat, muscle, water, visceral fat, metabolism, impedance, temperature) | `/sources` |
 
-Every source is optional and switched on in two ways: its credentials in the
-environment, or `enabled` in the settings file (see [Settings](#settings)). With no
-source configured the server still starts: every composite reports what is missing,
-`get_status` answers `sources: {}` with the reason each one is absent, and `/settings`
-is the page that repairs an empty install. A new source is a module under `sources/`
-that implements the `base.py` contract, plus three registrations: its entry in `MODULES`
-in `sources/__init__.py`, its fields and `SOURCE_FIELDS` line in `config.py`, and — when
-it overlaps a metric another source already answers — an order in `priority.ORDER`.
+Every source is optional and switched on in one way, on `/sources`: its url, ids and
+token, plus the `enabled` tick (see [Settings](#settings)). No environment variable
+configures a source. With no source configured the server still starts: every
+composite reports what is missing, `get_status` answers `sources: {}` with the reason each
+one is absent, and `/sources` is the page that repairs an empty install. A new source is a
+module under `sources/` that implements the `base.py` contract, plus three registrations:
+its entry in `MODULES` in `sources/__init__.py`, its fields and `SOURCE_FIELDS` line in
+`config.py`, and — when it overlaps a metric another source already answers — an order in
+`priority.ORDER`.
 
 Reads are `GET` everywhere by construction, not by trust: `sources/` reads with GET
 only, except the one `post` in `sources/records.py`, and
 `tests/test_sources_readonly.py` fails the build if a read becomes a write. The one
 write path is aimed at `health-info`: `health_info_create` creates a single row in one
-of its collections when the settings file enables writes, through the same client.
+of its collections when the stored settings document enables writes, through the same
+client.
 Nothing anywhere issues PUT or DELETE, and a bug can add a wrong row but never remove
 the row it came from. Two of the APIs reject a non-GET themselves; `health-info` does
 not, which is exactly why the rule lives in this repository.
 
-Sources are resolved from the settings file and the environment. One `INFO` line and
+Sources are resolved from the database, and nothing else. One `INFO` line and
 `get_status.skipped` name what is live and why the rest is missing:
 
 ```json
 {"message": "sources", "enabled": ["openwearables", "strong"],
- "skipped": {"records": "RECORDS_API_URL and RECORDS_API_TOKEN must both be set"}}
+ "skipped": {"records": "..."}}
 ```
 
-`refresh_cache` clears one source's namespace without touching the others. The server
-keeps no authored data and does no lifting CSV parsing — `strong-data` imports the
-Strong export, and this server only reads its API.
+A skipped source carries the fields it still needs, and they are all filled in on
+`/sources`.
+
+A cached upstream response is reused for five minutes and then fetched again, for every
+source and every query window. That is fixed: there is no TTL field on `/sources`, no key
+for it in the settings document and no variable, because freshness should not be a knob.
+The interval is deliberately short for local sources — an export added to omron-data is in
+the next answer within five minutes, with no restart and no cache purge. `refresh_cache`
+does clear one source's namespace before that, without touching the others, and the files
+themselves are swept on write: one older than `max(4 × 5 minutes, 30 days)` goes, which is
+thirty days in practice, and a namespace is capped at 500 files.
+
+The server keeps no authored data and does no lifting CSV parsing — `strong-data` imports
+the Strong export, and this server only reads its API.
 
 ## Setup
 
 ```bash
-cp .env.example .env   # fill in whichever sources you have
+cp .env.example .env   # the server's own settings; sources are entered on /sources
 uv sync
 ```
 
@@ -68,8 +81,17 @@ deployment sets its own zone). Open Wearables UTC timestamps are converted to
 Local stdio, for an MCP client such as pi or OpenCode:
 
 ```bash
+export HEALTH_MCP_SECRET_KEY="$(python -c 'import secrets; print(secrets.token_urlsafe(48))')"
+export HEALTH_MCP_ENCRYPTION_KEYS="$(python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')"
 uv run python -m health_mcp.server
 ```
+
+Both keys are needed here too: one boot path migrates the database and reads the stored
+settings row before the transport is chosen, so stdio starts exactly as a `manage.py`
+command does. Generate each key once and keep it — a new `HEALTH_MCP_ENCRYPTION_KEYS`
+leaves the stored source tokens unreadable. stdio has no page, so a source is entered
+in one HTTP-mode run against the same database; both transports then read the same
+`SourceConfig` rows, and no environment variable configures a source.
 
 Streamable HTTP, for the container or a remote client:
 
@@ -77,6 +99,7 @@ Streamable HTTP, for the container or a remote client:
 MCP_TRANSPORT=http \
 MCP_BEARER_TOKENS="pi:$(printf %s "$TOKEN" | sha256sum | cut -d' ' -f1)" \
 HEALTH_MCP_SECRET_KEY="$(python -c 'import secrets; print(secrets.token_urlsafe(48))')" \
+HEALTH_MCP_ENCRYPTION_KEYS="$(python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')" \
 uv run python -m health_mcp.server
 ```
 
@@ -91,29 +114,54 @@ where the stream carries nothing else.)
   fails closed when both are empty.
 - The MCP endpoint is `MCP_PATH` (default `/mcp`).
 - Django answers every path but `MCP_PATH`. `GET`/`HEAD` on `/`, `/healthz` and
-  `/static/app.css` are anonymous; `/accounts/login/`, `/settings`, `/tokens` and
-  `/admin/` are the session cookie's, and an anonymous visit is redirected to the login
-  page. `/mcp` takes the bearer header only. HTTP mode refuses to start with neither an
+  `/static/app.css` are anonymous; `/accounts/login/`, `/sources`, `/settings`,
+  `/tokens` and `/admin/` are the session cookie's, and an anonymous visit is redirected
+  to the login page. `/mcp` takes the bearer header only. HTTP mode refuses to start with neither an
   account nor a token.
+- `HEALTH_MCP_DATA_DIR` (default `data/`) is where the state lives: `db.sqlite3` —
+  accounts, sessions, bearer tokens, source configurations and the settings document —
+  and `registry.json`. `HEALTH_MCP_DB` names the database file itself and wins over the
+  directory.
 - One process, one cache. Do not run multiple workers: the cache has no
   cross-process locking.
 
 ## Settings
 
-The settings surface is one file, `data/settings.json`, named by
-`HEALTH_MCP_SETTINGS`: `/settings` writes it in HTTP mode, and in stdio mode you edit
-it by hand. Three layers apply, highest first: an environment variable, its `_FILE`
-companion (a path whose contents are the value), then the file. A field the
-environment owns is shown read-only on the page: a save that silently did nothing
-would be worse than a page that says who owns it.
+The settings surface is one row in the database, `web_settingsrow`, holding the whole document as
+JSON: URLs, `enabled`, source ids, categories, priority, writes. Each source's API
+token is not in it — that lives in `SourceConfig`, encrypted (see [the encryption
+key](#the-encryption-key)). There is no settings file any more: a `settings.json` an older version
+wrote — `data/settings.json`, or the path in `HEALTH_MCP_SETTINGS` — is imported into that row on
+the first read, while no row exists yet, and then deleted; a malformed one is left where it is
+with an error rather than destroyed. An environment variable, its `_FILE` companion (a path whose
+contents are the value), then the stored document, highest first. A source field is the one
+exception: the environment does not reach it at all, so its url and ids come from the
+document and its token from `SourceConfig`. A field the environment owns is shown read-only on the
+page: a save that silently did nothing would be worse than a page that says who owns it.
 
-`/settings` in HTTP mode edits the four sources — url, token and enabled for each,
-plus `user_id` for Open Wearables, `owner_id` for strong-data and a cache TTL for the
-other three — the metrics you do not want recorded, and which source answers a metric
-when more than one has it. It writes atomically, mode `0600`, and reloads the running
-server: the next tool call uses the new credentials and the tool list is reconciled
-without a restart. A client that keeps its old tool list needs to reconnect; the page
-says so.
+Two pages write that row in HTTP mode, each holding its own half of it:
+
+- `/sources` is one collapsed card per source — `omron-data`, `Open Wearables`,
+  `strong-data` and `health-info` — each a single row with the name as plain text, a badge
+  for how reachable it is, and an `Edit` link. `Edit` opens that one card at
+  `/sources?edit=<source>`: a `Project page` link to that source's own project, an
+  `Enabled` box, the url and token, plus `user_id` for Open Wearables and `owner_id` for
+  strong-data, and `Save` beside `Cancel`. `Save` writes that whole card and redirects to
+  the plain list — no `?edit=`, so a refresh cannot resend it — with `Applied.` at the
+  top; `Cancel` goes back without writing, and a refused save keeps the card open naming
+  what is missing. An unknown `?edit=` opens nothing. Switching a source
+  off is `Edit`, untick `Enabled`, `Save`. The token lives in the database, encrypted: its
+  field only reports whether one is stored — `set`, `not set`, or `unreadable with this
+  key` — and when one is stored a `Clear the stored token` box removes it on the next
+  save. Every other field goes to the settings document.
+- `/settings` edits the categories served, and which source answers one when more than
+  one has it.
+
+Either page writes the whole row, carrying the other page's section over unchanged, and
+reloads the running server: the next tool call uses the new credentials and the tool list
+is reconciled without a restart. A client that keeps its old tool list needs to reconnect;
+the page says so. A source with an empty url, token or user id cannot be saved as enabled:
+the save is refused, the card stays open, and the refusal names what is still missing.
 
 The session cookie is signed with `HEALTH_MCP_SECRET_KEY` (or
 `HEALTH_MCP_SECRET_KEY_FILE`), which HTTP mode requires: without it the process refuses
@@ -123,23 +171,54 @@ believed and the cookie marked `Secure`. `*` buys no trust here. Writes are addi
 checked against `Origin` (or `Sec-Fetch-Site: same-origin`), and a cross-origin `POST` is
 `403`.
 
-The file holds three switches worth knowing:
+The document holds three switches worth knowing:
 
-- `metrics.disabled` — a list of metrics the person does not want filled. Their keys
-  are dropped from every tool answer, and `get_profile`/`get_status` list them so the
-  agent stops asking. `summary.missing` keeps meaning "not filled yet".
-- `priority` — per metric, the source order. The first source with a value for a
+- `categories.disabled` — the data categories this installation does not serve. The
+  tools whose whole answer is one category refuse, the category's keys are dropped from
+  every other answer, and `get_profile`/`get_status` list them so the agent stops asking.
+  `summary.missing` keeps meaning "not filled yet". The eight health-info metrics are
+  also categories; the other eight are one source's data that a metric registry has no
+  code for. A document that still says `metrics` is read and rewritten as `categories`.
+- `priority` — per category, the source order. The first source with a value for a
   local day wins it; two readings on a day are not averaged. A change of source is
   reported as a `seam` with its step, so a scale swap shows up as a change instead of
   a silent jump. Everything else has one owner and is not a choice.
 - `writes` — `enabled` plus the health-info collections `health_info_create` may
-  write. The page shows this block but does not edit it: change it in the file.
+  write. The page shows this block but does not edit it: change it in the admin at
+  `/admin/`, on the one settings row, which revalidates the whole document on save.
   `memory` is always allowed. Writing `measurements` needs health-info to serve
   `/api/v1/metrics`; a metric code it does not list, or one it does not accept as
   `log`, is refused here before anything is sent.
 
-In stdio mode there is no page: edit the same file by hand. The same validation
-applies, and an unknown source, metric or collection is refused by name.
+In stdio mode there is no page, but the same row is read: `prepare()`, `migrate` and
+`load_settings()` run before the transport is chosen. An unknown source, metric or
+collection in the stored document is refused by name.
+
+### The encryption key
+
+A source token is not in that document. It lives in `web.SourceConfig._encrypted_token`,
+encrypted with Fernet (AES-128-CBC + HMAC-SHA256) from `cryptography`. The key comes from
+`HEALTH_MCP_ENCRYPTION_KEYS`, or from `HEALTH_MCP_ENCRYPTION_KEYS_FILE`, read the way the
+other secrets are, so `.env` works too. Generate one and export it wherever the server
+runs:
+
+```bash
+export HEALTH_MCP_ENCRYPTION_KEYS="$(python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')"
+```
+
+Keep the value: it has to be the same on the next start, or the stored tokens no longer
+open. A run without a valid key refuses to start, exactly as it does without
+`HEALTH_MCP_SECRET_KEY`. It is deliberately not derived from the session key: rotating
+one leaves the other alone, and a leaked `HEALTH_MCP_SECRET_KEY` does not decrypt tokens.
+The variable takes a comma-separated list: the first key encrypts new values, the rest
+only decrypt, which is what makes rotation a list edit. To rotate, prepend the new key,
+restart, re-save each source's token on `/sources` so it moves under the new key, then
+remove the old key from the list. Lose every key and the stored tokens cannot be
+recovered: they have to be entered again on `/sources`.
+
+A `settings.json` from an older version is imported once and deleted, but the `token` it
+carries is not: it is dropped, with a log line naming the source. Enter it again on
+`/sources`, which is the only place a token is kept.
 
 ## Accounts and tokens
 
@@ -157,17 +236,20 @@ uv run python manage.py migrate            # first run only; the server also doe
 uv run python manage.py createsuperuser    # prompts for a name, an e-mail and a password
 ```
 
-Both import the Django settings, so they need `HEALTH_MCP_SECRET_KEY` (or its `_FILE`)
-in the environment, exactly as HTTP mode does; without it the command stops with an
-error rather than creating an account. Keep the key out of `.env` — the suite's
-"refuses to start without one" test fails on the host if it is there — and export it,
-or put it in `.env.dev` for the container.
+Both import the Django settings, so they need `HEALTH_MCP_SECRET_KEY` and
+`HEALTH_MCP_ENCRYPTION_KEYS` (or their `_FILE` companions) in the environment, exactly as
+the server does; without them the command stops with an error rather than creating an
+account. Keep the keys out of `.env` — the suite's "refuses to start without one" test
+fails on the host if one is there — and export them, or put them in `.env.dev` for the
+container.
 
 That account is an administrator, so `/admin/` opens for it: create, disable, promote
 and delete accounts, and set a password. The last active administrator cannot be
-disabled, demoted or deleted, so the admin cannot lock itself out. Accounts and tokens
-live in SQLite at `data/db.sqlite3`, or wherever `HEALTH_MCP_DB` points. Django hashes
-the passwords; nothing is stored in plaintext.
+disabled, demoted or deleted, so the admin cannot lock itself out. Accounts, sessions,
+bearer tokens, source configurations and the settings row all live in one SQLite file:
+`db.sqlite3` in `HEALTH_MCP_DATA_DIR` (`data/` by default), or wherever `HEALTH_MCP_DB`
+points. Django hashes the passwords, `/tokens` keeps only a digest of each bearer token,
+and the source tokens in `SourceConfig` are encrypted at rest.
 
 - `/tokens` is every signed-in person's own page: name a token, give it an expiry in
   days or none, and copy the secret that is shown once. Only a sha256 digest and an
@@ -193,19 +275,39 @@ is in the database, so a restart does not clear it.
 ## Upgrading
 
 From a release that still had `SOURCES`: the variable is replaced by `enabled` per
-source in `data/settings.json`, or on the settings page, and the old variable is ignored
+source in the settings document, or on the sources page, and the old variable is ignored
 without a word. An installation that used it to serve one source now serves every
 source whose credentials are present.
 
-HTTP mode now requires `HEALTH_MCP_SECRET_KEY` (or its `_FILE`) and refuses to start
-without it. The container check in `tools/check_container.sh` passes a synthetic one,
-alongside `HEALTH_MCP_SETTINGS=/tmp/settings.json`, so a local copy of that command
-needs the same two variables. `HEALTH_MCP_TRUSTED_PROXY` must be an address, and `*`
-buys no trust here, unlike one of the sibling apps. The sibling apps' variable names
-have no counterpart: their `*_TRUSTED_PROXY` and `<APP>_SECRET_KEY` are different
-names, so a `.env` copied from omron-data or strong-data starts with no `Secure` cookie
-and no signing key. `HEALTH_MCP_SETTINGS`, `HEALTH_MCP_SECRET_KEY` and
-`HEALTH_MCP_TRUSTED_PROXY` are read from `.env` as well as from the real environment.
+Every start now requires `HEALTH_MCP_SECRET_KEY` (or its `_FILE`) and
+`HEALTH_MCP_ENCRYPTION_KEYS`, in either transport, and refuses without them. The
+container check in `tools/check_container.sh` passes a synthetic pair, alongside a tmpfs
+over the data directory, so a local copy of that command needs the same variables.
+`HEALTH_MCP_TRUSTED_PROXY` must be an address, and `*` buys no trust here, unlike one of
+the sibling apps. The sibling apps' variable names have no counterpart: their
+`*_TRUSTED_PROXY` and `<APP>_SECRET_KEY` are different names, so a `.env` copied from
+omron-data or strong-data starts with no `Secure` cookie and no signing key.
+`HEALTH_MCP_DATA_DIR`, `HEALTH_MCP_DB`, `HEALTH_MCP_SECRET_KEY`,
+`HEALTH_MCP_TRUSTED_PROXY` and `HEALTH_MCP_ENCRYPTION_KEYS` are read from `.env` as well
+as from the real environment.
+
+Two moves land together. Source tokens left `data/settings.json` for `SourceConfig`,
+encrypted with the new `HEALTH_MCP_ENCRYPTION_KEYS`; and the rest of the document left
+the file for the settings row. Generate the key and export it, or point
+`HEALTH_MCP_ENCRYPTION_KEYS_FILE` at a key file, before the first start: a run without a
+valid key refuses to start, in either transport, because both now boot the same way. A
+`data/settings.json` (or the path in `HEALTH_MCP_SETTINGS`) is imported once on that
+start and deleted, so a later start reads the row; a token in it is dropped rather than
+moved, and is entered again on `/sources`. Nothing writes a settings file any more.
+
+The environment no longer configures a source either: `OW_*`, `STRONG_*`, `RECORDS_*` and
+`OMRON_*` are read by nothing, and no `_FILE` companion is read for them. The cache TTL
+went the same way: `CACHE_TTL_HOURS` and the per-source `*_CACHE_TTL_HOURS` names are
+read by nothing, a `cache_ttl_hours` still stored in the settings document is dropped on
+read with one log line naming the source, and the next save writes the document without
+it. An installation
+that relied on `.env` for a source enters its url, its user or owner id and its token once
+on `/sources`, where both transports then find them.
 
 ## Tools
 
@@ -229,11 +331,10 @@ type** in Open Wearables — `sleep` there is a 400, so use `get_sleep_summary` 
 | Any source | `get_status`, `get_data_quality`, `refresh_cache` |
 | health-info writes | `health_info_create` (registered only when `writes.enabled`) |
 
-Open Wearables tools need the `OW_*` variables, the lifting tools need
-`STRONG_API_*`, the context tools need `RECORDS_API_*`, the blood-pressure and
-body tools need `OMRON_API_*`, and the composites use whichever of them are
-configured. `get_status` and `refresh_cache` are registered
-whenever the server starts.
+Open Wearables tools need an Open Wearables source, the lifting tools need `strong-data`,
+the context tools need `health-info`, the blood-pressure and body tools need `omron-data`,
+and the composites use whichever of them are configured on `/sources`. `get_status` and
+`refresh_cache` are registered whenever the server starts.
 
 `get_profile` answers from `health-info`'s own `/summary`, so goals, programme,
 constraints and the list of what is *not* recorded yet all come from one call, and
@@ -251,10 +352,10 @@ both the requested span and the cap — an upstream failure keeps
 `get_status`, `cache_age_hours: null` means nothing is cached yet and the source
 block says so with `cache_empty: true`. `get_data_quality` answers the cache
 question without calling upstream, so it replies with every source down: per
-source, how many cached queries it holds and how old the newest one is against
-its TTL, plus the `skip_reason` of a source this deployment does not serve. Each
-cached query is keyed by its own window, so the age is the newest entry the
-source holds and not a promise that the next call is a cache hit.
+source, how many cached queries it holds, how old the newest entry is and the fixed
+`cache_ttl_minutes`, plus the `skip_reason` of a source this deployment does not serve.
+Each cached query is keyed by its own window, so the age is the newest entry the source
+holds and not a promise that the next call is a cache hit.
 A single Open Wearables block that fails (for example an upstream 500 on activity)
 is named in `missing` as `openwearables.<block>` and carries the upstream message
 in its `error` field, so a broken source never reads as "no data". A block whose
@@ -355,9 +456,9 @@ Goals, environment, programme, constraints, the regimen, doses, measurements,
 symptoms, check-ins, notes, labs and memory are authored in `health-info`, a
 separate self-hosted service, and read here over its API. Authoring stays in that
 service's own UI. This server stores nothing of its own, and its one write tool,
-`health_info_create`, creates rows in the collections the settings file enables —
+`health_info_create`, creates rows in the collections the settings document enables —
 memory for conclusions, symptoms and check-ins for events, measurements for numbers.
-Notes are not enabled by default, and are only written if the settings file lists
+Notes are not enabled by default, and are only written if the settings document lists
 `notes` among the writable collections. Nothing is ever deleted.
 
 `get_profile` is one call to its `/summary`, which returns the person block (age,
@@ -381,10 +482,12 @@ docker build -t health-mcp:dev .
 ```
 
 The image runs as `1000:100`, exposes port 8000, and writes only under the
-`CACHE_DIR` mount and the settings file's directory (`data/` by default), which has to
-be a writable volume for `/settings` to save. It mounts no authored data at all. It disables
-FastMCP's update check and banner (`FASTMCP_CHECK_FOR_UPDATES=off`), so the
-service makes no egress beyond its configured upstream APIs. The build applies
+`CACHE_DIR` mount and the data directory (`HEALTH_MCP_DATA_DIR`, `data/` by default),
+which has to be a writable volume for `/sources` and `/settings` to save. That directory
+holds `db.sqlite3` — the accounts, sessions, source configurations and the settings
+row — and `registry.json`. It mounts no authored data at all, and disables FastMCP's
+update check and banner (`FASTMCP_CHECK_FOR_UPDATES=off`), so the service makes no egress
+beyond its configured upstream APIs. The build applies
 Debian point-release fixes and drops pip and the ensurepip wheels, because the
 server installs and runs through uv alone. Pin the base images by digest at
 deploy time via `--build-arg PYTHON_IMAGE=... --build-arg UV_IMAGE=...`. The
@@ -453,14 +556,16 @@ docker compose -f compose.development.yaml restart app     # after editing src/
 `/` redirects to `/settings`, which sends a browser without a session to the login page;
 `/healthz` stays anonymous and `/mcp` takes the bearer header.
 
-The container reads the gitignored `.env` from the working copy, so the sources and
-`TZ` come from there. Two more values go in `.env.dev`, which compose passes as the
-environment and which takes the same two names the HTTP example above sets:
-`HEALTH_MCP_SECRET_KEY`, without which HTTP mode refuses to start, and
-`MCP_BEARER_TOKEN`, a token `/mcp` accepts without any account existing. Keep them out
-of `.env`: a secret key there makes the suite's "refuses to start without one" test
-fail on the host. The venv lives at `/opt/venv`, outside the bind mount, so the
-mounted `src/` is the editable install and `data/` stays on the host.
+The container reads the gitignored `.env` from the working copy, so the server's own
+settings and `TZ` come from there; the sources do not, they are configured on `/sources`.
+Three more values go in `.env.dev`, which compose passes as the
+environment and which takes the same names the HTTP example above sets:
+`HEALTH_MCP_SECRET_KEY`, without which HTTP mode refuses to start,
+`HEALTH_MCP_ENCRYPTION_KEYS`, which it also refuses to start without and cannot read a
+stored token without, and `MCP_BEARER_TOKEN`, a token `/mcp` accepts without any
+account existing. Keep them out of `.env`: a key there makes the suite's "refuses to
+start without one" test fail on the host. The venv lives at `/opt/venv`, outside the
+bind mount, so the mounted `src/` is the editable install and `data/` stays on the host.
 `HEALTH_MCP_DEV_PORT` moves the published port off 8040.
 
 `planning/` is private working material and is not tracked. Tests use synthetic

@@ -1,10 +1,12 @@
 # Security
 
 Health MCP is an aggregation layer over personal health data. It holds no database
-of its own: it reads its configured sources with `GET`, shapes the results and caches
-raw responses on local disk, and can create a single row in `health-info` when the
-settings file enables writes. Run it for a single trusted operator and never expose it
-without the bearer-auth HTTP mode behind TLS.
+of health data: it reads its configured sources with `GET`, shapes the results and
+caches raw responses on local disk, and can create a single row in `health-info` when
+the settings document enables writes. Its SQLite database holds accounts, sessions,
+bearer-token digests, the encrypted source tokens and the settings document itself. Run
+it for a single trusted operator and never expose it without the bearer-auth HTTP mode
+behind TLS.
 
 ## Reporting a vulnerability
 
@@ -35,6 +37,30 @@ data is not sufficient. An optional test may read a live source when credentials
 present and is skipped otherwise; committed tests never do. CI fails if personal data
 or a secret value is present (`bash scripts/pii_audit.sh`).
 
+## Source tokens at rest
+
+- Each source's API token is stored in SQLite, in `web.SourceConfig._encrypted_token`,
+  encrypted with Fernet (AES-128-CBC + HMAC-SHA256) from `cryptography`. The settings
+  document carries no token and no environment variable supplies one: a `settings.json`
+  from an older version is imported once and deleted, a token in it is dropped rather
+  than imported, and the token is entered on `/sources`, the only place one is kept. Both
+  transports boot the same way and read the same rows.
+- The key comes from `HEALTH_MCP_ENCRYPTION_KEYS` — comma-separated, the first key
+  encrypting and the rest only decrypting — or from `HEALTH_MCP_ENCRYPTION_KEYS_FILE`,
+  read like the other secrets. A run refuses to start without a valid key, in either
+  transport. It is deliberately not derived from `HEALTH_MCP_SECRET_KEY`, so a leaked
+  session key decrypts nothing.
+- `db.sqlite3` is the one sensitive file: accounts, password hashes, live sessions,
+  bearer-token digests, the encrypted source tokens and the settings document. A stolen
+  copy on its own shows the settings — source URLs, what is enabled, the categories and
+  priority orders — and the source tokens only as ciphertext, but it also carries
+  sessions that stay live credentials until they expire or the session key rotates. Add
+  the encryption key and it is the tokens in plaintext, so keep the key out of the
+  directory you back up: that database plus that key is the whole story.
+- Losing every key corrupts nothing, but the stored tokens are then unrecoverable and
+  have to be entered again on `/sources`. Rotate by prepending a new key, restarting,
+  re-saving each token on `/sources` and then dropping the old key.
+
 ## What the server does and does not protect
 
 - Sources read with `GET` only, except the one `post` in `sources/records.py`, and
@@ -43,13 +69,14 @@ or a secret value is present (`bash scripts/pii_audit.sh`).
   `health-info` token does carry write scope upstream, which is why it is the
   credential to protect.
 - HTTP mode fails closed: with neither `MCP_BEARER_TOKENS` nor `MCP_BEARER_TOKEN` set it
-  refuses to start, and so does it without `HEALTH_MCP_SECRET_KEY`. Tokens are stored
-  as SHA-256 digests, compared in constant time and never logged.
+  refuses to start, and so does it without `HEALTH_MCP_SECRET_KEY` or a valid
+  `HEALTH_MCP_ENCRYPTION_KEYS`. Bearer tokens are stored as SHA-256 digests, compared in
+  constant time and never logged.
 - Three routes are anonymous: `GET`/`HEAD /healthz`, `GET`+`POST /accounts/login/` and
-  `POST /accounts/logout/`. `/settings` takes the session cookie or the bearer header;
-  `/mcp` takes the header only.
-- The `/settings` cookie is not a token digest but a signed session: `HttpOnly`,
-  `SameSite=Strict`, `Path=/settings`, no `Max-Age`, and `Secure` only when the request
+  `POST /accounts/logout/`. `/sources` and `/settings` take the session cookie or the
+  bearer header; `/mcp` takes the header only.
+- The pages' cookie is not a token digest but a signed session: `HttpOnly`,
+  `SameSite=Strict`, `Path=/`, no `Max-Age`, and `Secure` only when the request
   is HTTPS or `HEALTH_MCP_TRUSTED_PROXY` names the proxy that said so. Rotating
   `HEALTH_MCP_SECRET_KEY` revokes every browser. A `POST` must carry a same-origin
   `Origin` or `Sec-Fetch-Site: same-origin`, so the page that rewrites credentials
@@ -58,22 +85,26 @@ or a secret value is present (`bash scripts/pii_audit.sh`).
 - Tool arguments and results are never logged; only name, duration and status are.
 - Returning data to a model moves it to that provider. Treat every consumer's logs,
   transcripts and memory as another copy of the same health data.
-- Authored context lives in `health-info`, not here, and the cache is local. That
-  service's token (`RECORDS_API_TOKEN`) is the credential to protect: it can write
-  there, and a leaked one grants write access to the whole authored record, not only
-  the reads made here. Cache files contain raw upstream responses: protect them like
+- Authored context lives in `health-info`, not here, and the cache is local. The token
+  stored for that source on `/sources` is the credential to protect: it can write there,
+  and a leaked one grants write access to the whole authored record, not only the reads
+  made here. Cache files contain raw upstream responses: protect them like
   the data they came from, and clear them with `refresh_cache` or by deleting the
   directory.
 - The image runs as `1000:100` and makes no egress beyond the configured source APIs;
   the FastMCP update check and banner are disabled. Pin base images by digest at
-  deploy time. `data/` must be writable for the settings page to save: it holds the
-  source tokens you entered there, so a volume backup is a credential backup. Prefer
-  the environment or a `_FILE` for secrets, which win over the file.
+  deploy time. The data directory (`HEALTH_MCP_DATA_DIR`, `data/` by default) must be
+  writable for the settings pages to save: it holds `db.sqlite3` and `registry.json`. A
+  backup of that one database is the install's accounts, sessions, configuration and
+  ciphertext; add the encryption key and it is the source tokens too, so keep the key in
+  the environment or a `_FILE` outside that directory rather than beside the file it
+  protects.
 
 ## Self-hosting
 
 Keep the service on a private network behind a TLS reverse proxy, with one bearer token
-per consumer so a token can be revoked alone. Set `HEALTH_MCP_SECRET_KEY`, and name the
-proxy in `HEALTH_MCP_TRUSTED_PROXY` so the settings cookie is `Secure`; `*` is refused.
+per consumer so a token can be revoked alone. Set `HEALTH_MCP_SECRET_KEY` and
+`HEALTH_MCP_ENCRYPTION_KEYS`, and name the proxy in `HEALTH_MCP_TRUSTED_PROXY` so the
+settings cookie is `Secure`; `*` is refused.
 Do not run multiple workers: the cache has no cross-process locking. Report problems
 with `get_status`, which shows configured sources without printing credentials.

@@ -1,8 +1,13 @@
 """The metric vocabulary, the per-day source resolver and the selection filter.
 
-Pure: no I/O. health-info owns the metric registry, so the eight codes and the
+Pure: no I/O. health-info owns the metric registry, so the eight metric codes and the
 spellings they accept are copied from its `METRIC_ALIASES` verbatim rather than
 invented here, and this is the only place in this repository they appear.
+
+A *category* is one kind of data this server serves. Eight of them are health-info
+metrics, which a second source can also fill; the rest are only ever one source's data
+and exist so the person can say "I do not record this". Every category drops its answer
+keys from every payload and refuses the tools whose whole payload it is.
 """
 
 from __future__ import annotations
@@ -11,7 +16,8 @@ from collections.abc import Iterable, Mapping, Sequence
 from datetime import date
 from typing import Any
 
-# code -> every spelling health-info accepts for it (`records/registries.py`).
+# code -> every spelling health-info accepts for it (`records/registries.py`). A code
+# here is a health-info metric; a code absent here is served by one source only.
 SPELLINGS: dict[str, tuple[str, ...]] = {
     "blood_pressure": ("blood_pressure", "bp", "bloodpressure"),
     "body_fat_pct": ("body_fat_pct", "bf", "body_fat"),
@@ -22,11 +28,12 @@ SPELLINGS: dict[str, tuple[str, ...]] = {
     "waist_cm": ("waist_cm", "waist"),
     "workout_sessions": ("workout_sessions", "workout", "workouts", "sessions"),
 }
-CODES: tuple[str, ...] = tuple(SPELLINGS)
 
-# code -> the answer keys that metric fills, at any depth. Written out because the
+# code -> the answer keys that category fills, at any depth. Written out because the
 # name differs per tool (`weight` in one answer, `weight_kg` in another) and a blood
-# pressure panel has no shared stem.
+# pressure panel has no shared stem. Only leaf names no other category uses belong here:
+# `sessions`, `hours`, `days`, `points` and `count` sit in payloads of several
+# categories, so a category that listed one would strip another's data.
 ANSWER_KEYS: dict[str, tuple[str, ...]] = {
     "blood_pressure": (
         "blood_pressure",
@@ -45,13 +52,191 @@ ANSWER_KEYS: dict[str, tuple[str, ...]] = {
     "systolic_bp": ("systolic", "systolic_bp", "categories"),
     "waist_cm": ("waist", "waist_cm"),
     "workout_sessions": ("workout_sessions", "workouts"),
+    "sleep": (
+        "sleep",
+        "sleep_hours",
+        "sleep_efficiency_pct",
+        "avg_hours",
+        "avg_efficiency",
+        "avg_efficiency_pct",
+        "avg_deep_min",
+        "avg_rem_min",
+        "avg_light_min",
+        "avg_awake_min",
+        "deep_min",
+        "rem_min",
+        "light_min",
+        "awake_min",
+        "stages",
+        "is_nap",
+        "nights",
+        "main_sessions",
+    ),
+    "activity": (
+        "activity",
+        "steps",
+        "avg_steps",
+        "avg_active_kcal",
+        "avg_total_kcal",
+        "total_active_minutes",
+        "avg_active_minutes",
+        "avg_sedentary_minutes",
+        "total_distance_km",
+        "avg_distance_km",
+        "distance",
+        "active_energy",
+        "total_floors",
+        "days_with_activity",
+    ),
+    "recovery": (
+        "recovery",
+        "recovery_score",
+        "avg_score",
+        "scores",
+        "avg_hrv_ms",
+        "avg_hrv_sdnn_ms",
+        "avg_hrv_rmssd_ms",
+        "heart_rate_variability_rmssd",
+        "oxygen_saturation",
+        "avg_spo2",
+        "avg_resting_hr",
+        "resting_heart_rate_bpm",
+    ),
+    "health_scores": (),
+    "lifting": (
+        "lifting",
+        "lifting_volume_kg",
+        "lifting_sets",
+        "last_session",
+        "total_volume_kg",
+        "total_volume_t",
+        "volume_kg",
+        "top_weight_kg",
+        "est_1rm_kg",
+        "best_est_1rm_kg",
+        "best_est_1rm",
+        "top_weight",
+        "weekly_volume",
+        "weekly_truncated",
+        "weekly_partial_note",
+        "sessions_per_week",
+        "avg_volume_per_session",
+        "avg_session_min",
+        "days_since_last_session",
+        "top_exercises",
+        "muscle_balance",
+        "max_reps",
+        "reps",
+        "rpe",
+        "sets",
+        "set_count",
+        "set_time",
+        "set_order",
+        "exercise",
+        "muscle",
+        "muscle_group",
+        "workout_name",
+        "duration_min",
+        "records",
+        "record_rows",
+        "records_truncated",
+        "record_definition",
+        "bucket",
+        "bucket_start",
+        "group_by",
+        "dimension",
+        "share_pct",
+        "sessions_are_summed_per_exercise",
+        "totals_by_year",
+        "year",
+        "as_of",
+        "pace",
+        "pace_definition",
+        "ytd",
+        "last_year_to_date",
+        "projected",
+        "needed_per_week",
+        "curve",
+        "cumulative_sessions",
+        "cumulative_volume_kg",
+        "day_of_year",
+        "weeks",
+        "acwr",
+        "baseline_4w",
+        "flag",
+        "suggestions",
+        "known_exercise",
+        "sets_omitted",
+        "sets_hint",
+        "next_offset",
+        "limit",
+        "moving_avg_4w",
+        "groups",
+        "change_pct",
+    ),
+    "medicine": (
+        "expected",
+        "taken",
+        "skipped",
+        "unlogged",
+        "doses_logged",
+        "by_substance",
+        "n_substances",
+        "subjects",
+        "subjects_truncated",
+    ),
+    "labs": ("panels", "last_collected_at", "narrative"),
+    "timeline": (),
 }
+# shortcut: a timeseries request for only switched-off series answers an empty `by_type`
+# instead of a refusal; map its `types` argument to a category if an agent keeps asking.
+CODES: tuple[str, ...] = tuple(ANSWER_KEYS)
 
-# Tools whose entire payload is one metric: refused when that metric is switched off.
-TOOL_METRIC: dict[str, str] = {
+# The page's headings. Every code appears in exactly one group, so a new category cannot
+# be left without a checkbox.
+GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "Body",
+        (
+            "body_weight",
+            "body_fat_pct",
+            "waist_cm",
+            "blood_pressure",
+            "systolic_bp",
+            "diastolic_bp",
+            "pulse",
+        ),
+    ),
+    ("Activity and sleep", ("sleep", "activity", "recovery", "health_scores")),
+    ("Training", ("workout_sessions", "lifting")),
+    ("Records", ("medicine", "labs", "timeline")),
+)
+
+# Tools whose entire payload is one category: refused when that category is switched off.
+# A composite tool that mixes categories is filtered by `ANSWER_KEYS` instead.
+TOOL_CATEGORY: dict[str, str] = {
     "get_weight_trend": "body_weight",
     "get_blood_pressure": "blood_pressure",
     "get_workouts": "workout_sessions",
+    "get_sleep_summary": "sleep",
+    "get_sleep_sessions": "sleep",
+    "get_activity_summary": "activity",
+    "get_recovery_summary": "recovery",
+    "get_health_scores": "health_scores",
+    "get_lifting_summary": "lifting",
+    "get_lifting_trend": "lifting",
+    "get_lifting_breakdown": "lifting",
+    "get_lifting_sessions": "lifting",
+    "get_exercise_detail": "lifting",
+    "get_lifting_records": "lifting",
+    "get_lifting_sets": "lifting",
+    "get_yearly_progress": "lifting",
+    "get_workload": "lifting",
+    "get_medicine_logs": "medicine",
+    "get_medication_adherence": "medicine",
+    "get_medicine_impact": "medicine",
+    "get_labs": "labs",
+    "get_health_timeline": "timeline",
 }
 
 # Default order per local day, best first: health-info's `Metric.authority` with the
@@ -62,13 +247,16 @@ ORDER: dict[str, tuple[str, ...]] = {
     "blood_pressure": ("omron", "records"),
 }
 
-_ALIASES: dict[str, str] = {
+_ALIASES: dict[str, str] = {code: code for code in CODES} | {
     spelling: code for code, spellings in SPELLINGS.items() for spelling in spellings
 }
 
-# A lifted load and the body weight are different quantities that share a leaf name, so these
-# are dropped only where they sit under a lifting key: `static.weight_kg` is the body weight.
-LIFTED_KEYS: frozenset[str] = frozenset({"weight_kg", "top_weight_kg", "volume_kg", "est_1rm_kg"})
+# A lifted load, or a distance covered with one, and the body reading it shares a leaf name
+# with are different quantities, so these are dropped only where they sit under a lifting key:
+# `static.weight_kg` is the body weight and `by_type.distance` the walked distance.
+LIFTED_KEYS: frozenset[str] = frozenset(
+    {"weight_kg", "top_weight_kg", "volume_kg", "est_1rm_kg", "distance"}
+)
 _LIFTING_MARKS: tuple[str, ...] = ("set", "record", "lift", "exercise")
 
 
@@ -78,29 +266,24 @@ def is_lifted(path: Sequence[str]) -> bool:
 
 
 def normalise(name: str) -> str | None:
-    """The registry code a settings file entry names, or None when it names nothing."""
+    """The category code a settings document entry names, or None when it names nothing."""
     return _ALIASES.get(str(name).strip().casefold())
 
 
 def require(name: str) -> str:
     code = normalise(name)
     if code is None:
-        raise ValueError(f"Unknown metric {name!r}; valid codes: {', '.join(CODES)}")
+        raise ValueError(f"Unknown category {name!r}; valid codes: {', '.join(CODES)}")
     return code
 
 
-def disabled_tool_error(
-    tool_name: str, disabled: Iterable[str], *, metric_arg: str | None = None
-) -> dict[str, str] | None:
-    """Refuse a dedicated single-metric tool when its metric is switched off."""
-    off = set(disabled)
-    code = TOOL_METRIC.get(tool_name)
-    if code is None and tool_name == "get_timeseries" and metric_arg is not None:
-        code = normalise(metric_arg)
-    if code and code in off:
+def disabled_tool_error(tool_name: str, disabled: Iterable[str]) -> dict[str, str] | None:
+    """Refuse a tool whose whole payload is a switched-off category."""
+    code = TOOL_CATEGORY.get(tool_name)
+    if code and code in set(disabled):
         return {
             "error": (
-                f"{code} is intentionally not recorded: it is switched off in the settings file"
+                f"{code} is intentionally not recorded: it is switched off on the settings page"
             )
         }
     return None

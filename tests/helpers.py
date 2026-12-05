@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import json
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -20,9 +18,6 @@ def make_settings(tmp_path: Any, **overrides: Any) -> Settings:
     base: dict[str, Any] = {
         "_env_file": None,
         "cache_dir": str(tmp_path / "cache"),
-        "cache_ttl_hours": 24,
-        "strong_cache_ttl_hours": 6,
-        "records_cache_ttl_hours": 1,
         "tz": "Europe/Berlin",
         "default_max_points": 200,
         "default_page_limit": 50,
@@ -62,11 +57,11 @@ def both_settings(tmp_path: Any, **overrides: Any) -> Settings:
     )
 
 
-def write_file(tmp_path: Any, document: dict[str, Any]) -> Path:
-    """A synthetic settings document, at a path the loader takes."""
-    path = tmp_path / "settings.json"
-    path.write_text(json.dumps(document), encoding="utf-8")
-    return path
+def write_settings(document: dict[str, Any]) -> None:
+    """A synthetic settings document, stored where the loader reads it: the row."""
+    from health_mcp.config import SettingsDocument, save_settings
+
+    save_settings(SettingsDocument.model_validate(document))
 
 
 def envelope(**values: Any) -> dict[str, Any]:
@@ -261,7 +256,7 @@ def records_source(
     resolved = settings or records_settings(tmp_path)
     return RecordsSource(
         resolved,
-        CacheStore(tmp_path / "cache", {"records": resolved.records_cache_ttl_hours}),
+        CacheStore(tmp_path / "cache"),
         client=records_client(handler, base_url=base_url, token=token),
     )
 
@@ -314,7 +309,7 @@ def omron_source(
     resolved = settings or omron_settings(tmp_path)
     return OmronSource(
         resolved,
-        CacheStore(tmp_path / "cache", {"omron": resolved.omron_cache_ttl_hours}),
+        CacheStore(tmp_path / "cache"),
         client=SiblingClient(
             "omron",
             "https://omron.example.com",

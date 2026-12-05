@@ -85,15 +85,6 @@ def configured_modules(settings: Settings) -> list[SourceSpec]:
     return list(plan_sources(settings).enabled)
 
 
-def ttls(settings: Settings) -> dict[str, int]:
-    return {
-        "openwearables": settings.cache_ttl_hours,
-        "strong": settings.strong_cache_ttl_hours,
-        "records": settings.records_cache_ttl_hours,
-        "omron": settings.omron_cache_ttl_hours,
-    }
-
-
 def build_sources(
     settings: Settings, cache: CacheStore, *, plan: Plan | None = None
 ) -> dict[str, Source]:
@@ -103,7 +94,7 @@ def build_sources(
 
 
 def log_sources(plan: Plan) -> None:
-    """One startup line naming what is live, so a missing file is not invisible."""
+    """One startup line naming what is live, so a missing source is not invisible."""
     log.info(
         "sources",
         extra={
@@ -114,4 +105,4 @@ def log_sources(plan: Plan) -> None:
         },
     )
     if not plan.enabled:
-        log.warning("no source is configured; set one up on /settings or in .env")
+        log.warning("no source is configured; set one up on /sources")

@@ -4,6 +4,7 @@ version = "0.3.0"
 description = "MCP server for personal health data (Open Wearables + strong-data)"
 requires-python = ">=3.11"
 dependencies = [
+    "cryptography>=43",
     "django>=5.2,<5.3",
     "django-axes[ipware]>=9,<10",
     "fastmcp>=4,<5",

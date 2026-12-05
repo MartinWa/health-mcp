@@ -69,8 +69,10 @@ STYLES = """
 
   h1,
   h2,
-  h3 {
+  h3,
+  legend {
     margin: 0;
+    padding: 0;
     line-height: 1.25;
   }
 
@@ -229,6 +231,48 @@ STYLES = """
     gap: 0.75rem;
   }
 
+  .source-card {
+    padding: 0.6rem 1rem;
+  }
+
+  .source-card .card-head {
+    align-items: center;
+    flex-wrap: nowrap;
+    gap: 0.6rem;
+  }
+
+  .source-card .card-head h3 {
+    min-inline-size: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .source-card .card-head h3 a {
+    color: inherit;
+    text-decoration: underline;
+    text-underline-offset: 0.15em;
+  }
+
+  .source-card .card-head h3 {
+    margin-inline-end: auto;
+  }
+
+  .action {
+    color: var(--muted);
+    font-size: 0.875rem;
+    text-decoration: none;
+    white-space: nowrap;
+  }
+
+  .action:hover,
+  .action:focus-visible {
+    color: var(--text);
+    text-decoration: underline;
+  }
+
+  .source-card.expanded {
+    gap: 0.55rem;
+  }
+
   .badge {
     padding: 0.1rem 0.55rem;
     color: var(--muted);
@@ -267,6 +311,42 @@ STYLES = """
     display: grid;
     gap: 0.75rem 1rem;
     grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
+  }
+
+  .source-fields {
+    display: grid;
+    gap: 0.75rem;
+    margin-block-start: 0.75rem;
+    padding-block-start: 0.75rem;
+    border-block-start: 1px solid var(--line);
+  }
+
+  .field-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.75rem;
+    margin-block-start: 0.5rem;
+  }
+
+  .check.switch {
+    display: flex;
+    flex: 0 0 auto;
+    align-items: center;
+    margin: 0;
+  }
+
+  .source-form {
+    display: grid;
+    gap: 0.75rem;
+  }
+
+  .source-card .source-form {
+    gap: 0.55rem;
+  }
+
+  label.check:has(input:disabled) {
+    color: var(--muted);
   }
 
   .field {
@@ -358,13 +438,21 @@ STYLES = """
     display: block;
   }
 
-  .metrics {
-    display: grid;
-    gap: 0 1rem;
-    grid-template-columns: repeat(auto-fill, minmax(17rem, 1fr));
+  .categories {
     margin: 0;
     padding: 0;
     border: 0;
+  }
+
+  .categories legend {
+    font-size: 1rem;
+    font-weight: 600;
+  }
+
+  .categories .checks {
+    display: grid;
+    gap: 0 1rem;
+    grid-template-columns: repeat(auto-fill, minmax(17rem, 1fr));
   }
 
   .priority {
@@ -409,6 +497,12 @@ STYLES = """
     padding-block: 0.75rem;
     background: var(--bg);
     border-block-start: 1px solid var(--line);
+  }
+
+  .card .actions {
+    position: static;
+    padding-block: 0;
+    background: none;
   }
 
   .notice {

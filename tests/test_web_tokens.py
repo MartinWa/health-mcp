@@ -72,7 +72,9 @@ def test_the_page_shows_a_new_secret_once(member: User) -> None:
     client = Client()
     assert client.login(username=USER, password=PASSWORD)
 
-    created = client.post("/tokens", {"action": "create", "name": "laptop-agent"})
+    posted = client.post("/tokens", {"action": "create", "name": "laptop-agent"})
+    assert posted.status_code == 303
+    created = client.get(posted.headers["location"])
     secret = created.context["secret"]
 
     assert secret and created.context["ok"] is True
@@ -86,8 +88,10 @@ def test_the_page_revokes_a_token(member: User) -> None:
     client = Client()
     client.login(username=USER, password=PASSWORD)
 
-    response = client.post("/tokens", {"action": "revoke", "name": "laptop-agent"})
+    posted = client.post("/tokens", {"action": "revoke", "name": "laptop-agent"})
+    assert posted.status_code == 303
 
+    response = client.get(posted.headers["location"])
     assert response.context["ok"] is True
     token.refresh_from_db()
     assert token.revoked is not None

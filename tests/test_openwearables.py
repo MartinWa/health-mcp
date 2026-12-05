@@ -16,7 +16,7 @@ def run(coro):
 
 def make_source(tmp_path, handler, suffix="main"):
     settings = ow_settings(tmp_path)
-    cache = CacheStore(tmp_path / f"cache-{suffix}", {"openwearables": 24})
+    cache = CacheStore(tmp_path / f"cache-{suffix}")
     client = ow_client(handler)
     return OpenWearablesSource(settings, cache, client=client), client
 

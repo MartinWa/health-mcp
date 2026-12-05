@@ -78,8 +78,8 @@ def configured(settings: Settings) -> bool:
 
 def skip_reason(settings: Settings) -> str:
     if not settings.source_enabled(NAME):
-        return "disabled in the settings file"
-    return "OW_API_KEY, OW_USER_ID and OW_BASE_URL must all be set"
+        return "disabled on the settings page"
+    return "the URL, the user id and the token must all be entered on the settings page"
 
 
 class OpenWearablesSource:
@@ -632,7 +632,7 @@ class OpenWearablesSource:
         """Body composition (latest values) plus averaged vitals and point readings."""
         try:
             key = f"body-{average_period}-{latest_window_hours}"
-            cached = self.cache.read_json(self.cache_namespace, key, ttl_hours=1)
+            cached = self.cache.read_json(self.cache_namespace, key)
             payload = cached.get("payload") if isinstance(cached, dict) else None
             if not isinstance(payload, dict):
                 payload = await self._client.body(
@@ -644,7 +644,6 @@ class OpenWearablesSource:
                     self.cache_namespace,
                     key,
                     {"fetched_at": time.time(), "payload": payload},
-                    ttl_hours=1,
                 )
             out = A.body_summary(payload)
             out["as_of"] = today_local(self.tz)

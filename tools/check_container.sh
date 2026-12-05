@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
-# Start an image with synthetic configuration and check its HTTP contract:
-# anonymous /healthz, bearer auth on /mcp, and a read-only non-root runtime.
+# Start an image with synthetic configuration and check its HTTP contract: anonymous
+# /healthz, bearer auth on /mcp, and a read-only non-root runtime. HTTP mode refuses to
+# start without a session key and an encryption key, so both are fixed below; the Fernet
+# key is what opens the source token the /sources step stores. That step is the only way
+# in: no environment variable configures a source, so the check writes one through the
+# page and reads it back rather than expecting a source to appear by itself. The root
+# filesystem is read-only, so the default data directory (data/, i.e. /app/data) and the
+# cache are tmpfs mounts; mode=1777 because the mount replaces the image's 1000-owned
+# directory.
 set -euo pipefail
 
 image=${1:?usage: check_container.sh IMAGE}
@@ -24,16 +31,12 @@ container=$(
   docker run --detach --name "$name" --network none --read-only \
     --cap-drop ALL --security-opt no-new-privileges:true \
     --tmpfs /tmp:rw,noexec,nosuid \
+    --tmpfs /app/data:rw,noexec,nosuid,mode=1777 \
     --env CACHE_DIR=/tmp/cache \
-    --env HEALTH_MCP_SETTINGS=/tmp/settings.json \
     --env HEALTH_MCP_SECRET_KEY=synthetic-ci-settings-key-0123456789abcdef \
+    --env HEALTH_MCP_ENCRYPTION_KEYS=c3ludGhldGljLWNpLWVuY3J5cHRpb24ta2V5LTMyYiE= \
     --env MCP_TRANSPORT=http \
     --env MCP_BEARER_TOKEN=synthetic-ci-token-never-used-for-runtime \
-    --env OW_API_KEY=synthetic-ci-key \
-    --env OW_USER_ID=synthetic-ci-user \
-    --env OW_BASE_URL=http://127.0.0.1:9 \
-    --env RECORDS_API_URL=http://127.0.0.1:9 \
-    --env RECORDS_API_TOKEN=synthetic-ci-token-never-used-for-runtime \
     "$image"
 )
 
@@ -185,7 +188,7 @@ if b"/accounts/logout/" not in page:
     print("FAIL: the cookie session did not reach the settings page", file=sys.stderr)
     sys.exit(1)
 
-save_fields = [("metric", code) for code in (
+save_fields = [("category", code) for code in (
     "blood_pressure",
     "body_fat_pct",
     "body_weight",
@@ -195,8 +198,6 @@ save_fields = [("metric", code) for code in (
     "waist_cm",
     "workout_sessions",
 )]
-save_fields += [(f"sources.{name}.enabled", "on") for name in
-                ("omron", "openwearables", "strong", "records")]
 save_fields += [("csrfmiddlewaretoken", csrf_field(page))]
 save = urllib.request.Request(
     f"{origin}/settings",
@@ -204,18 +205,78 @@ save = urllib.request.Request(
     headers={"Origin": origin, "Referer": f"{origin}/settings"},
     method="POST",
 )
+# A save answers 303 and the browser follows with a GET of ?saved=<marker>, so the
+# confirmation is rendered by that GET: the opener follows the redirect, and the URL it
+# ends on is asserted too, because a 200 with the notice straight from the POST would be
+# the resubmission this flow exists to prevent.
 try:
     with opener.open(save, timeout=5) as response:
         saved = response.read()
+        saved_url = response.geturl()
 except urllib.error.HTTPError as error:
     print(f"FAIL: saving settings answered {error.code}", file=sys.stderr)
+    sys.exit(1)
+if not saved_url.endswith("/settings?saved=settings"):
+    print(f"FAIL: saving settings ended at {saved_url}, not the redirect's GET", file=sys.stderr)
     sys.exit(1)
 if b"Applied." not in saved:
     print("FAIL: saving settings was not confirmed", file=sys.stderr)
     sys.exit(1)
 
+# A source is configured on /sources and nowhere else: the page writes its url and ids
+# into the settings document and its token, encrypted, into its own row. A card there is
+# collapsed until ?edit= names it, so the list is read for the Edit link and the form for
+# its fields. Saving one here proves that path works in the image — the save answers 303
+# to /sources?saved=<source>, and the notice is rendered by that GET — and reading the card
+# back proves the container's key ring opens the stored token rather than failing at the
+# first request.
+listing = opener.open(f"{origin}/sources", timeout=10).read()
+if b"/sources?edit=omron" not in listing:
+    print("FAIL: the collapsed omron-data card offers no Edit link", file=sys.stderr)
+    sys.exit(1)
+sources_page = opener.open(f"{origin}/sources?edit=omron", timeout=10).read()
+source_fields = [
+    ("csrfmiddlewaretoken", csrf_field(sources_page)),
+    ("source", "omron"),
+    ("field", "all"),
+    ("sources.omron.enabled", "on"),
+    ("sources.omron.url", "https://omron.test"),
+    ("sources.omron.token", "synthetic-ci-omron-token"),
+]
+store = urllib.request.Request(
+    f"{origin}/sources",
+    data=urllib.parse.urlencode(source_fields).encode(),
+    headers={"Origin": origin, "Referer": f"{origin}/sources"},
+    method="POST",
+)
+try:
+    with opener.open(store, timeout=30) as response:
+        stored = response.read()
+        stored_url = response.geturl()
+except urllib.error.HTTPError as error:
+    print(f"FAIL: configuring a source answered {error.code}", file=sys.stderr)
+    sys.exit(1)
+if not stored_url.endswith("/sources?saved=omron"):
+    print(f"FAIL: saving the source ended at {stored_url}, not the redirect's GET", file=sys.stderr)
+    sys.exit(1)
+if b"Applied." not in stored:
+    print("FAIL: configuring a source was not confirmed", file=sys.stderr)
+    sys.exit(1)
+readback = opener.open(f"{origin}/sources?edit=omron", timeout=30).read()
+if b'placeholder="set"' not in readback:
+    print(
+        "FAIL: the stored source token did not read back as set; the container cannot "
+        "open what it wrote",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+if b'value="https://omron.test"' not in readback:
+    print("FAIL: the source url did not land in the settings document", file=sys.stderr)
+    sys.exit(1)
+
 print(
     f"Container contract OK (authenticated /mcp returned {authenticated}, "
-    f"settings saved, version {reported['version']})."
+    f"settings saved, a source configured on /sources and its token read back, "
+    f"version {reported['version']})."
 )
 PY

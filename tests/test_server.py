@@ -14,7 +14,7 @@ from helpers import (
     records_settings,
     records_source,
     strong_settings,
-    write_file,
+    write_settings,
 )
 
 from health_mcp import sources as registry
@@ -32,6 +32,9 @@ from health_mcp.server import (
     create_server,
 )
 from health_mcp.store import CacheStore
+from health_mcp.web.source_config import set_source_config
+
+pytestmark = pytest.mark.django_db
 
 
 def run(coro):
@@ -220,7 +223,8 @@ def test_checkin_does_not_leak_openwearables_weight_when_priority_excludes_it(
     tmp_path, monkeypatch
 ):
     monkeypatch.chdir(tmp_path)
-    settings = load_settings(write_file(tmp_path, {"priority": {"weight": ["omron"]}}))
+    write_settings({"priority": {"weight": ["omron"]}})
+    settings = load_settings()
     ow = FakeSource(
         "openwearables",
         daily={"weight_kg": 80.1, "sleep_hours": 7.2},
@@ -257,7 +261,7 @@ def test_correlation_composite_needs_both_sources():
 
 def test_status_composite_reports_sources_cache_and_today(tmp_path):
     settings = both_settings(tmp_path, tz="Europe/Berlin")
-    cache = CacheStore(tmp_path / "cache", {"strong": 6})
+    cache = CacheStore(tmp_path / "cache")
     out = run(
         compose_status(
             {
@@ -362,7 +366,7 @@ def test_in_memory_client_lists_tools_and_calls_one_per_source(tmp_path):
         raise AssertionError(path)
 
     settings = strong_settings(tmp_path)
-    cache = CacheStore(tmp_path / "cache", {"strong": 6})
+    cache = CacheStore(tmp_path / "cache")
     source = StrongSource(settings, cache, client=strong_client(handler))
     mcp = create_server(settings, sources={"strong": source})
 
@@ -410,35 +414,38 @@ def test_status_names_the_sources_that_were_skipped(tmp_path):
     status = run(go())
     assert set(status.data["sources"]) == {"openwearables", "strong"}
     assert "records" in status.data["skipped"]
-    assert "RECORDS_API_URL" in status.data["skipped"]["records"]
+    assert (
+        status.data["skipped"]["records"]
+        == "the URL and the token must both be entered on the settings page"
+    )
     assert status.data["server_version"] == __import__("health_mcp").__version__
 
 
 def test_data_quality_reports_the_cache_and_names_a_skipped_source(tmp_path):
-    cache = CacheStore(tmp_path / "cache", {"strong": 6, "records": 1})
+    cache = CacheStore(tmp_path / "cache")
     settings = make_settings(tmp_path, sources="strong,records")
     out = compose_data_quality(
         {"strong": FakeSource("strong")},
         cache,
         settings,
-        {"records": "RECORDS_API_URL and RECORDS_API_TOKEN must both be set"},
+        {"records": "the URL and the token must both be entered on the settings page"},
     )
     assert out["sources"]["strong"] == {
         "enabled": True,
         "cache_entries": 0,
         "newest_entry_age_hours": None,
-        "cache_ttl_hours": 6,
+        "cache_ttl_minutes": 5,
     }
     assert out["sources"]["records"] == {
         "enabled": False,
-        "skip_reason": "RECORDS_API_URL and RECORDS_API_TOKEN must both be set",
+        "skip_reason": "the URL and the token must both be entered on the settings page",
     }
     assert out["timezone"] == "Europe/Berlin"
     assert "not the age of the entry a particular query will read" in out["note"]
 
 
 def test_data_quality_counts_the_entries_and_ages_the_newest(tmp_path):
-    cache = CacheStore(tmp_path / "cache", {"strong": 6})
+    cache = CacheStore(tmp_path / "cache")
     cache.write_json("strong", "summary", {"payload": {}})
     cache.write_json("strong", "detail", {"payload": {}})
     settings = make_settings(tmp_path)
@@ -468,28 +475,32 @@ def test_data_quality_answers_over_mcp_without_calling_a_source(tmp_path):
     assert out["sources"]["openwearables"]["enabled"] is True
     assert out["sources"]["strong"]["newest_entry_age_hours"] is None
     assert out["sources"]["records"]["enabled"] is False
-    assert "RECORDS_API_URL" in out["sources"]["records"]["skip_reason"]
+    assert (
+        out["sources"]["records"]["skip_reason"]
+        == "the URL and the token must both be entered on the settings page"
+    )
 
 
-def test_a_zero_source_start_warns_once_about_the_settings_page(tmp_path, caplog):
+def test_a_zero_source_start_warns_once_about_the_sources_page(tmp_path, caplog):
     with caplog.at_level(logging.WARNING):
         create_server(make_settings(tmp_path))
     mentions = [
-        record.getMessage() for record in caplog.records if "/settings" in record.getMessage()
+        record.getMessage() for record in caplog.records if "/sources" in record.getMessage()
     ]
     assert len(mentions) == 1
+    assert mentions[0] == "no source is configured; set one up on /sources"
 
 
+# A reload reads the row from a worker thread, which a wrapping test transaction blocks.
+@pytest.mark.django_db(transaction=True)
 def test_a_failed_reload_leaves_the_previous_sources_in_place(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("HEALTH_MCP_SETTINGS", str(tmp_path / "settings.json"))
     settings = make_settings(
         tmp_path, omron_api_url="https://omron.test", omron_api_token="omron-token"
     )
     mcp = create_server(settings)
-    write_file(
-        tmp_path, {"sources": {"strong": {"url": "https://strong.test", "token": "synthetic"}}}
-    )
+    write_settings({"sources": {"strong": {"url": "https://strong.test"}}})
+    set_source_config("strong", token="synthetic")
 
     def boom(*args, **kwargs):
         raise RuntimeError("the new settings could not build a source")
@@ -526,7 +537,8 @@ def test_workout_goal_progress_still_needs_openwearables(tmp_path):
 
 def test_a_switched_off_workout_metric_is_refused_by_goal_progress(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    settings = load_settings(write_file(tmp_path, {"metrics": {"disabled": ["workouts"]}}))
+    write_settings({"metrics": {"disabled": ["workouts"]}})
+    settings = load_settings()
     out = run(compose_goal_progress({}, "2026-11-01", "2026-11-30", "workouts", 10.0, settings))
     assert "workout_sessions is intentionally not recorded" in out["error"]
 

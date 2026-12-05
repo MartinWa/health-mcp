@@ -1,8 +1,9 @@
 """Django settings for the pages half of health-mcp.
 
 FastMCP owns `/mcp`; Django owns accounts, sessions, tokens and the settings page.
-The signing key is the `HEALTH_MCP_SECRET_KEY` HTTP mode already requires, and
-`create_app` still refuses to start without it.
+Two secrets are required before the pages start, and both are refused at import:
+`HEALTH_MCP_SECRET_KEY` signs the session cookie and `HEALTH_MCP_ENCRYPTION_KEYS`
+opens the source tokens the database stores.
 """
 
 from __future__ import annotations
@@ -11,11 +12,15 @@ import os
 from datetime import timedelta
 from pathlib import Path
 
-from health_mcp.config import secret_key, settings_path, trusted_proxy
+from health_mcp.config import database_path, encryption_keys, secret_key, trusted_proxy
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
 SECRET_KEY = secret_key()
+# A token in the database cannot be opened without this key ring, so a missing or
+# malformed one must stop the pages from starting. The value is not kept in a setting:
+# `manage.py diffsettings` prints custom upper-case settings, and this is a secret.
+encryption_keys()
 DEBUG = False
 
 # A reverse proxy names the host and the bearer token is the real gate on `/mcp`; this
@@ -68,7 +73,7 @@ WSGI_APPLICATION = None
 DATABASES = {
     "default": {
         "ENGINE": "django.db.backends.sqlite3",
-        "NAME": os.environ.get("HEALTH_MCP_DB") or settings_path().with_name("db.sqlite3"),
+        "NAME": database_path(),
     }
 }
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"

@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 
 import pytest
-from helpers import FakeSource, all_settings, write_file
+from helpers import FakeSource, all_settings, write_settings
 
 from health_mcp import analysis, priority
 from health_mcp.config import load_settings
 from health_mcp.server import create_server
+
+pytestmark = pytest.mark.django_db
 
 
 def test_every_spelling_resolves_to_its_registry_code():
@@ -133,6 +135,29 @@ def test_the_answer_map_covers_the_keys_the_panels_really_use():
     assert {"avg_resting_hr", "resting_heart_rate_bpm"} <= set(priority.ANSWER_KEYS["pulse"])
 
 
+def test_a_series_is_dropped_by_the_type_name_it_is_answered_under():
+    payload = {
+        "by_type": {
+            "heart_rate": {"count": 3},
+            "steps": {"count": 3},
+            "active_energy": {"count": 3},
+            "distance": {"count": 3},
+            "heart_rate_variability_rmssd": {"count": 3},
+        }
+    }
+    activity = priority.apply_disabled(payload, ["activity"])["by_type"]
+    assert set(activity) == {"heart_rate", "heart_rate_variability_rmssd"}
+    recovery = priority.apply_disabled(payload, ["recovery"])["by_type"]
+    assert set(recovery) == {"heart_rate", "steps", "active_energy", "distance"}
+
+
+def test_a_lifted_distance_survives_where_the_walked_distance_does_not():
+    payload = {"by_type": {"distance": {"count": 3}}, "records": [{"distance": 500.0}]}
+    dropped = priority.apply_disabled(payload, ["activity"])
+    assert "distance" not in dropped["by_type"]
+    assert dropped["records"] == [{"distance": 500.0}]
+
+
 def test_nothing_is_dropped_when_nothing_is_disabled():
     payload = {"weight": {"start_kg": 80.0}}
     assert priority.apply_disabled(payload, []) == payload
@@ -249,9 +274,10 @@ def _metric_names() -> set[str]:
     return {name.casefold() for name in names}
 
 
-def _settings(tmp_path, monkeypatch, disabled_metrics: list[str]):
+def _settings(tmp_path, monkeypatch, disabled: list[str]):
     monkeypatch.chdir(tmp_path)
-    return load_settings(write_file(tmp_path, {"metrics": {"disabled": disabled_metrics}}))
+    write_settings({"categories": {"disabled": disabled}})
+    return load_settings()
 
 
 def _stub_server(settings):
@@ -380,8 +406,29 @@ def test_real_omron_tools_drop_disabled_metrics_and_bp_categories(tmp_path, monk
     assert "bmi" in answers["get_body_composition"]["metrics"]
 
     # Disabling only systolic_bp drops systolic and AHA systolic categories.
-    settings._file.metrics.disabled = ["systolic_bp"]
+    settings._document.categories.disabled = ["systolic_bp"]
     bp = _answers(mcp)["get_blood_pressure"]
     assert "systolic" not in bp
     assert "categories" not in bp
     assert "diastolic" in bp
+
+
+def test_every_category_sits_in_exactly_one_group():
+    grouped = [code for _heading, codes in priority.GROUPS for code in codes]
+
+    assert sorted(grouped) == sorted(priority.CODES)
+
+
+def test_a_switched_off_category_refuses_the_tools_that_are_only_it():
+    for tool, code in priority.TOOL_CATEGORY.items():
+        refusal = priority.disabled_tool_error(tool, [code])
+        assert refusal is not None and code in refusal["error"]
+        assert priority.disabled_tool_error(tool, []) is None
+
+
+def test_a_switched_off_category_leaves_the_composites_that_carry_it(tmp_path, monkeypatch):
+    answers = _answers(_stub_server(_settings(tmp_path, monkeypatch, ["sleep"])))
+
+    assert "sleep" not in answers["get_overview"]
+    assert "activity" in answers["get_overview"]
+    assert "sleep_hours" not in answers["get_daily_checkin"]

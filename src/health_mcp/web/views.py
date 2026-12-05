@@ -9,16 +9,18 @@ from __future__ import annotations
 import html
 from collections.abc import Callable
 from typing import Any
+from urllib.parse import quote
 
 from asgiref.sync import async_to_sync
 from django.contrib.auth.decorators import login_required
+from django.db import DatabaseError
 from django.http import Http404, HttpRequest, HttpResponse, HttpResponseRedirect, JsonResponse
 from django.middleware.csrf import get_token
 from django.shortcuts import render
 from django.views.decorators.http import require_http_methods
 
 from health_mcp import __version__, runtime
-from health_mcp.config import read_settings_file, save_settings_file
+from health_mcp.config import SettingsDocument, read_settings, save_settings
 from health_mcp.ui import STYLES
 from health_mcp.utils import today_local
 
@@ -58,64 +60,143 @@ def stylesheet(request: HttpRequest) -> HttpResponse:
 
 
 def _page(
-    request: HttpRequest, template: str, context: dict[str, Any], status: int = 200
+    request: HttpRequest,
+    template: str,
+    context: dict[str, Any],
+    status: int = 200,
+    *,
+    title: str = "settings",
 ) -> HttpResponse:
     context.setdefault("version", __version__)
+    context.setdefault("title", title)
     return render(request, template, context, status=status)
+
+
+Build = Callable[[Any, SettingsDocument], SettingsDocument]
+Render = Callable[..., str]
+Store = Callable[[Any], bool]
+
+
+def _see_other(target: str) -> HttpResponse:
+    """303: the browser follows with a GET, so a refresh cannot re-post."""
+    response = HttpResponse(status=303)
+    response["Location"] = target
+    return response
+
+
+def _with_marker(path: str, marker: str) -> str:
+    return f"{path}?saved={quote(marker, safe='')}" if marker else path
+
+
+def _saved_source(request: HttpRequest) -> str:
+    """The source whose card was just saved, so the redirect can say which one it was."""
+    return str(request.POST.get("source") or "")
+
+
+def _refused(
+    request: HttpRequest,
+    document: SettingsDocument,
+    render: Render,
+    csrf: str,
+    error: Any,
+    *,
+    status: int,
+    title: str = "settings",
+    edit: str | None = None,
+) -> HttpResponse:
+    availability = async_to_sync(pages.availability)()
+    broken = f'<p role="alert" class="notice">{html.escape(str(error))}</p>'
+    return _page(
+        request,
+        "settings.html",
+        {"body": broken + render(document, availability, csrf, edit=edit)},
+        status=status,
+        title=title,
+    )
 
 
 @require_http_methods(["GET", "POST"])
 @login_required
 def settings_page(request: HttpRequest) -> HttpResponse:
-    """Read or write `data/settings.json`; the run of the form is unchanged by the port."""
+    """`/settings`: the categories served, the source order, and the writes block."""
+    return _section(
+        request,
+        pages.settings_from_form,
+        pages.settings_form,
+        saved=lambda _request: "settings",
+    )
+
+
+@require_http_methods(["GET", "POST"])
+@login_required
+def sources_page(request: HttpRequest) -> HttpResponse:
+    """`/sources`: the four sources, their credentials and their reachability.
+
+    `?edit=<name>` opens that one card. An unknown name opens nothing rather than erroring,
+    so a stale link or a hand-edited URL still renders the page.
+    """
+    return _section(
+        request,
+        pages.sources_from_form,
+        pages.sources_form,
+        store=pages.store_token,
+        title="sources",
+        edit=request.GET.get("edit"),
+        saved=_saved_source,
+    )
+
+
+def _section(
+    request: HttpRequest,
+    build: Build,
+    render: Render,
+    *,
+    store: Store | None = None,
+    title: str = "settings",
+    edit: str | None = None,
+    saved: Callable[[HttpRequest], str] | None = None,
+) -> HttpResponse:
+    """Read or write the settings row for one page's section of it.
+
+    `store` is the value that is not part of the document: a source token, which the
+    sources page sends to its own table while the document stays token-free. The two
+    rows are written one after the other, so a failure in the second one says what the
+    first one already committed instead of claiming nothing happened. `edit` is the card
+    the page has open: a refusal keeps it open so the owner can fix it, a save closes it.
+    `saved` names the marker a successful save redirects with, so the confirmation is
+    rendered by a plain GET and a refresh cannot re-post.
+    """
     csrf = get_token(request)
     try:
-        current = read_settings_file()
+        current = read_settings()
     except (OSError, ValueError) as exc:
         broken = f'<p role="alert" class="notice">{html.escape(str(exc))}</p>'
-        return _page(request, "settings.html", {"body": broken}, status=500)
+        return _page(request, "settings.html", {"body": broken}, status=500, title=title)
     if request.method == "GET":
         availability = async_to_sync(pages.availability)()
-        return _page(
-            request, "settings.html", {"body": pages.settings_form(current, availability, csrf)}
-        )
-    form = request.POST
+        body = render(current, availability, csrf, edit=edit, saved=request.GET.get("saved"))
+        return _page(request, "settings.html", {"body": body}, title=title)
     try:
-        document = pages.document_from_form(form, current)
+        document = build(request.POST, current)
+        token_stored = store(request.POST) if store is not None else False
     except ValueError as exc:
-        availability = async_to_sync(pages.availability)()
-        broken = f'<p role="alert" class="notice">{html.escape(str(exc))}</p>'
-        body = broken + pages.settings_form(current, availability, csrf)
-        return _page(request, "settings.html", {"body": body}, status=400)
+        return _refused(request, current, render, csrf, exc, status=400, title=title, edit=edit)
     try:
-        save_settings_file(document)
-    except OSError as exc:
-        availability = async_to_sync(pages.availability)()
-        broken = (
-            f'<p role="alert" class="notice">Could not save the settings: '
-            f"{html.escape(str(exc))}</p>"
-        )
-        body = broken + pages.settings_form(current, availability, csrf)
-        return _page(request, "settings.html", {"body": body}, status=500)
-    applied = (
-        '<p class="notice ok" role="status">Applied. '
-        "Reconnect the client if it still shows the old tools.</p>"
-    )
+        save_settings(document)
+    except (DatabaseError, OSError) as exc:
+        error = f"Could not save the settings: {exc}."
+        if token_stored:
+            error += " The source token was stored, and nothing else was applied."
+        return _refused(request, current, render, csrf, error, status=500, title=title, edit=edit)
     try:
         if runtime.mcp is None:
             raise RuntimeError("the server is not running")
         async_to_sync(runtime.mcp.reload_sources)()  # type: ignore[attr-defined]
     except Exception as exc:
-        availability = async_to_sync(pages.availability)()
-        broken = (
-            f'<p role="alert" class="notice">Saved, but it could not be applied: '
-            f"{html.escape(str(exc))}</p>"
-        )
-        body = broken + pages.settings_form(document, availability, csrf)
-        return _page(request, "settings.html", {"body": body}, status=500)
-    availability = async_to_sync(pages.availability)()
-    body = applied + pages.settings_form(document, availability, csrf)
-    return _page(request, "settings.html", {"body": body})
+        error = f"Saved, but it could not be applied: {exc}"
+        return _refused(request, document, render, csrf, error, status=500, title=title, edit=edit)
+    marker = saved(request) if saved is not None else ""
+    return _see_other(_with_marker(request.path, marker))
 
 
 def _days(value: Any) -> int | None:
@@ -127,31 +208,55 @@ def _days(value: Any) -> int | None:
     return int(text)
 
 
+TOKEN_FLASH = "token-flash"
+
+
 @login_required
 def tokens_page(request: HttpRequest) -> HttpResponse:
-    secret, notice, ok, status = None, "", False, 200
+    """`/tokens`: the account's tokens, and the one secret a create shows exactly once.
+
+    A secret cannot ride a redirect in the query string, so it goes through the session:
+    the POST stashes it, answers 303, and the GET that follows renders it and clears it.
+    A refresh is then a plain GET with nothing left to show.
+    """
     if request.method == "POST":
         action = str(request.POST.get("action") or "")
         name = str(request.POST.get("name") or "")
         try:
             if action == "create":
                 token, secret = issue(request.user, name, _days(request.POST.get("days")))
-                notice, ok = f"Created {token.name}.", True
+                flash: dict[str, Any] = {"notice": f"Created {token.name}.", "secret": secret}
             elif action == "revoke":
                 token = Token.objects.filter(user=request.user, name=name).first()
                 if token is None:
                     raise Http404("That token no longer exists")
                 revoke(token)
-                notice, ok = (
-                    f"Revoked {token.name}. Clients using it stop working now.",
-                    True,
-                )
+                flash = {
+                    "notice": f"Revoked {token.name}. Clients using it stop working now.",
+                    "secret": None,
+                }
             else:
                 raise ValueError("Unknown action")
         except Http404 as exc:
-            notice, status = str(exc) or "not found", 404
+            return _tokens_page(request, notice=str(exc) or "not found", status=404)
         except ValueError as exc:
-            notice, status = str(exc), 400
-    tokens = Token.objects.filter(user=request.user)
-    context = {"tokens": tokens, "secret": secret, "notice": notice, "ok": ok, "title": "tokens"}
+            return _tokens_page(request, notice=str(exc), status=400)
+        request.session[TOKEN_FLASH] = flash
+        return _see_other("/tokens")
+    return _tokens_page(request)
+
+
+def _tokens_page(request: HttpRequest, *, notice: str = "", status: int = 200) -> HttpResponse:
+    """The token list; a GET also drains what the last POST left for it, once."""
+    flash: dict[str, Any] = {}
+    if status == 200:
+        flash = request.session.pop(TOKEN_FLASH, None) or {}
+        notice = flash.get("notice", "")
+    context = {
+        "tokens": Token.objects.filter(user=request.user),
+        "secret": flash.get("secret"),
+        "notice": notice,
+        "ok": bool(notice) and status == 200,
+        "title": "tokens",
+    }
     return _page(request, "tokens.html", context, status=status)

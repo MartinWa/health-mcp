@@ -1,24 +1,34 @@
-"""Typed configuration: the environment, a `_FILE` per secret, then the settings file.
+"""Typed configuration: the environment, a `_FILE` per secret, then the database.
 
-Precedence, highest first: an environment variable, `.env`, its `_FILE` companion,
-then `data/settings.json` — the file the settings page writes. All three layers
-strip the value and treat a blank one as unset, so a field the environment
-controls is read-only on the page rather than silently overruled.
+A field that is not a source field takes the first of `NAME`, `.env`, `NAME_FILE`. Every
+layer strips the value and treats a blank one as unset.
+
+A source field — a url, a user id, a cache ttl, and the token — takes the first of: a
+non-empty value in its `SourceConfig` row, then the settings document. Nothing else
+supplies one. The environment and `.env` are not read for a source field at all, and
+`read_setting` is not consulted for one either, so a token's `NAME_FILE` companion is
+never read: a source is configured on the settings page and nowhere else.
+
+The document is a row (`web.SettingsRow`) holding validated JSON, written by /sources and
+in the admin, and an older version's `data/settings.json` is imported once and removed. A
+token lives encrypted in `web.SourceConfig`.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
-import tempfile
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from zoneinfo import ZoneInfo
 
+from cryptography.fernet import Fernet
 from dotenv import dotenv_values
 from pydantic import (
+    AliasChoices,
     BaseModel,
     ConfigDict,
     Field,
@@ -31,11 +41,26 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from . import priority
 
+if TYPE_CHECKING:
+    from health_mcp.web.models import SettingsRow
+
+log = logging.getLogger(__name__)
+
 _DIGEST = re.compile(r"^[0-9a-fA-F]{64}$")
-DEFAULT_SETTINGS_FILE = "data/settings.json"
 FILE_VERSION = 1
-FILE_MODE = 0o600
+# The primary key of the one settings row: a fixed id makes the table a singleton.
+SETTINGS_ROW = 1
+DEFAULT_DATA_DIR = "data"
+DATA_DIR_VARIABLE = "HEALTH_MCP_DATA_DIR"
+DATABASE_VARIABLE = "HEALTH_MCP_DB"
+# `HEALTH_MCP_SETTINGS` survives only as the path of a file an older version wrote.
+LEGACY_SETTINGS_VARIABLE = "HEALTH_MCP_SETTINGS"
+LEGACY_SETTINGS_FILE = "data/settings.json"
 SECRET_KEY_MIN_LENGTH = 32
+ENCRYPTION_KEYS_VARIABLE = "HEALTH_MCP_ENCRYPTION_KEYS"
+GENERATE_ENCRYPTION_KEY = (
+    'python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"'
+)
 SECRET_KEY_PLACEHOLDERS = frozenset(
     {
         "replace-with-a-long-random-value",
@@ -69,13 +94,13 @@ DEFAULT_WRITE_COLLECTIONS: tuple[str, ...] = (
     "events",
 )
 
-# Settings field per file key, so a file's `sources.omron.url` lands in `omron_api_url`
-# and every consumer keeps its signature.
+# The Settings field per key, so a document's `sources.omron.url` lands in `omron_api_url`
+# and every consumer keeps its signature. The `token` entries describe what a
+# `SourceConfig` row supplies, not what the document holds: a token is never in it.
 SOURCE_FIELDS: dict[str, dict[str, str]] = {
     "omron": {
         "url": "omron_api_url",
         "token": "omron_api_token",
-        "cache_ttl_hours": "omron_cache_ttl_hours",
     },
     "openwearables": {
         "url": "ow_base_url",
@@ -86,13 +111,20 @@ SOURCE_FIELDS: dict[str, dict[str, str]] = {
         "url": "strong_api_url",
         "token": "strong_api_token",
         "owner_id": "strong_owner_id",
-        "cache_ttl_hours": "strong_cache_ttl_hours",
     },
     "records": {
         "url": "records_api_url",
         "token": "records_api_token",
-        "cache_ttl_hours": "records_cache_ttl_hours",
     },
+}
+# Display only: the product name each source is known by, and the address of its project.
+# The internal names are the keys of `SOURCE_FIELDS` everywhere else — form fields, the
+# plan, the logs and the document.
+SOURCE_DISPLAY: dict[str, tuple[str, str]] = {
+    "omron": ("omron-data", "https://github.com/MartinWa/omron-data"),
+    "openwearables": ("Open Wearables", "https://openwearables.io"),
+    "strong": ("strong-data", "https://github.com/MartinWa/strong-data"),
+    "records": ("health-info", "https://github.com/MartinWa/health-info"),
 }
 SECRET_FIELDS = frozenset(
     {"omron_api_token", "ow_api_key", "strong_api_token", "records_api_token"}
@@ -140,8 +172,15 @@ def _dotenv() -> dict[str, str]:
     return values
 
 
-def settings_path() -> Path:
-    return Path(read_setting("HEALTH_MCP_SETTINGS") or DEFAULT_SETTINGS_FILE)
+def data_dir() -> Path:
+    """Where the database, the registry marker and the cache live: `HEALTH_MCP_DATA_DIR`."""
+    return Path(read_setting(DATA_DIR_VARIABLE) or DEFAULT_DATA_DIR)
+
+
+def database_path() -> Path:
+    """The SQLite file: `HEALTH_MCP_DB`, else `db.sqlite3` inside the data directory."""
+    explicit = read_setting(DATABASE_VARIABLE)
+    return Path(explicit) if explicit else data_dir() / "db.sqlite3"
 
 
 def trusted_proxy() -> str | None:
@@ -153,7 +192,7 @@ def trusted_proxy() -> str | None:
 def secret_key() -> str:
     """The session signing key, refused when absent or still a placeholder.
 
-    The settings page grants access to every credential in the file, so a key a
+    The pages grant access to every credential this installation holds, so a key a
     deployment forgot to set must fail at startup rather than sign nothing.
     """
     value = read_setting("HEALTH_MCP_SECRET_KEY")
@@ -170,13 +209,43 @@ def secret_key() -> str:
     return value
 
 
+def encryption_keys() -> tuple[str, ...]:
+    """The Fernet keys for the stored source tokens: the first encrypts, the rest only open.
+
+    Deliberately not derived from `secret_key`: a leaked session key must not decrypt a
+    token, so the two rotate independently and a retired key is moved down the list
+    rather than replaced while values still need it.
+    """
+    value = read_setting(ENCRYPTION_KEYS_VARIABLE)
+    if value is None:
+        raise RuntimeError(
+            f"Source tokens require {ENCRYPTION_KEYS_VARIABLE} "
+            f"(or {ENCRYPTION_KEYS_VARIABLE}_FILE), a comma-separated list of Fernet keys; "
+            f"generate one with: {GENERATE_ENCRYPTION_KEY}"
+        )
+    keys = tuple(key.strip() for key in value.split(",") if key.strip())
+    if not keys:
+        raise RuntimeError(
+            f"{ENCRYPTION_KEYS_VARIABLE} names no key; generate one with: {GENERATE_ENCRYPTION_KEY}"
+        )
+    for key in keys:
+        try:
+            Fernet(key)
+        except ValueError:
+            raise RuntimeError(
+                f"{ENCRYPTION_KEYS_VARIABLE} holds a value that is not a Fernet key; "
+                f"generate one with: {GENERATE_ENCRYPTION_KEY}"
+            ) from None
+    return keys
+
+
 def registry_path() -> Path:
-    """The last `registry_version` health-info reported, beside the settings file.
+    """The last `registry_version` health-info reported, in the data directory.
 
     Not in the cache: `CacheStore.sweep` drops anything older than a month, so a value
     written once and then left alone would delete itself and go quiet again.
     """
-    return settings_path().with_name("registry.json")
+    return data_dir() / "registry.json"
 
 
 def remember_registry_version(version: int) -> int | None:
@@ -203,25 +272,28 @@ def _read_registry_version() -> int | None:
 
 
 class SourceEntry(BaseModel):
-    """One source's entry. An unknown key is refused, never silently ignored."""
+    """One source's entry. An unknown key is refused, never silently ignored.
+
+    No token: a source's token is encrypted in the database, not in this file.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
     url: str | None = None
-    token: str | None = None
     user_id: str | None = None
     owner_id: str | None = None
     enabled: bool = True
-    cache_ttl_hours: int | None = Field(default=None, ge=1)
 
     @field_validator("*", mode="before")
     @classmethod
     def _blank_is_unset(cls, value: Any) -> Any:
-        """`"  "` is no credential: the file layer strips as env and `_FILE` do."""
+        """`"  "` is no credential: the document layer strips as env and `_FILE` do."""
         return value.strip() or None if isinstance(value, str) else value
 
 
-class MetricsBlock(BaseModel):
+class CategoriesBlock(BaseModel):
+    """The categories this installation does not serve. `metrics` is the name it had."""
+
     model_config = ConfigDict(extra="forbid")
 
     disabled: list[str] = Field(default_factory=list)
@@ -248,14 +320,47 @@ class WritesBlock(BaseModel):
         return list(dict.fromkeys(value))
 
 
-class SettingsFile(BaseModel):
-    """`data/settings.json`, as the settings page writes it."""
+_retired_ttl_logged = False
 
-    model_config = ConfigDict(extra="forbid")
+
+def _drop_retired_ttl(raw: Any) -> Any:
+    """Drop a `sources.<name>.cache_ttl_hours` that an older document still carries.
+
+    Cache freshness is one fixed policy now, so the key means nothing; `SourceEntry`
+    forbids unknown keys, so a stored document written by an older build would otherwise
+    fail to load at all.
+    """
+    global _retired_ttl_logged
+    if not isinstance(raw, dict) or not isinstance(raw.get("sources"), dict):
+        return raw
+    sources: dict[str, Any] = {}
+    dropped: list[str] = []
+    for name, entry in raw["sources"].items():
+        if isinstance(entry, dict) and "cache_ttl_hours" in entry:
+            entry = {key: value for key, value in entry.items() if key != "cache_ttl_hours"}
+            dropped.append(name)
+        sources[name] = entry
+    if dropped and not _retired_ttl_logged:
+        _retired_ttl_logged = True
+        log.warning(
+            "the settings document still carries cache_ttl_hours for %s; cache freshness is "
+            "fixed now, so the key was dropped and the next save drops it for good",
+            ", ".join(sorted(dropped)),
+        )
+    return {**raw, "sources": sources}
+
+
+class SettingsDocument(BaseModel):
+    """The settings document: the JSON `web.SettingsRow` holds, as the pages write it."""
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
     version: int = FILE_VERSION
     sources: dict[str, SourceEntry] = Field(default_factory=dict)
-    metrics: MetricsBlock = Field(default_factory=MetricsBlock)
+    categories: CategoriesBlock = Field(
+        default_factory=CategoriesBlock,
+        validation_alias=AliasChoices("categories", "metrics"),
+    )
     priority: dict[str, list[str]] = Field(default_factory=dict)
     writes: WritesBlock = Field(default_factory=WritesBlock)
 
@@ -264,8 +369,7 @@ class SettingsFile(BaseModel):
     def _known_version(cls, value: int) -> int:
         if value != FILE_VERSION:
             raise ValueError(
-                f"Unsupported settings file version {value}; "
-                f"this build writes version {FILE_VERSION}"
+                f"Unsupported settings version {value}; this build writes version {FILE_VERSION}"
             )
         return value
 
@@ -286,8 +390,36 @@ class SettingsFile(BaseModel):
                 )
         return value
 
+    @model_validator(mode="before")
+    @classmethod
+    def _retired_source_keys(cls, data: Any) -> Any:
+        return _drop_retired_ttl(data)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _default_priority(cls, data: Any) -> Any:
+        """An absent priority block is every code in its default order, minus what is off.
+
+        The runtime already falls back to `priority.ORDER`, and the page is the only
+        editor, so a document that names no order must still show the one in effect.
+        """
+        if not isinstance(data, dict) or data.get("priority"):
+            return data
+        off = {
+            name
+            for name, entry in (data.get("sources") or {}).items()
+            if isinstance(entry, dict) and entry.get("enabled") is False
+        }
+        return {
+            **data,
+            "priority": {
+                code: [source for source in order if source not in off]
+                for code, order in priority.ORDER.items()
+            },
+        }
+
     @model_validator(mode="after")
-    def _priority_names(self) -> SettingsFile:
+    def _priority_names(self) -> SettingsDocument:
         resolved: dict[str, list[str]] = {}
         for name, order in self.priority.items():
             code = priority.require(name)
@@ -299,7 +431,9 @@ class SettingsFile(BaseModel):
                     )
                 entry = self.sources.get(source)
                 if entry is not None and not entry.enabled:
-                    raise ValueError(f"priority.{name} names {source!r}, which the file disables")
+                    raise ValueError(
+                        f"priority.{name} names {source!r}, which the document disables"
+                    )
             resolved[code] = list(dict.fromkeys(order))
         self.priority = resolved
         return self
@@ -319,19 +453,15 @@ class Settings(BaseSettings):
 
     strong_api_url: str | None = None
     strong_api_token: SecretStr | None = None
-    strong_cache_ttl_hours: int = 6
     strong_owner_id: str | None = None
 
     records_api_url: str | None = None
     records_api_token: SecretStr | None = None
-    records_cache_ttl_hours: int = 1
 
     omron_api_url: str | None = None
     omron_api_token: SecretStr | None = None
-    omron_cache_ttl_hours: int = 24
 
     cache_dir: str = "data/cache"
-    cache_ttl_hours: int = 24
 
     tz: str = "UTC"
 
@@ -347,8 +477,8 @@ class Settings(BaseSettings):
     sibling_deadline: float = 25.0
     log_level: str = "INFO"
 
-    # The settings file as written, for the switches that have no field of their own.
-    _file: SettingsFile = PrivateAttr(default_factory=SettingsFile)
+    # The stored document as written, for the switches that have no field of their own.
+    _document: SettingsDocument = PrivateAttr(default_factory=SettingsDocument)
 
     @model_validator(mode="before")
     @classmethod
@@ -382,30 +512,31 @@ class Settings(BaseSettings):
             raise ValueError("MCP_PATH must start with '/'")
         trimmed = value.rstrip("/")
         if (
-            trimmed in ("", "/healthz", "/settings", "/static/app.css")
+            trimmed in ("", "/healthz", "/settings", "/sources", "/static/app.css")
             or trimmed.startswith("/settings/")
+            or trimmed.startswith("/sources/")
             or trimmed.startswith("/accounts/")
         ):
             raise ValueError(f"MCP_PATH must not be {value}")
         return value
 
     def source_enabled(self, name: str) -> bool:
-        """A source the file switched off is not built, whatever its credentials."""
-        entry = self._file.sources.get(name)
+        """A source the document switches off is not built, whatever its credentials."""
+        entry = self._document.sources.get(name)
         return entry is None or entry.enabled
 
-    def disabled_metrics(self) -> list[str]:
-        return list(self._file.metrics.disabled)
+    def disabled_categories(self) -> list[str]:
+        return list(self._document.categories.disabled)
 
     def priority_order(self, code: str) -> tuple[str, ...]:
-        return tuple(self._file.priority.get(code) or priority.ORDER.get(code) or ())
+        return tuple(self._document.priority.get(code) or priority.ORDER.get(code) or ())
 
     def writes_enabled(self) -> bool:
-        return self._file.writes.enabled
+        return self._document.writes.enabled
 
     def write_collections(self) -> tuple[str, ...]:
         # memory is the write boundary the tool exists for, so it is never switched off.
-        return tuple(dict.fromkeys((*self._file.writes.collections, "memory")))
+        return tuple(dict.fromkeys((*self._document.writes.collections, "memory")))
 
     def bearer_digests(self) -> dict[str, str]:
         """Map consumer name -> sha256(token) hex. Empty means fail closed in HTTP mode."""
@@ -431,73 +562,183 @@ class Settings(BaseSettings):
         return digests
 
 
-def environment_owned(field: str) -> bool:
-    """True when the environment (or `.env`) sets this field to something non-blank."""
-    return read_setting(field.upper()) is not None or _owned_by_env(Settings(), field)
+def read_settings() -> SettingsDocument:
+    """The stored document, taking in an older version's `settings.json` exactly once."""
+    row = _row()
+    if row is not None:
+        return SettingsDocument.model_validate(row.document)
+    legacy = _legacy_path()
+    if legacy is None:
+        return SettingsDocument()
+    return _import_legacy(legacy)
 
 
-def read_settings_file(path: Path | None = None) -> SettingsFile:
-    """The file, or an empty document when there is none yet."""
-    target = path or settings_path()
-    try:
-        text = target.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return SettingsFile()
-    return SettingsFile.model_validate_json(text)
+def save_settings(document: SettingsDocument) -> None:
+    """Store the document as the one row: its JSON is what `SettingsDocument` validated."""
+    from health_mcp.web.models import SettingsRow
 
-
-def save_settings_file(document: SettingsFile, path: Path | None = None) -> Path:
-    return write_private_json(document, path or settings_path())
-
-
-def write_private_json(document: BaseModel, target: Path) -> Path:
-    """Write the whole document once: temp file, fsync, replace, mode 0600."""
-    target.parent.mkdir(parents=True, exist_ok=True)
-    handle, temporary = tempfile.mkstemp(
-        dir=target.parent, prefix=f".{target.stem}-", suffix=".json"
+    SettingsRow.objects.update_or_create(
+        pk=SETTINGS_ROW, defaults={"document": document.model_dump(mode="json")}
     )
-    try:
-        with os.fdopen(handle, "w", encoding="utf-8") as stream:
-            stream.write(json.dumps(document.model_dump(mode="json"), indent=2) + "\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.chmod(temporary, FILE_MODE)
-        os.replace(temporary, target)
-    except BaseException:
-        Path(temporary).unlink(missing_ok=True)
-        raise
-    return target
 
 
-def load_settings(path: Path | None = None) -> Settings:
-    """The one loader: the file first, the environment applied over it.
+def _row() -> SettingsRow | None:
+    from health_mcp.web.models import SettingsRow
 
-    A field the environment owns is not taken from the file at all, so the running
-    service and the page cannot disagree about who owns a value.
+    return SettingsRow.objects.filter(pk=SETTINGS_ROW).first()
+
+
+def _legacy_path() -> Path | None:
+    chosen = read_setting(LEGACY_SETTINGS_VARIABLE)
+    path = Path(chosen) if chosen else Path(LEGACY_SETTINGS_FILE)
+    return path if path.is_file() else None
+
+
+def _import_legacy(path: Path) -> SettingsDocument:
+    """Take an older version's file into the row, then remove it once the row agrees.
+
+    The document is logged before anything else touches it, so a file this removes can be
+    rebuilt from the log. A malformed file, or a save that does not read back equal, is
+    left where it is: it holds the owner's priority orders and writes block, so a boot
+    must neither hide nor destroy them. A token in it is dropped, because a token lives
+    in `SourceConfig` now.
     """
-    base = Settings()
-    document = read_settings_file(path)
-    overrides = _file_overrides(document, base)
-    settings = Settings(**overrides) if overrides else base
-    settings._file = document
+    try:
+        raw = _without_tokens(json.loads(path.read_text(encoding="utf-8")))
+        document = SettingsDocument.model_validate(raw)
+    except (OSError, ValueError) as exc:
+        log.error("%s could not be imported and is left in place: %s", path, exc)
+        return SettingsDocument()
+    log.warning(
+        "importing %s into the database, then removing it; the document is %s",
+        path,
+        document.model_dump(mode="json"),
+    )
+    save_settings(document)
+    stored = _row()
+    if stored is None or SettingsDocument.model_validate(stored.document) != document:
+        log.error(
+            "%s did not read back equal from the database and is left in place, so nothing "
+            "it holds is lost",
+            path,
+        )
+        return document
+    try:
+        path.unlink()
+    except OSError as exc:
+        log.warning("%s was imported into the database but could not be removed: %s", path, exc)
+    else:
+        log.info("imported %s into the database and removed it", path)
+    return document
+
+
+def _without_tokens(raw: Any) -> Any:
+    """Drop a `sources.<name>.token` the old file carried, naming a source that held one."""
+    if not isinstance(raw, dict) or not isinstance(raw.get("sources"), dict):
+        return raw
+    sources: dict[str, Any] = raw["sources"]
+    if not any(isinstance(entry, dict) and "token" in entry for entry in sources.values()):
+        return raw
+    stale = sorted(
+        name
+        for name, entry in sources.items()
+        if isinstance(entry, dict)
+        and isinstance(entry.get("token"), str)
+        and entry["token"].strip()
+    )
+    if stale:
+        log.warning(
+            "the settings file held a token for %s; tokens are not imported and must be "
+            "entered again on /sources",
+            ", ".join(stale),
+        )
+    return {
+        **raw,
+        "sources": {
+            name: (
+                {key: value for key, value in entry.items() if key != "token"}
+                if isinstance(entry, dict)
+                else entry
+            )
+            for name, entry in sources.items()
+        },
+    }
+
+
+def blank_source_fields() -> dict[str, Any]:
+    """Every source field with nothing supplied: `None`, or the field's own default.
+
+    A source is configured on the settings page alone, so these are the values a
+    `Settings` must be given explicitly for the environment and `.env` to reach nothing.
+    """
+    blanks: dict[str, Any] = {}
+    for fields in SOURCE_FIELDS.values():
+        for field in fields.values():
+            default = Settings.model_fields[field].get_default(call_default_factory=True)
+            blanks[field] = default
+    return blanks
+
+
+def load_settings() -> Settings:
+    """The one loader: the stored document, then the database row, over a blank source.
+
+    A source field comes from a `SourceConfig` row when it holds a value, then from the
+    document; nothing else supplies one, so the environment cannot configure a source at
+    all — not its url, not its token. `read_setting` is not consulted for a source field,
+    so a token's `_FILE` companion is never read either. Every other field uses the
+    environment first.
+    """
+    base = Settings(**blank_source_fields())
+    document = read_settings()
+    overrides: dict[str, Any] = blank_source_fields()
+
+    source_field_names = set(overrides)
+    for field_name in Settings.model_fields:
+        if field_name.startswith("_") or field_name in source_field_names:
+            continue
+        explicit = read_setting(field_name.upper())
+        if explicit is not None:
+            overrides[field_name] = _typed(field_name, explicit)
+        elif _owned_by_env(base, field_name):
+            continue
+
+    from_row: set[str] = set()
+    for name, row in _source_config_rows().items():
+        for key, field in SOURCE_FIELDS.get(name, {}).items():
+            value = getattr(row, key, None)
+            if value:
+                overrides[field] = _typed(field, value)
+                from_row.add(field)
+
+    for name, fields in SOURCE_FIELDS.items():
+        entry = document.sources.get(name)
+        if entry is None:
+            continue
+        for key, field in fields.items():
+            value = getattr(entry, key, None)
+            if value is not None and field not in from_row:
+                overrides[field] = _typed(field, value)
+
+    settings = Settings(**overrides)
+    settings._document = document
     return settings
 
 
-def _file_overrides(document: SettingsFile, base: Settings) -> dict[str, Any]:
-    values: dict[str, Any] = {}
-    for name, fields in SOURCE_FIELDS.items():
-        entry = document.sources.get(name)
-        for key, field in fields.items():
-            explicit = read_setting(field.upper())
-            if explicit is not None:
-                values[field] = _typed(field, explicit)
-                continue
-            if _owned_by_env(base, field):
-                continue
-            value = getattr(entry, key, None) if entry is not None else None
-            if value is not None:
-                values[field] = _typed(field, value)
-    return values
+def _source_config_rows() -> dict[str, Any]:
+    """Every `SourceConfig` row. Django is always set up, so there is no file fallback."""
+    from django.db import DatabaseError
+
+    from health_mcp.web.source_config import get_all_source_configs
+
+    try:
+        return get_all_source_configs()
+    except DatabaseError as exc:
+        log.error(
+            "source configurations could not be read from the database, so no source "
+            "token is available to this process: %s",
+            exc,
+        )
+        return {}
 
 
 def _typed(field: str, value: Any) -> Any:

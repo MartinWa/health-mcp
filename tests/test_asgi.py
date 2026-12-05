@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from typing import Any
 
 import httpx
 import pytest
@@ -220,3 +221,60 @@ def test_the_lazy_app_builds_the_real_app_outside_the_event_loop(monkeypatch) ->
 
     assert run(go())[0]["status"] == 204
     assert built == ["settings"]
+
+
+def test_the_entrypoint_boots_django_then_reads_both_database_stores(tmp_path, monkeypatch) -> None:
+    """One boot path: `prepare` and `migrate` come first, so the row and the token are read.
+
+    Stubbing `prepare` to flip `apps.ready` is what makes this fail on a read before
+    Django: the document and the token both live in the database and would be missing.
+    """
+    from django.apps import apps
+
+    from health_mcp import server as entry
+    from health_mcp.config import SettingsDocument, save_settings
+    from health_mcp.web.source_config import set_source_config
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("MCP_TRANSPORT", "http")
+    for name in ("STRONG_API_TOKEN", "OMRON_API_TOKEN", "OW_API_KEY", "RECORDS_API_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+    save_settings(
+        SettingsDocument.model_validate(
+            {
+                "sources": {"strong": {"url": "https://strong.test"}},
+                "categories": {"disabled": ["sleep"]},
+            }
+        )
+    )
+    stored = "synthetic-stored-token"
+    set_source_config("strong", token=stored)
+
+    captured: list[Any] = []
+
+    async def app(scope, receive, send):
+        await send({"type": "http.response.start", "status": 204, "headers": []})
+        await send({"type": "http.response.body", "body": b""})
+
+    def fake_create_app(settings):
+        captured.append(settings)
+        return app
+
+    def fake_prepare():
+        apps.ready = True
+
+    monkeypatch.setattr(apps, "ready", False)
+    monkeypatch.setattr("health_mcp.asgi.create_app", fake_create_app)
+    monkeypatch.setattr("health_mcp.asgi.prepare", fake_prepare)
+    monkeypatch.setattr("django.core.management.call_command", lambda *a, **k: None)
+    monkeypatch.setattr("uvicorn.run", lambda *a, **k: None)
+    monkeypatch.setattr(entry, "configure_logging", lambda *a, **k: None)
+    try:
+        entry.main()
+    finally:
+        apps.ready = True
+
+    assert captured, "create_app was never called"
+    assert captured[0].disabled_categories() == ["sleep"]
+    assert captured[0].strong_api_token is not None
+    assert captured[0].strong_api_token.get_secret_value() == stored

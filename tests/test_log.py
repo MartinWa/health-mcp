@@ -76,7 +76,7 @@ def test_http_entrypoint_logs_json_to_stdout(tmp_path, capsys, monkeypatch):
 
     monkeypatch.setenv("HEALTH_MCP_SECRET_KEY", "synthetic-settings-key-0123456789abcdef")
     settings = make_settings(tmp_path, mcp_bearer_token="synthetic", mcp_transport="http")
-    cache = CacheStore(tmp_path / "cache", {"fake": 6})
+    cache = CacheStore(tmp_path / "cache")
     create_app(settings, sources={"fake": FakeSource("fake")}, cache=cache)
 
     logging.getLogger("health_mcp.access").info("request")

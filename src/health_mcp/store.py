@@ -1,6 +1,9 @@
-"""Cache primitives: one directory per source, a TTL, and a bounded sweep.
+"""Cache primitives: one directory per source, one freshness policy, a bounded sweep.
 
-The store owns paths and TTLs only. A source module decides whether it caches
+Caching is not a knob: every namespace is fresh for `CACHE_TTL_MINUTES`, because on a
+LAN a new export has to show up promptly and no source needs its own answer.
+
+The store owns paths and freshness only. A source module decides whether it caches
 JSON or Parquet, and shapes the payload. Every cache key embeds the range it was
 fetched for, so each namespace is swept on write instead of growing forever.
 """
@@ -16,6 +19,8 @@ from typing import Any
 
 import pandas as pd
 
+CACHE_TTL_MINUTES = 5
+
 LEGACY_FILE = re.compile(r"^[0-9a-f]{12}_.+\.(json|parquet)$")
 SAFE_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
 NAMESPACE = re.compile(r"^[a-z0-9_]+$")
@@ -24,10 +29,9 @@ NAMESPACE = re.compile(r"^[a-z0-9_]+$")
 class CacheStore:
     MAX_FILES = 500
 
-    def __init__(self, root: str | Path, ttls: Mapping[str, int] | None = None):
+    def __init__(self, root: str | Path):
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
-        self.ttls = {name: int(hours) for name, hours in (ttls or {}).items()}
         self.swept: dict[str, int] = {}
         self.legacy_removed = self._drop_legacy()
 
@@ -51,18 +55,15 @@ class CacheStore:
             raise ValueError(f"Invalid cache key {key!r}")
         return self.namespace_dir(namespace) / f"{key}.{suffix}"
 
-    def ttl_hours(self, namespace: str) -> int:
-        return self.ttls.get(namespace, 24)
-
-    def _fresh(self, path: Path, ttl_hours: int | None, namespace: str) -> bool:
-        ttl = self.ttl_hours(namespace) if ttl_hours is None else ttl_hours
-        return path.exists() and (time.time() - path.stat().st_mtime) < ttl * 3600
+    def _fresh(self, path: Path, ttl_minutes: int | None) -> bool:
+        ttl = CACHE_TTL_MINUTES if ttl_minutes is None else ttl_minutes
+        return path.exists() and (time.time() - path.stat().st_mtime) < ttl * 60
 
     def read_json(
-        self, namespace: str, key: str, ttl_hours: int | None = None
+        self, namespace: str, key: str, ttl_minutes: int | None = None
     ) -> dict[str, Any] | None:
         path = self._resolve(namespace, key, "json")
-        if not self._fresh(path, ttl_hours, namespace):
+        if not self._fresh(path, ttl_minutes):
             return None
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
@@ -75,20 +76,20 @@ class CacheStore:
         namespace: str,
         key: str,
         value: Mapping[str, Any],
-        ttl_hours: int | None = None,
+        ttl_minutes: int | None = None,
     ) -> None:
         path = self._resolve(namespace, key, "json")
         try:
             path.write_text(json.dumps(value, default=str), encoding="utf-8")
         except OSError:
             return
-        self.sweep(namespace, ttl_hours)
+        self.sweep(namespace, ttl_minutes)
 
     def read_parquet(
-        self, namespace: str, key: str, ttl_hours: int | None = None
+        self, namespace: str, key: str, ttl_minutes: int | None = None
     ) -> pd.DataFrame | None:
         path = self._resolve(namespace, key, "parquet")
-        if not self._fresh(path, ttl_hours, namespace):
+        if not self._fresh(path, ttl_minutes):
             return None
         try:
             return pd.read_parquet(path)
@@ -96,21 +97,21 @@ class CacheStore:
             return None
 
     def write_parquet(
-        self, namespace: str, key: str, frame: pd.DataFrame, ttl_hours: int | None = None
+        self, namespace: str, key: str, frame: pd.DataFrame, ttl_minutes: int | None = None
     ) -> None:
         path = self._resolve(namespace, key, "parquet")
         try:
             frame.to_parquet(path)
         except Exception:
             return
-        self.sweep(namespace, ttl_hours)
+        self.sweep(namespace, ttl_minutes)
 
-    def sweep(self, namespace: str, ttl_hours: int | None = None) -> int:
+    def sweep(self, namespace: str, ttl_minutes: int | None = None) -> int:
         """Drop expired files, then the oldest files above the per-namespace cap."""
         directory = self.namespace_dir(namespace)
-        ttl = self.ttl_hours(namespace) if ttl_hours is None else ttl_hours
-        retention_hours = max(4 * ttl, 30 * 24)
-        cutoff = time.time() - retention_hours * 3600
+        ttl = CACHE_TTL_MINUTES if ttl_minutes is None else ttl_minutes
+        retention_minutes = max(4 * ttl, 30 * 24 * 60)
+        cutoff = time.time() - retention_minutes * 60
         files = [path for path in directory.iterdir() if path.is_file()]
         removed = [path for path in files if path.stat().st_mtime < cutoff]
         remaining = [path for path in files if path not in removed]
@@ -142,8 +143,7 @@ class CacheStore:
         return removed
 
     def _namespaces(self) -> list[str]:
-        on_disk = {path.name for path in self.root.iterdir() if path.is_dir()}
-        return sorted(on_disk | set(self.ttls))
+        return sorted(path.name for path in self.root.iterdir() if path.is_dir())
 
     def namespace_age_hours(self, namespace: str) -> float | None:
         directory = self.root / namespace

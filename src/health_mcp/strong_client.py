@@ -135,7 +135,7 @@ class StrongDataClient:
         transport: httpx.AsyncBaseTransport | None = None,
     ):
         if not token:
-            raise StrongAuthError("STRONG_API_TOKEN is not configured")
+            raise StrongAuthError("no strong-data token: enter it on the settings page")
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self.deadline = deadline

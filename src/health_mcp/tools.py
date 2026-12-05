@@ -68,6 +68,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    from .asgi import prepare
+
+    prepare()
     settings = load_settings()
     tool_names = names(
         settings,

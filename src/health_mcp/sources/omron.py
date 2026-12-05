@@ -82,8 +82,8 @@ def configured(settings: Settings) -> bool:
 
 def skip_reason(settings: Settings) -> str:
     if not settings.source_enabled(NAME):
-        return "disabled in the settings file"
-    return "OMRON_API_URL and OMRON_API_TOKEN must both be set"
+        return "disabled on the settings page"
+    return "the URL and the token must both be entered on the settings page"
 
 
 class OmronSource:

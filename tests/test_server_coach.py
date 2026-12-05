@@ -6,6 +6,7 @@ import asyncio
 from typing import Any
 
 import httpx
+import pytest
 from helpers import (
     all_settings,
     both_settings,
@@ -28,6 +29,8 @@ from health_mcp.server import (
 )
 from health_mcp.sources.openwearables import OpenWearablesSource
 from health_mcp.store import CacheStore
+
+pytestmark = pytest.mark.django_db
 
 GOALS = [
     {
@@ -82,7 +85,7 @@ def sources_with_context(
 ) -> dict[str, Any]:
     """OW and strong from the registry, health-info over a synthetic transport."""
     resolved = settings or all_settings(tmp_path)
-    cache = CacheStore(tmp_path / "cache", registry.ttls(resolved))
+    cache = CacheStore(tmp_path / "cache")
     sources = registry.build_sources(resolved, cache)
     table: dict[str, Any] = {"goals": GOALS, "programs": [], "summary": context or BLANK_CONTEXT}
     table.update(routes or {})
@@ -148,7 +151,7 @@ def test_ow_client_endpoints_use_the_documented_paths(tmp_path):
 
 def make_ow_source(tmp_path, handler):
     settings = both_settings(tmp_path)
-    cache = CacheStore(tmp_path / "cache", registry.ttls(settings))
+    cache = CacheStore(tmp_path / "cache")
     return OpenWearablesSource(settings, cache, client=ow_client(handler))
 
 
@@ -340,7 +343,7 @@ def test_goal_progress_uses_the_health_info_goal_and_labels_overrides(tmp_path):
 
 def test_goal_progress_refuses_weight_when_the_metric_is_switched_off(tmp_path):
     settings = all_settings(tmp_path)
-    settings._file.metrics.disabled = ["body_weight"]
+    settings._document.categories.disabled = ["body_weight"]
     sources = sources_with_context(tmp_path, settings=settings)
 
     out = run(
