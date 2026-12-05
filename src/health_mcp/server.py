@@ -424,8 +424,9 @@ async def merged_body_composition(
         answer["sources_used"] = list(dict.fromkeys([*existing, *used]))
     else:
         answer["sources_used"] = used
+    reporting = list(answer.get("sources_used") or ())
     if used:
-        answer["source"] = used[0] if len(used) == 1 else "merged"
+        answer["source"] = reporting[0] if len(reporting) == 1 else "merged"
     if truncated:
         answer["fetch_truncated"] = True
     return answer
@@ -445,12 +446,17 @@ async def merged_weight_trend(
     except ValueError as exc:
         return {"error": str(exc)}
     points, resolved, truncated = await merged_weight(sources, start_date, end_date, settings)
-    if not points and resolved.get("failed_sources"):
+    ranked_failed = {
+        name: reason
+        for name, reason in (resolved.get("failed_sources") or {}).items()
+        if name in resolved["order"]
+    }
+    if not points and ranked_failed:
         return {
-            "error": "no weight source answered: " + ", ".join(sorted(resolved["failed_sources"])),
+            "error": "weight could not be read: " + ", ".join(sorted(ranked_failed)),
             "order": resolved["order"],
             "rows_by_source": resolved["rows_by_source"],
-            "failed_sources": resolved["failed_sources"],
+            "failed_sources": ranked_failed,
         }
     out = weight_block(
         points,
@@ -548,11 +554,12 @@ async def merged_blood_pressure(
             truncated.add(name)
         if note is not None:
             clamped[name] = note
-    if not panels and failed:
+    ranked_failed = {name: reason for name, reason in failed.items() if name in considered}
+    if ranked_failed and not any(panels.get(name) for name in considered):
         return {
-            "error": "no blood-pressure source answered: " + ", ".join(sorted(failed)),
+            "error": "blood pressure could not be read: " + ", ".join(sorted(ranked_failed)),
             "order": list(order),
-            "failed_sources": failed,
+            "failed_sources": ranked_failed,
         }
     owner = priority.resolve_days(
         {name: [day for day, _panel in pairs if day] for name, pairs in panels.items()},

@@ -982,3 +982,88 @@ def test_a_capped_source_inside_the_order_does_flag_the_answer(tmp_path):
     )
 
     assert truncated == {"omron"}
+
+
+def test_the_panel_reports_merged_when_the_panel_source_still_fills_another_metric(tmp_path):
+    """bmi keeps omron in `sources_used`, so `source` cannot name records alone."""
+    settings = make_settings(tmp_path)
+    settings._document.priority["body_weight"] = ["records"]
+    settings._document.priority["body_fat_pct"] = ["records"]
+    sources = {
+        "records": FakeSource(
+            "records",
+            series={
+                "body_weight": [("2026-01-05", 80.0)],
+                "body_fat_pct": [("2026-01-05", 18.0)],
+            },
+        )
+    }
+    answer = {
+        "period": {"start": "2026-01-05", "end": "2026-01-05"},
+        "metrics": {
+            "body_weight": {"unit": "kg", "n": 1},
+            "body_fat_pct": {"unit": "%", "n": 1},
+            "bmi": {"n": 2},
+        },
+        "sources_used": ["omron"],
+        "source": "omron",
+    }
+
+    out = run(merged_body_composition(sources, answer, settings))
+
+    assert out["sources_used"] == ["omron", "records"]
+    assert out["source"] == "merged"
+
+
+def test_every_ranked_blood_pressure_source_down_is_an_error(tmp_path):
+    """An unranked source answering with nothing must not hide a ranked source's failure."""
+    settings = make_settings(tmp_path)
+    settings._document.priority["blood_pressure"] = ["omron"]
+
+    class Broken(FakeSource):
+        SERIES: frozenset[str] = frozenset({"blood_pressure"})
+
+        async def blood_pressure_panels(self, start: str, end: str):
+            raise RuntimeError("connection refused")
+
+    records = FakeSource("records")
+    records.SERIES = frozenset({"blood_pressure"})
+
+    async def empty(start: str, end: str):
+        return [], False, None
+
+    records.blood_pressure_panels = empty  # type: ignore[method-assign]
+
+    out = run(
+        merged_blood_pressure(
+            {"omron": Broken("omron"), "records": records}, settings, "2026-01-01", "2026-01-02"
+        )
+    )
+
+    assert "error" in out
+    assert "omron" in out["error"]
+    assert "records" not in out["error"]
+
+
+def test_a_failure_outside_the_order_does_not_claim_no_weight_source_answered(tmp_path):
+    settings = make_settings(tmp_path)
+    settings._document.priority["body_weight"] = ["omron"]
+
+    class Broken(FakeSource):
+        SERIES: frozenset[str] = frozenset({"body_weight"})
+
+        async def metric_points(self, metric: str, start: str, end: str):
+            raise RuntimeError("connection refused")
+
+    out = run(
+        merged_weight_trend(
+            {"omron": FakeSource("omron", weight_points=[]), "records": Broken("records")},
+            settings,
+            "2026-01-05",
+            "2026-01-06",
+        )
+    )
+
+    assert out["error"] == "No data for this period"
+    assert "records" not in out["error"]
+    assert out["failed_sources"] == {"records": "connection refused"}
