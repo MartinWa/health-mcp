@@ -45,8 +45,8 @@ def configured(settings: Settings) -> bool:
 
 def skip_reason(settings: Settings) -> str:
     if not settings.source_enabled(NAME):
-        return "disabled on the settings page"
-    return "the URL and the token must both be entered on the settings page"
+        return "turned off on the sources page"
+    return "the URL and the token must both be entered on the sources page"
 
 
 class RecordsSource:

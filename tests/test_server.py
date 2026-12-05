@@ -416,7 +416,7 @@ def test_status_names_the_sources_that_were_skipped(tmp_path):
     assert "records" in status.data["skipped"]
     assert (
         status.data["skipped"]["records"]
-        == "the URL and the token must both be entered on the settings page"
+        == "the URL and the token must both be entered on the sources page"
     )
     assert status.data["server_version"] == __import__("health_mcp").__version__
 
@@ -428,7 +428,7 @@ def test_data_quality_reports_the_cache_and_names_a_skipped_source(tmp_path):
         {"strong": FakeSource("strong")},
         cache,
         settings,
-        {"records": "the URL and the token must both be entered on the settings page"},
+        {"records": "the URL and the token must both be entered on the sources page"},
     )
     assert out["sources"]["strong"] == {
         "enabled": True,
@@ -438,7 +438,7 @@ def test_data_quality_reports_the_cache_and_names_a_skipped_source(tmp_path):
     }
     assert out["sources"]["records"] == {
         "enabled": False,
-        "skip_reason": "the URL and the token must both be entered on the settings page",
+        "skip_reason": "the URL and the token must both be entered on the sources page",
     }
     assert out["timezone"] == "Europe/Berlin"
     assert "not the age of the entry a particular query will read" in out["note"]
@@ -477,7 +477,7 @@ def test_data_quality_answers_over_mcp_without_calling_a_source(tmp_path):
     assert out["sources"]["records"]["enabled"] is False
     assert (
         out["sources"]["records"]["skip_reason"]
-        == "the URL and the token must both be entered on the settings page"
+        == "the URL and the token must both be entered on the sources page"
     )
 
 
@@ -564,3 +564,33 @@ def test_checkin_flags_a_weight_fetch_that_hit_the_ceiling(tmp_path):
     source.weight_points = capped  # type: ignore[method-assign]
     out = run(compose_checkin({"omron": source}, "2026-11-02"))
     assert out["fetch_truncated"]["weight"] is True
+
+
+OTHER_ENCRYPTION_KEY = "11x1nQbajnrPI0LIZ0UqDToAnatwT9UKJ7zM3YhR-E8="
+
+
+# A reload reads the row from a worker thread, which a wrapping test transaction blocks.
+@pytest.mark.django_db(transaction=True)
+def test_a_reload_survives_a_stored_token_this_key_ring_cannot_open(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    suite_key = os.environ["HEALTH_MCP_ENCRYPTION_KEYS"]
+    write_settings(
+        {
+            "sources": {
+                "omron": {"url": "https://omron.test"},
+                "strong": {"url": "https://strong.test"},
+            }
+        }
+    )
+    set_source_config("omron", token="synthetic-omron-token")
+    monkeypatch.setenv("HEALTH_MCP_ENCRYPTION_KEYS", OTHER_ENCRYPTION_KEY)
+    set_source_config("strong", token="synthetic-strong-token")
+    monkeypatch.setenv("HEALTH_MCP_ENCRYPTION_KEYS", suite_key)
+    settings = make_settings(tmp_path)
+    mcp = create_server(settings)
+
+    out = run(mcp.reload_sources())
+
+    assert out["sources"] == ["omron"]
+    assert out["skipped"]["strong"] == registry.UNREADABLE_SKIP_REASON
+    assert settings.strong_api_token is None

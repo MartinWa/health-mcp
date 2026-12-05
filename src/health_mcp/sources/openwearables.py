@@ -78,8 +78,8 @@ def configured(settings: Settings) -> bool:
 
 def skip_reason(settings: Settings) -> str:
     if not settings.source_enabled(NAME):
-        return "disabled on the settings page"
-    return "the URL, the user id and the token must all be entered on the settings page"
+        return "turned off on the sources page"
+    return "the URL, the user id and the token must all be entered on the sources page"
 
 
 class OpenWearablesSource:

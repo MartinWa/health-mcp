@@ -68,9 +68,7 @@ def test_configured_needs_both_url_and_token(tmp_path):
     assert omron_module.configured(make_settings(tmp_path)) is False
     partial = make_settings(tmp_path, omron_api_url="https://omron.example.com")
     assert omron_module.configured(partial) is False
-    assert "the token must both be entered on the settings page" in omron_module.skip_reason(
-        partial
-    )
+    assert "the token must both be entered on the sources page" in omron_module.skip_reason(partial)
     full = make_settings(tmp_path, omron_api_url="https://omron.example.com", omron_api_token="t")
     assert omron_module.configured(full) is True
 

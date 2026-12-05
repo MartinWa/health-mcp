@@ -54,9 +54,7 @@ def test_omron_is_enabled_by_its_url_and_token(tmp_path):
     assert [module.name for module in modules] == ["omron"]
     plan = registry.plan_sources(make_settings(tmp_path))
     assert plan.names == []
-    assert (
-        plan.skipped["omron"] == "the URL and the token must both be entered on the settings page"
-    )
+    assert plan.skipped["omron"] == "the URL and the token must both be entered on the sources page"
 
 
 def test_a_source_switched_off_in_the_file_is_not_built(tmp_path, monkeypatch):
@@ -67,7 +65,7 @@ def test_a_source_switched_off_in_the_file_is_not_built(tmp_path, monkeypatch):
     assert settings.strong_api_url == "https://strong.test"
     assert registry.configured_modules(settings) == []
     plan = registry.plan_sources(settings)
-    assert plan.skipped["strong"] == "disabled on the settings page"
+    assert plan.skipped["strong"] == "turned off on the sources page"
 
 
 @pytest.mark.parametrize("unknown", ["hevy", "omronx"])
@@ -81,7 +79,7 @@ def test_plan_names_why_every_source_but_the_configured_one_is_missing(tmp_path)
     assert plan.names == ["strong"]
     assert set(plan.skipped) == {"openwearables", "records", "omron"}
     assert (
-        plan.skipped["records"] == "the URL and the token must both be entered on the settings page"
+        plan.skipped["records"] == "the URL and the token must both be entered on the sources page"
     )
 
 
@@ -100,5 +98,5 @@ def test_startup_log_names_enabled_and_skipped_sources(tmp_path, caplog):
     assert started.fields["enabled"] == ["strong"]
     assert (
         started.fields["skipped"]["records"]
-        == "the URL and the token must both be entered on the settings page"
+        == "the URL and the token must both be entered on the sources page"
     )

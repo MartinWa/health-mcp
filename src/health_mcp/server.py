@@ -22,7 +22,7 @@ from pydantic import Field
 from . import __version__, priority
 from . import analysis as A
 from . import sources as registry
-from .config import WRITE_COLLECTIONS, Settings, load_settings
+from .config import WRITE_COLLECTIONS, Settings, load_settings, read_setting
 from .log import configure_logging
 from .sources.base import AGENTS_ALL, DateStr, Source
 from .sources.openwearables import OpenWearablesSource
@@ -429,8 +429,8 @@ async def compose_profile(
         context = {
             "available": False,
             "note": (
-                "health-info is not configured; enter its URL and token on the settings page, "
-                "where goals, constraints and regimen live."
+                "health-info is not configured; enter its URL and token on the sources page "
+                "(/sources). Goals, constraints and regimen live in health-info."
             ),
         }
     openwearables = sources.get("openwearables")
@@ -974,7 +974,7 @@ def health_info_create_tool(sources: Mapping[str, Source], settings: Settings) -
             allowed = list(settings.write_collections())
             if collection in WRITE_COLLECTIONS:
                 return {
-                    "error": f"{collection} is not enabled for writes on the settings page",
+                    "error": f"{collection} is not enabled for writes; tick it in the admin",
                     "allowed": allowed,
                 }
             return {"error": f"Unknown collection {collection!r}", "allowed": allowed}
@@ -1199,6 +1199,7 @@ def create_server(
         for field in Settings.model_fields:
             setattr(settings, field, getattr(fresh, field))
         settings._document = fresh._document
+        settings._unreadable_tokens = fresh._unreadable_tokens
         mcp.instructions = instructions_for(sorted(built))
         apply_tools()
         for source in dropped:
@@ -1243,6 +1244,10 @@ def main() -> None:
 
     prepare()
     call_command("migrate", verbosity=0, interactive=False)
+    # `django.setup()` installs Django's own logging config, which drops the JSON handler,
+    # and the loader warns about an imported legacy document as it runs. Configure first,
+    # on stderr: stdio speaks JSON-RPC on stdout, and the transport is not known yet.
+    configure_logging(read_setting("LOG_LEVEL") or "INFO")
     settings = load_settings()
     if settings.mcp_transport == "http":
         import uvicorn

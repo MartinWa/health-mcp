@@ -128,14 +128,12 @@ class SourceConfig(models.Model):
     """One source's stored configuration. Its token is `MultiFernet` ciphertext.
 
     The column is the only place a token exists, and `token` is the only way to read
-    it: `__str__` and the default `__repr__` name the row and nothing else. Whether a
-    source is switched on belongs to the settings document, not to this table.
+    it: `__str__` and the default `__repr__` name the row and nothing else. Everything
+    else about a source — its url, its ids, whether it is switched on — belongs to the
+    settings document, and this table holds nothing that could disagree with it.
     """
 
     name = models.CharField(max_length=32, unique=True, choices=[(n, n) for n in SOURCE_NAMES])
-    url = models.CharField(max_length=512, blank=True, default="")
-    owner_id = models.CharField(max_length=256, blank=True, default="")
-    user_id = models.CharField(max_length=256, blank=True, default="")
     _encrypted_token = models.TextField(blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)

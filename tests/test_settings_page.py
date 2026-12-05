@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import html
 import json
+import os
 import re
 import time
 from typing import Any
@@ -530,7 +531,9 @@ def test_an_expanded_card_offers_the_enable_control_the_fields_and_the_actions(
     card = card_of(page, "strong")
     box = re.search(r'<input id="src-strong-enabled"[^>]*>', card)
     assert box is not None
-    assert "checked" not in box.group(0)
+    # The box shows the document's switch, and a document that never named this source
+    # leaves it on, so the one save that fills the fields also enables it.
+    assert "checked" in box.group(0)
     assert "disabled" not in box.group(0)
     assert '</a></p><label class="check" for="src-strong-enabled">' in card
     assert ">not configured<" in card
@@ -570,7 +573,28 @@ def test_a_source_configured_only_by_the_environment_is_not_configured(tmp_path,
     opened = request(app, "GET", f"{SOURCES_PATH}?edit=strong", headers=session_headers()).text
     box = re.search(r'<input id="src-strong-enabled"[^>]*>', card_of(opened, "strong"))
     assert box is not None
-    assert "checked" not in box.group(0)
+    assert "checked" in box.group(0)
+
+
+def test_re_entering_a_token_keeps_the_switch_the_document_already_holds(tmp_path, monkeypatch):
+    """The box shows the document's intent, so a save cannot silently switch a source off."""
+    store(tmp_path, {"sources": {"strong": {"url": "https://strong.test", "enabled": True}}})
+    app, _ = build(tmp_path, monkeypatch)
+
+    opened = request(app, "GET", f"{SOURCES_PATH}?edit=strong", headers=session_headers()).text
+    box = re.search(r'<input id="src-strong-enabled"[^>]*>', card_of(opened, "strong"))
+    assert box is not None
+    assert "checked" in box.group(0)
+
+    post, landed = post_and_follow(
+        app, SOURCES_PATH, sources_form(**{"sources.strong.token": "synthetic-typed-token"})
+    )
+    assert post.status_code == 303
+    assert "Applied." in landed.text
+    stored = read_settings()
+    assert stored.sources["strong"].enabled is True
+    assert stored.priority == SettingsDocument().priority
+    assert get_source_config("strong").token == "synthetic-typed-token"
 
 
 def test_a_source_entered_on_the_page_runs_with_no_environment(tmp_path, monkeypatch):
@@ -1011,7 +1035,7 @@ def test_reload_removes_a_source_the_file_switches_off(tmp_path, monkeypatch):
 
     assert out["sources"] == []
     assert "get_lifting_summary" not in tool_names(mcp)
-    assert "disabled on the settings page" in out["skipped"]["strong"]
+    assert "turned off on the sources page" in out["skipped"]["strong"]
 
 
 def test_reload_returns_a_switched_off_source_its_tools(tmp_path, monkeypatch):
@@ -1142,7 +1166,7 @@ def test_save_renders_post_reload_availability(tmp_path, monkeypatch):
     card = card_of(response.text, "omron")
     assert 'class="badge off">off<' in card
     assert 'class="hint"' not in card
-    assert plan_sources(load_settings()).skipped["omron"] == "disabled on the settings page"
+    assert plan_sources(load_settings()).skipped["omron"] == "turned off on the sources page"
 
     # The settings page names the same state beside the categories omron can fill.
     note = request(app, "GET", SETTINGS_PATH, headers=session_headers()).text
@@ -1309,8 +1333,35 @@ def test_the_card_says_a_stored_token_cannot_be_read_with_this_key(tmp_path, mon
     assert "synthetic-stored-token" not in page
 
 
-def test_a_failed_save_says_the_token_it_already_stored(tmp_path, monkeypatch):
-    """The two stores are written in turn, so the refusal must not imply neither landed."""
+def test_one_unreadable_token_does_not_hide_a_healthy_source_from_the_page(tmp_path, monkeypatch):
+    """One bad row degrades that source; the page and the plan keep the working ones."""
+    store(
+        tmp_path,
+        {
+            "sources": {
+                "strong": {"url": "https://strong.test"},
+                "omron": {"url": "https://omron.test"},
+            }
+        },
+    )
+    suite_key = os.environ["HEALTH_MCP_ENCRYPTION_KEYS"]
+    store_token("strong", "synthetic-strong-token")
+    monkeypatch.setenv("HEALTH_MCP_ENCRYPTION_KEYS", OTHER_KEY)
+    store_token("omron", "synthetic-omron-token")
+    monkeypatch.setenv("HEALTH_MCP_ENCRYPTION_KEYS", suite_key)
+    app, _ = build(tmp_path, monkeypatch)
+
+    page = request(app, "GET", SOURCES_PATH, headers=session_headers())
+
+    assert page.status_code == 200
+    assert "strong" in pages.plan().names
+    assert "omron" not in pages.plan().names
+    assert "not configured" not in head(card_of(page.text, "strong"))
+    assert "not configured" in head(card_of(page.text, "omron"))
+
+
+def test_a_failed_save_leaves_neither_table_changed(tmp_path, monkeypatch):
+    """One transaction holds both writes, so a failure undoes the token as well."""
     store(tmp_path, {"sources": {"strong": {"url": "https://strong.test"}}})
     app, _ = build(tmp_path, monkeypatch)
 
@@ -1319,7 +1370,7 @@ def test_a_failed_save_says_the_token_it_already_stored(tmp_path, monkeypatch):
 
     monkeypatch.setattr("health_mcp.web.views.save_settings", refuse)
     headers = {**session_headers(), "origin": BASE}
-    stored = request(
+    refused = request(
         app,
         "POST",
         SOURCES_PATH,
@@ -1327,18 +1378,30 @@ def test_a_failed_save_says_the_token_it_already_stored(tmp_path, monkeypatch):
         data=sources_form(**{"sources.strong.token": "synthetic-typed-token"}),
     )
 
-    assert stored.status_code == 500
-    assert "database is locked" in stored.text
-    assert "The source token was stored, and nothing else was applied." in stored.text
-    assert SourceConfig.objects.get(name="strong").token == "synthetic-typed-token"
+    assert refused.status_code == 500
+    assert "database is locked" in refused.text
+    assert "Nothing was applied." in refused.text
+    assert "was stored" not in refused.text
+    assert get_source_config("strong") is None
+    assert read_settings().sources["strong"].enabled is True
 
-    untouched = request(
+
+def test_a_token_write_that_fails_leaves_the_document_alone(tmp_path, monkeypatch):
+    store(tmp_path, {"sources": {"strong": {"url": "https://strong.test"}}})
+    app, _ = build(tmp_path, monkeypatch)
+
+    def refuse(form):
+        raise DatabaseError("database is locked")
+
+    monkeypatch.setattr("health_mcp.web.views.pages.store_token", refuse)
+    response = request(
         app,
         "POST",
         SOURCES_PATH,
-        headers=headers,
-        data=sources_form(field="url", **{"sources.strong.url": "https://moved.test"}),
+        headers={**session_headers(), "origin": BASE},
+        data=sources_form(field="all", **{"sources.strong.url": "https://moved.test"}),
     )
 
-    assert untouched.status_code == 500
-    assert "The source token was stored" not in untouched.text
+    assert response.status_code == 500
+    assert "database is locked" in response.text
+    assert read_settings().sources["strong"].url == "https://strong.test"

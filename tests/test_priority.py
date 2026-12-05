@@ -432,3 +432,75 @@ def test_a_switched_off_category_leaves_the_composites_that_carry_it(tmp_path, m
     assert "sleep" not in answers["get_overview"]
     assert "activity" in answers["get_overview"]
     assert "sleep_hours" not in answers["get_daily_checkin"]
+
+
+# -- structure is never an answer key --------------------------------------------------
+
+
+def test_no_category_lists_a_structural_name_as_an_answer_key():
+    for code, keys in priority.ANSWER_KEYS.items():
+        shared = sorted(set(keys) & priority.STRUCTURAL_KEYS)
+        assert not shared, f"{code} lists payload structure as an answer: {shared}"
+
+
+def test_disabling_a_category_keeps_the_structure_of_answers_that_survive():
+    workouts = {
+        "count": 3,
+        "returned": 1,
+        "offset": 0,
+        "has_more": False,
+        "weeks": [{"week_start": "2026-01-05", "count": 2, "minutes": 90.0}],
+    }
+    body = {"as_of": "2026-01-31", "weight": {"start_kg": 80.0}}
+    status = {
+        "sources": {"strong": {"ok": True}, "records": {"ok": True}},
+        "skipped": {"omron": "no omron token stored"},
+        "year": 2026,
+        "pace": [{"year": 2026}],
+        "totals_by_year": [{"year": 2026}],
+        "groups": [{"label": "legs"}],
+        "flag": "in_range",
+        "suggestions": ["add a rest day"],
+        "next_offset": 50,
+        "limit": 50,
+    }
+
+    assert priority.apply_disabled(workouts, ["lifting"]) == workouts
+    assert priority.apply_disabled(body, ["lifting"]) == body
+    assert priority.apply_disabled(status, ["medicine", "lifting"]) == status
+
+
+def test_disabling_lifting_still_drops_the_lifting_answers_beside_that_structure():
+    body = {"as_of": "2026-01-31", "lifting_volume_kg": 500.0, "weight": {"start_kg": 80.0}}
+    workouts = {"weeks": [], "workouts": 3}
+
+    assert priority.apply_disabled(body, ["lifting"]) == {
+        "as_of": "2026-01-31",
+        "weight": {"start_kg": 80.0},
+    }
+    assert priority.apply_disabled(workouts, ["workout_sessions"]) == {"weeks": []}
+
+
+def test_the_readiness_and_checkin_lifting_answers_are_filtered_too():
+    readiness = {
+        "averages": {"prior_day_volume_kg": 480.0, "recovery_score": 62},
+        "days": [{"prior_day_volume_kg": 500.0, "sleep_hours": 7.0}],
+    }
+    checkin = {"date": "2026-01-05", "workout_minutes": 45, "sleep_hours": 7.0}
+
+    assert priority.apply_disabled(readiness, ["lifting"]) == {
+        "averages": {"recovery_score": 62},
+        "days": [{"sleep_hours": 7.0}],
+    }
+    assert priority.apply_disabled(checkin, ["workout_sessions"]) == {
+        "date": "2026-01-05",
+        "sleep_hours": 7.0,
+    }
+
+
+def test_the_correlation_is_refused_with_either_side_switched_off():
+    for code in ("sleep", "lifting"):
+        refusal = priority.disabled_tool_error("get_sleep_training_correlation", [code])
+        assert refusal is not None
+        assert code in refusal["error"]
+    assert priority.disabled_tool_error("get_sleep_training_correlation", ["medicine"]) is None

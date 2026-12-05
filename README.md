@@ -113,11 +113,13 @@ where the stream carries nothing else.)
   single-consumer `MCP_BEARER_TOKEN` alias is hashed to `default`. HTTP mode
   fails closed when both are empty.
 - The MCP endpoint is `MCP_PATH` (default `/mcp`).
-- Django answers every path but `MCP_PATH`. `GET`/`HEAD` on `/`, `/healthz` and
-  `/static/app.css` are anonymous; `/accounts/login/`, `/sources`, `/settings`,
-  `/tokens` and `/admin/` are the session cookie's, and an anonymous visit is redirected
-  to the login page. `/mcp` takes the bearer header only. HTTP mode refuses to start with neither an
-  account nor a token.
+- Django answers every path but `MCP_PATH`. Anonymous: `GET /` (a redirect to `/settings`
+  when signed in, the login page otherwise), `GET`/`HEAD` on `/healthz` and
+  `/static/app.css`, the `/static/admin/…` assets, and the login and logout views.
+  `/sources`, `/settings` and `/tokens` take the session cookie only — a bearer token does
+  not open a page — `/admin/` takes a staff session, and an anonymous visit is redirected
+  to the login page. `/mcp` takes the bearer header only. HTTP mode refuses to start with
+  neither an account nor a token.
 - `HEALTH_MCP_DATA_DIR` (default `data/`) is where the state lives: `db.sqlite3` —
   accounts, sessions, bearer tokens, source configurations and the settings document —
   and `registry.json`. `HEALTH_MCP_DB` names the database file itself and wins over the

@@ -18,6 +18,7 @@ from health_mcp.config import (
     read_settings,
     save_settings,
 )
+from health_mcp.sources import UNREADABLE_SKIP_REASON, plan_sources
 from health_mcp.web.models import SettingsRow
 from health_mcp.web.source_config import get_source_config, set_source_config
 
@@ -288,9 +289,9 @@ def test_an_unknown_category_is_refused_by_name():
         SettingsDocument.model_validate({"categories": {"disabled": ["sleepiness"]}})
 
 
-def test_a_stored_row_with_an_empty_url_does_not_blank_the_document_value():
+def test_the_document_alone_supplies_a_source_url_even_when_a_token_row_exists():
     write_settings({"sources": {"omron": {"url": "https://omron.example.com"}}})
-    set_source_config("omron", url="", token="synthetic-token")
+    set_source_config("omron", token="synthetic-token")
 
     settings = load_settings()
 
@@ -298,9 +299,11 @@ def test_a_stored_row_with_an_empty_url_does_not_blank_the_document_value():
     assert settings.omron_api_token.get_secret_value() == "synthetic-token"
 
 
-def test_a_field_the_row_does_not_own_is_refused_rather_than_ignored():
-    with pytest.raises(ValueError, match="enabled"):
-        set_source_config("omron", enabled=False)
+@pytest.mark.parametrize("field", ["url", "owner_id", "user_id", "enabled"])
+def test_a_field_the_row_does_not_own_is_refused_rather_than_ignored(field):
+    """The url, the ids and the switch have one home: the document."""
+    with pytest.raises(ValueError, match=field):
+        set_source_config("omron", **{field: "synthetic" if field != "enabled" else False})
     assert get_source_config("omron") is None
 
 
@@ -473,3 +476,44 @@ def test_an_old_file_with_a_null_token_imports_cleanly(tmp_path, monkeypatch):
 
     assert read_settings().sources["omron"].url == "https://omron.example.com"
     assert not path.exists()
+
+
+# -- a token this key ring cannot open degrades that source, and only that one ---------
+
+SUITE_KEY = "EuQD9NGoN0cBBR-Llr6bX6xLPo7p_dljwf1YMkhGTMQ="
+OTHER_KEY = "11x1nQbajnrPI0LIZ0UqDToAnatwT9UKJ7zM3YhR-E8="
+
+
+def encryption(monkeypatch, key: str) -> None:
+    monkeypatch.setenv("HEALTH_MCP_ENCRYPTION_KEYS", key)
+
+
+def test_a_token_this_key_ring_cannot_open_does_not_stop_the_load(monkeypatch, caplog):
+    encryption(monkeypatch, OTHER_KEY)
+    set_source_config("omron", token="synthetic-omron-token")
+    encryption(monkeypatch, SUITE_KEY)
+
+    with caplog.at_level(logging.WARNING):
+        settings = load_settings()
+
+    assert settings.omron_api_token is None
+    assert settings.source_token_unreadable("omron") is True
+    assert "omron" in caplog.text
+    assert "synthetic-omron-token" not in caplog.text
+
+
+def test_one_unreadable_token_leaves_the_other_sources_configured(monkeypatch):
+    encryption(monkeypatch, OTHER_KEY)
+    set_source_config("omron", token="synthetic-omron-token")
+    encryption(monkeypatch, SUITE_KEY)
+    set_source_config("strong", token="synthetic-strong-token")
+    write_settings({"sources": {"strong": {"url": "https://strong.test"}}})
+
+    settings = load_settings()
+    running = plan_sources(settings)
+
+    assert settings.strong_api_token.get_secret_value() == "synthetic-strong-token"
+    assert "strong" in running.names
+    assert "omron" not in running.names
+    assert running.skipped["omron"] == UNREADABLE_SKIP_REASON
+    assert running.skipped["openwearables"] != UNREADABLE_SKIP_REASON

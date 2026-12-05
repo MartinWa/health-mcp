@@ -1,7 +1,7 @@
 """The one FastMCP instance the pages talk to, set when the app is built.
 
 A Django view cannot reach the object `create_app` built, so this module holds it for
-the settings page's source checklist and its live reload.
+the sources page's checklist and its live reload.
 """
 
 from __future__ import annotations

@@ -12,7 +12,7 @@ import os
 from datetime import timedelta
 from pathlib import Path
 
-from health_mcp.config import database_path, encryption_keys, secret_key, trusted_proxy
+from health_mcp.config import encryption_keys, ensure_database_dir, secret_key, trusted_proxy
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
@@ -73,7 +73,9 @@ WSGI_APPLICATION = None
 DATABASES = {
     "default": {
         "ENGINE": "django.db.backends.sqlite3",
-        "NAME": database_path(),
+        # On a fresh clone the data directory does not exist yet, and SQLite will not
+        # create it: `manage.py migrate` is the first thing that would fail.
+        "NAME": ensure_database_dir(),
     }
 }
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"

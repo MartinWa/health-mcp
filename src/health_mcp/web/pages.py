@@ -14,16 +14,13 @@ import html
 from collections.abc import Mapping
 from typing import Any
 
-from cryptography.fernet import InvalidToken
 from fastmcp import FastMCP
 
 from health_mcp import priority, runtime
 from health_mcp.config import (
     SOURCE_DISPLAY,
     SOURCE_FIELDS,
-    Settings,
     SettingsDocument,
-    blank_source_fields,
     load_settings,
 )
 from health_mcp.sources import MODULES, Plan, plan_sources
@@ -102,13 +99,11 @@ def stored_tokens() -> dict[str, str]:
 def plan() -> Plan:
     """The sources this installation will actually run, as the server itself decides.
 
-    The loader decrypts a stored token, so a key ring that cannot open one raises there
-    instead of here: the page still has to render, and the card says so.
+    The loader degrades a token this key ring cannot open to a missing one, per source, so
+    the page needs no fallback of its own and a healthy source is never hidden by another's
+    token.
     """
-    try:
-        return plan_sources(load_settings())
-    except InvalidToken:
-        return plan_sources(Settings(**blank_source_fields()))
+    return plan_sources(load_settings())
 
 
 def _source_card(
@@ -134,12 +129,13 @@ def _source_card(
     display, home = SOURCE_DISPLAY[name]
     stored = _stored(name, entry)
     has_token = token_state != TOKEN_NOT_SET
-    enabled = name in plan.names
+    running = name in plan.names
+    enabled = entry.enabled if entry is not None else True
     switched_off = entry is not None and not entry.enabled
-    badge = availability.get(name, UNKNOWN) if enabled else OFF if switched_off else NOT_CONFIGURED
+    badge = availability.get(name, UNKNOWN) if running else OFF if switched_off else NOT_CONFIGURED
 
     heading = f'<h3 id="{slug}">{html.escape(display)}</h3>'
-    badge_html = f'<span class="badge{"" if enabled else " off"}">{html.escape(badge)}</span>'
+    badge_html = f'<span class="badge{"" if running else " off"}">{html.escape(badge)}</span>'
 
     if not expanded:
         return "".join(
@@ -251,7 +247,7 @@ def _owners(code: str) -> tuple[str, ...]:
 
 
 def _sources_note(code: str, availability: Mapping[str, str]) -> str:
-    """`(omron: 12 metric codes; records: reachable)`, for a category with a source."""
+    """`(omron: reachable; records: unreachable)`, for a category with a source."""
     labels = "; ".join(f"{name}: {availability.get(name, UNKNOWN)}" for name in _owners(code))
     return f" ({labels})" if labels else ""
 
@@ -452,17 +448,12 @@ def _has_token_after(name: str, form: Any) -> bool:
     return row is not None and row.has_token
 
 
-def store_token(form: Any) -> bool:
-    """Write the submitted token to the database, and never to the settings document.
-
-    Answers whether a row was written, so the view can say what landed when the file
-    save that follows fails.
-    """
+def store_token(form: Any) -> None:
+    """Write the submitted token to the database, and never to the settings document."""
     write = _token_write(form)
     if write is None:
-        return False
+        return
     set_source_config(write[0], token=write[1])
-    return True
 
 
 def sources_from_form(form: Any, current: SettingsDocument) -> SettingsDocument:

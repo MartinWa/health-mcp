@@ -3,11 +3,12 @@
 A field that is not a source field takes the first of `NAME`, `.env`, `NAME_FILE`. Every
 layer strips the value and treats a blank one as unset.
 
-A source field — a url, a user id, a cache ttl, and the token — takes the first of: a
-non-empty value in its `SourceConfig` row, then the settings document. Nothing else
-supplies one. The environment and `.env` are not read for a source field at all, and
-`read_setting` is not consulted for one either, so a token's `NAME_FILE` companion is
-never read: a source is configured on the settings page and nowhere else.
+A source field comes from the settings document for its url and its user and owner ids,
+and its token from its own `SourceConfig` row, which holds that and nothing else. The
+environment and `.env` are not read for a source field at all, and `read_setting` is not
+consulted for one either, so a token's `NAME_FILE` companion is never read: a source is
+configured on the sources page (/sources) and nowhere else. A stored token this process
+cannot decrypt costs that source its token and nothing else, and the plan says so.
 
 The document is a row (`web.SettingsRow`) holding validated JSON, written by /sources and
 in the admin, and an older version's `data/settings.json` is imported once and removed. A
@@ -25,7 +26,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 from zoneinfo import ZoneInfo
 
-from cryptography.fernet import Fernet
+from cryptography.fernet import Fernet, InvalidToken
 from dotenv import dotenv_values
 from pydantic import (
     AliasChoices,
@@ -181,6 +182,18 @@ def database_path() -> Path:
     """The SQLite file: `HEALTH_MCP_DB`, else `db.sqlite3` inside the data directory."""
     explicit = read_setting(DATABASE_VARIABLE)
     return Path(explicit) if explicit else data_dir() / "db.sqlite3"
+
+
+def ensure_database_dir() -> Path:
+    """Create the directory the SQLite file goes in, and answer its path.
+
+    SQLite cannot create the file in a directory that does not exist, and `migrate` is the
+    first thing a fresh checkout runs, so the settings module calls this before Django
+    opens a connection.
+    """
+    path = database_path()
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return path
 
 
 def trusted_proxy() -> str | None:
@@ -479,6 +492,8 @@ class Settings(BaseSettings):
 
     # The stored document as written, for the switches that have no field of their own.
     _document: SettingsDocument = PrivateAttr(default_factory=SettingsDocument)
+    # Sources whose stored token exists but this key ring cannot open.
+    _unreadable_tokens: frozenset[str] = PrivateAttr(default=frozenset())
 
     @model_validator(mode="before")
     @classmethod
@@ -519,6 +534,10 @@ class Settings(BaseSettings):
         ):
             raise ValueError(f"MCP_PATH must not be {value}")
         return value
+
+    def source_token_unreadable(self, name: str) -> bool:
+        """Whether a token is stored for `name` and this key ring cannot open it."""
+        return name in self._unreadable_tokens
 
     def source_enabled(self, name: str) -> bool:
         """A source the document switches off is not built, whatever its credentials."""
@@ -668,7 +687,7 @@ def _without_tokens(raw: Any) -> Any:
 def blank_source_fields() -> dict[str, Any]:
     """Every source field with nothing supplied: `None`, or the field's own default.
 
-    A source is configured on the settings page alone, so these are the values a
+    A source is configured on the sources page alone, so these are the values a
     `Settings` must be given explicitly for the environment and `.env` to reach nothing.
     """
     blanks: dict[str, Any] = {}
@@ -703,12 +722,24 @@ def load_settings() -> Settings:
             continue
 
     from_row: set[str] = set()
+    unreadable: set[str] = set()
     for name, row in _source_config_rows().items():
-        for key, field in SOURCE_FIELDS.get(name, {}).items():
-            value = getattr(row, key, None)
-            if value:
-                overrides[field] = _typed(field, value)
-                from_row.add(field)
+        token_field = SOURCE_FIELDS.get(name, {}).get("token")
+        if token_field is None or not row.has_token:
+            continue
+        try:
+            token = row.token
+        except InvalidToken:
+            unreadable.add(name)
+            log.warning(
+                "the stored token for %s cannot be decrypted with this key ring, so that "
+                "source runs without one; enter the token again on /sources",
+                name,
+            )
+            continue
+        if token:
+            overrides[token_field] = SecretStr(token)
+            from_row.add(token_field)
 
     for name, fields in SOURCE_FIELDS.items():
         entry = document.sources.get(name)
@@ -721,6 +752,7 @@ def load_settings() -> Settings:
 
     settings = Settings(**overrides)
     settings._document = document
+    settings._unreadable_tokens = frozenset(unreadable)
     return settings
 
 

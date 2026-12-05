@@ -34,7 +34,7 @@ def test_configured_needs_both_url_and_token(tmp_path):
     assert records_module.configured(make_settings(tmp_path)) is False
     partial = make_settings(tmp_path, records_api_url="https://records.test")
     assert records_module.configured(partial) is False
-    assert "the token must both be entered on the settings page" in records_module.skip_reason(
+    assert "the token must both be entered on the sources page" in records_module.skip_reason(
         partial
     )
     full = make_settings(tmp_path, records_api_url="https://records.test", records_api_token="t")

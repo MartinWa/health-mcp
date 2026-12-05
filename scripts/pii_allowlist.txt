@@ -46,3 +46,9 @@ test_settings_page\.py:.*0123456789abcdef0123456789abcdef|synthetic CSRF value s
 test_asgi\.py:.*synthetic-passphrase|the login password used by the auth tests; a placeholder, never a credential
 test_web_auth\.py:.*synthetic-passphrase|the login password used by the auth tests; a placeholder, never a credential
 test_web_tokens\.py:.*synthetic-passphrase|the login password used by the auth tests; a placeholder, never a credential
+test_fresh_data_dir\.py:.*synthetic-settings-key-0123456789abcdef|synthetic session-signing key for the fresh-data-directory boot test; never a credential
+test_server\.py:.*token="synthetic-omron-token"|synthetic stored-token fixture for the per-source reload test; never a credential
+test_server\.py:.*token="synthetic-strong-token"|synthetic stored-token fixture for the per-source reload test; never a credential
+test_settings_file\.py:.*token="synthetic-omron-token"|synthetic stored-token fixture for the unreadable-key tests; never a credential
+test_settings_file\.py:.*token="synthetic-strong-token"|synthetic stored-token fixture for the unreadable-key tests; never a credential
+test_web_admin_settings\.py:.*synthetic-passphrase|the admin login password used by the admin tests; a placeholder, never a credential

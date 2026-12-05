@@ -243,17 +243,8 @@ STYLES = """
 
   .source-card .card-head h3 {
     min-inline-size: 0;
-    overflow-wrap: anywhere;
-  }
-
-  .source-card .card-head h3 a {
-    color: inherit;
-    text-decoration: underline;
-    text-underline-offset: 0.15em;
-  }
-
-  .source-card .card-head h3 {
     margin-inline-end: auto;
+    overflow-wrap: anywhere;
   }
 
   .action {
@@ -329,13 +320,6 @@ STYLES = """
     margin-block-start: 0.5rem;
   }
 
-  .check.switch {
-    display: flex;
-    flex: 0 0 auto;
-    align-items: center;
-    margin: 0;
-  }
-
   .source-form {
     display: grid;
     gap: 0.75rem;
@@ -343,10 +327,6 @@ STYLES = """
 
   .source-card .source-form {
     gap: 0.55rem;
-  }
-
-  label.check:has(input:disabled) {
-    color: var(--muted);
   }
 
   .field {

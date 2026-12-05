@@ -23,9 +23,14 @@ def all_exposure() -> dict[str, frozenset[str]]:
     return merged
 
 
-def exposure_for(settings: Settings, *, all_sources: bool = False) -> dict[str, frozenset[str]]:
+def exposure_for(
+    settings: Settings | None, *, all_sources: bool = False
+) -> dict[str, frozenset[str]]:
+    """`all_sources` needs no settings at all: it is the surface this build registers."""
     if all_sources:
         return all_exposure()
+    if settings is None:
+        return {}
     modules = registry.configured_modules(settings)
     if not modules:
         return {}
@@ -40,7 +45,7 @@ def exposure_for(settings: Settings, *, all_sources: bool = False) -> dict[str, 
 
 
 def names(
-    settings: Settings,
+    settings: Settings | None,
     *,
     agent: str | None = None,
     prefix: str = "",
@@ -68,17 +73,28 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    from .asgi import prepare
+    settings: Settings | None = None
+    if not args.all_sources:
+        from django.db import DatabaseError
 
-    prepare()
-    settings = load_settings()
+        from .asgi import prepare
+
+        prepare()
+        try:
+            settings = load_settings()
+        except DatabaseError:
+            print(
+                "health_mcp.tools: the database is not migrated; run: python manage.py migrate",
+                file=sys.stderr,
+            )
+            return 1
     tool_names = names(
         settings,
         agent=args.agent,
         prefix=args.prefix,
         all_sources=args.all_sources,
     )
-    if not args.all_sources and not registry.configured_modules(settings):
+    if settings is not None and not registry.configured_modules(settings):
         print(
             "health_mcp.tools: no sources configured; use --all-sources for the full surface",
             file=sys.stderr,

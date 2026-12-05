@@ -13,7 +13,7 @@ from urllib.parse import quote
 
 from asgiref.sync import async_to_sync
 from django.contrib.auth.decorators import login_required
-from django.db import DatabaseError
+from django.db import DatabaseError, transaction
 from django.http import Http404, HttpRequest, HttpResponse, HttpResponseRedirect, JsonResponse
 from django.middleware.csrf import get_token
 from django.shortcuts import render
@@ -74,7 +74,7 @@ def _page(
 
 Build = Callable[[Any, SettingsDocument], SettingsDocument]
 Render = Callable[..., str]
-Store = Callable[[Any], bool]
+Store = Callable[[Any], None]
 
 
 def _see_other(target: str) -> HttpResponse:
@@ -159,12 +159,11 @@ def _section(
     """Read or write the settings row for one page's section of it.
 
     `store` is the value that is not part of the document: a source token, which the
-    sources page sends to its own table while the document stays token-free. The two
-    rows are written one after the other, so a failure in the second one says what the
-    first one already committed instead of claiming nothing happened. `edit` is the card
-    the page has open: a refusal keeps it open so the owner can fix it, a save closes it.
-    `saved` names the marker a successful save redirects with, so the confirmation is
-    rendered by a plain GET and a refresh cannot re-post.
+    sources page sends to its own table while the document stays token-free. Both writes
+    run in one transaction, so a failure leaves neither table changed and the refusal can
+    say so. `edit` is the card the page has open: a refusal keeps it open so the owner can
+    fix it, a save closes it. `saved` names the marker a successful save redirects with,
+    so the confirmation is rendered by a plain GET and a refresh cannot re-post.
     """
     csrf = get_token(request)
     try:
@@ -178,15 +177,17 @@ def _section(
         return _page(request, "settings.html", {"body": body}, title=title)
     try:
         document = build(request.POST, current)
-        token_stored = store(request.POST) if store is not None else False
     except ValueError as exc:
         return _refused(request, current, render, csrf, exc, status=400, title=title, edit=edit)
     try:
-        save_settings(document)
+        with transaction.atomic():
+            if store is not None:
+                store(request.POST)
+            save_settings(document)
+    except ValueError as exc:
+        return _refused(request, current, render, csrf, exc, status=400, title=title, edit=edit)
     except (DatabaseError, OSError) as exc:
-        error = f"Could not save the settings: {exc}."
-        if token_stored:
-            error += " The source token was stored, and nothing else was applied."
+        error = f"Could not save the settings: {exc}. Nothing was applied."
         return _refused(request, current, render, csrf, error, status=500, title=title, edit=edit)
     try:
         if runtime.mcp is None:

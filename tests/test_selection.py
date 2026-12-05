@@ -148,6 +148,18 @@ def test_a_source_tool_registered_under_selection_loses_the_disabled_key(tmp_pat
     assert out == {"sleep_hours": 7.0}
 
 
+def test_the_correlation_tool_is_refused_through_the_one_filter(tmp_path, monkeypatch):
+    settings = disabled(tmp_path, monkeypatch, ["lifting"])
+
+    async def get_sleep_training_correlation() -> dict[str, object]:
+        return {"n": 5, "r": 0.4}
+
+    out = run(_selection(get_sleep_training_correlation, settings)())
+
+    assert "r" not in out
+    assert "lifting" in out["error"]
+
+
 def test_the_disabled_list_is_read_per_call_so_a_save_applies_without_a_rebuild(
     tmp_path, monkeypatch
 ):

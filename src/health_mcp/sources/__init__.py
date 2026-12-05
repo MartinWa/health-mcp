@@ -14,6 +14,8 @@ from .base import Source
 log = logging.getLogger(__name__)
 
 AGENTS = ("health", "health-coach")
+# The one reason the registry adds itself: the token is there, this process cannot open it.
+UNREADABLE_SKIP_REASON = "its stored token cannot be read with this key; enter it again on /sources"
 
 
 @dataclass(frozen=True)
@@ -71,13 +73,18 @@ def exposure() -> dict[str, frozenset[str]]:
 
 
 def plan_sources(settings: Settings) -> Plan:
+    """What runs, and why the rest does not. A token this key ring cannot open says so."""
     enabled: list[SourceSpec] = []
     skipped: dict[str, str] = {}
     for spec in MODULES:
         if spec.configured(settings):
             enabled.append(spec)
             continue
-        skipped[spec.name] = spec.skip_reason(settings)
+        skipped[spec.name] = (
+            UNREADABLE_SKIP_REASON
+            if settings.source_token_unreadable(spec.name)
+            else spec.skip_reason(settings)
+        )
     return Plan(tuple(enabled), skipped)
 
 

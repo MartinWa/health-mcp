@@ -1,7 +1,8 @@
 """The `SourceConfig` rows: the one place a source's token exists.
 
-Everything else about a source stays in the settings document, which keeps a URL, an
-owner and the enabled switch; a token lives here as `MultiFernet` ciphertext.
+Everything else about a source stays in the settings document, which keeps its url, its
+ids and the enabled switch; a token lives here as `MultiFernet` ciphertext, and nowhere
+else, so there is one home per value.
 """
 
 from __future__ import annotations
@@ -14,7 +15,7 @@ from health_mcp.web.models import SourceConfig
 
 SourceName = str
 
-FIELDS = frozenset({"url", "owner_id", "user_id", "token"})
+FIELDS = frozenset({"token"})
 
 
 def get_source_config(name: SourceName) -> SourceConfig | None:
@@ -30,9 +31,9 @@ def get_all_source_configs() -> dict[SourceName, SourceConfig]:
 def set_source_config(name: SourceName, **kwargs: Any) -> SourceConfig:
     """Store the given fields for one source; a `token` of `None` clears the token.
 
-    Only `FIELDS` are written, and anything else is refused rather than ignored: the
-    enabled switch belongs to the settings document, so accepting it here would be a silent
-    no-op against a column nothing reads.
+    Only `FIELDS` are written, and anything else is refused rather than ignored: the url,
+    the ids and the enabled switch belong to the settings document, so accepting one here
+    would be a second home that could disagree with what /sources shows.
     """
     unknown = sorted(set(kwargs) - FIELDS)
     if unknown:

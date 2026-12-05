@@ -60,6 +60,9 @@ or a secret value is present (`bash scripts/pii_audit.sh`).
 - Losing every key corrupts nothing, but the stored tokens are then unrecoverable and
   have to be entered again on `/sources`. Rotate by prepending a new key, restarting,
   re-saving each token on `/sources` and then dropping the old key.
+- A stored token this process's key ring cannot open is logged against its own source and
+  that source runs without a token, instead of stopping the server; `/sources` reports it
+  as `unreadable with this key` and is where it is entered again.
 
 ## What the server does and does not protect
 
@@ -72,16 +75,20 @@ or a secret value is present (`bash scripts/pii_audit.sh`).
   refuses to start, and so does it without `HEALTH_MCP_SECRET_KEY` or a valid
   `HEALTH_MCP_ENCRYPTION_KEYS`. Bearer tokens are stored as SHA-256 digests, compared in
   constant time and never logged.
-- Three routes are anonymous: `GET`/`HEAD /healthz`, `GET`+`POST /accounts/login/` and
-  `POST /accounts/logout/`. `/sources` and `/settings` take the session cookie or the
-  bearer header; `/mcp` takes the header only.
+- Anonymous: `GET /` (a redirect to `/settings` when signed in, the login page
+  otherwise), `GET`/`HEAD /healthz`, `GET`/`HEAD /static/app.css`, the `/static/admin/…`
+  asset files, `GET`+`POST /accounts/login/` and `POST /accounts/logout/`. `/sources`,
+  `/settings` and `/tokens` are `@login_required`: the session cookie opens them and a
+  bearer token does not. `/admin/` wants a staff session, and `/mcp` takes the bearer
+  header only.
 - The pages' cookie is not a token digest but a signed session: `HttpOnly`,
   `SameSite=Strict`, `Path=/`, no `Max-Age`, and `Secure` only when the request
   is HTTPS or `HEALTH_MCP_TRUSTED_PROXY` names the proxy that said so. Rotating
   `HEALTH_MCP_SECRET_KEY` revokes every browser. A `POST` must carry a same-origin
   `Origin` or `Sec-Fetch-Site: same-origin`, so the page that rewrites credentials
-  cannot be driven from another site. Anyone who can read the key or the bearer tokens
-  can reach that page, so protect them like the source credentials.
+  cannot be driven from another site. The session key signs that cookie, so protect it
+  like the source credentials; a bearer token reaches the same data through `/mcp`, never
+  through a page.
 - Tool arguments and results are never logged; only name, duration and status are.
 - Returning data to a model moves it to that provider. Treat every consumer's logs,
   transcripts and memory as another copy of the same health data.

@@ -34,6 +34,12 @@ SPELLINGS: dict[str, tuple[str, ...]] = {
 # pressure panel has no shared stem. Only leaf names no other category uses belong here:
 # `sessions`, `hours`, `days`, `points` and `count` sit in payloads of several
 # categories, so a category that listed one would strip another's data.
+#
+# A key listed here is dropped from *every* answer, so a name that is payload structure
+# somewhere does not belong in it: a lifting-only tool's period, paging and by-year
+# envelope is refused wholesale when lifting is off, and listing those names would strip
+# the same-named structure out of an unrelated answer that is still served. They sit in
+# `STRUCTURAL_KEYS` instead.
 ANSWER_KEYS: dict[str, tuple[str, ...]] = {
     "blood_pressure": (
         "blood_pressure",
@@ -51,7 +57,7 @@ ANSWER_KEYS: dict[str, tuple[str, ...]] = {
     "pulse": ("pulse", "heart_rate", "avg_resting_hr", "resting_heart_rate_bpm"),
     "systolic_bp": ("systolic", "systolic_bp", "categories"),
     "waist_cm": ("waist", "waist_cm"),
-    "workout_sessions": ("workout_sessions", "workouts"),
+    "workout_sessions": ("workout_sessions", "workouts", "workout_minutes"),
     "sleep": (
         "sleep",
         "sleep_hours",
@@ -137,7 +143,6 @@ ANSWER_KEYS: dict[str, tuple[str, ...]] = {
         "muscle_group",
         "workout_name",
         "duration_min",
-        "records",
         "record_rows",
         "records_truncated",
         "record_definition",
@@ -147,10 +152,6 @@ ANSWER_KEYS: dict[str, tuple[str, ...]] = {
         "dimension",
         "share_pct",
         "sessions_are_summed_per_exercise",
-        "totals_by_year",
-        "year",
-        "as_of",
-        "pace",
         "pace_definition",
         "ytd",
         "last_year_to_date",
@@ -160,24 +161,18 @@ ANSWER_KEYS: dict[str, tuple[str, ...]] = {
         "cumulative_sessions",
         "cumulative_volume_kg",
         "day_of_year",
-        "weeks",
         "acwr",
         "baseline_4w",
-        "flag",
-        "suggestions",
         "known_exercise",
         "sets_omitted",
         "sets_hint",
-        "next_offset",
-        "limit",
         "moving_avg_4w",
-        "groups",
         "change_pct",
+        "prior_day_volume_kg",
     ),
     "medicine": (
         "expected",
         "taken",
-        "skipped",
         "unlogged",
         "doses_logged",
         "by_substance",
@@ -188,6 +183,28 @@ ANSWER_KEYS: dict[str, tuple[str, ...]] = {
     "labs": ("panels", "last_collected_at", "narrative"),
     "timeline": (),
 }
+# Names that are payload structure somewhere: a source name in `get_status`, a page cursor,
+# a period echo, a grouping of weeks. The filter reads a key's name at every depth and
+# cannot tell structure from data, so these are never dropped — the tool that owns the
+# metric is refused wholesale instead, and a composite keeps the structure it needs.
+STRUCTURAL_KEYS: frozenset[str] = frozenset(
+    {
+        "as_of",
+        "flag",
+        "groups",
+        "limit",
+        "next_offset",
+        "pace",
+        "records",
+        "sessions",
+        "skipped",
+        "suggestions",
+        "totals_by_year",
+        "weeks",
+        "year",
+    }
+)
+
 # shortcut: a timeseries request for only switched-off series answers an empty `by_type`
 # instead of a refusal; map its `types` argument to a category if an agent keeps asking.
 CODES: tuple[str, ...] = tuple(ANSWER_KEYS)
@@ -239,6 +256,13 @@ TOOL_CATEGORY: dict[str, str] = {
     "get_health_timeline": "timeline",
 }
 
+# Tools that answer by combining categories, so half of one is not an answer: refused when
+# any category it reads is switched off. A correlation of sleep against lifting volume is
+# exactly that pair, so it goes quiet with either side.
+TOOL_CATEGORIES: dict[str, tuple[str, ...]] = {
+    "get_sleep_training_correlation": ("sleep", "lifting"),
+}
+
 # Default order per local day, best first: health-info's `Metric.authority` with the
 # measuring scale ahead of it. A code absent here has one owner and is not a choice.
 ORDER: dict[str, tuple[str, ...]] = {
@@ -278,14 +302,18 @@ def require(name: str) -> str:
 
 
 def disabled_tool_error(tool_name: str, disabled: Iterable[str]) -> dict[str, str] | None:
-    """Refuse a tool whose whole payload is a switched-off category."""
-    code = TOOL_CATEGORY.get(tool_name)
-    if code and code in set(disabled):
-        return {
-            "error": (
-                f"{code} is intentionally not recorded: it is switched off on the settings page"
-            )
-        }
+    """Refuse a tool whose whole payload is a switched-off category, or a pair of them."""
+    off = set(disabled)
+    codes = TOOL_CATEGORIES.get(tool_name) or (
+        (TOOL_CATEGORY[tool_name],) if tool_name in TOOL_CATEGORY else ()
+    )
+    for code in codes:
+        if code in off:
+            return {
+                "error": (
+                    f"{code} is intentionally not recorded: it is switched off on the settings page"
+                )
+            }
     return None
 
 
@@ -295,7 +323,7 @@ def apply_disabled(payload: Any, disabled: Iterable[str], *, path: tuple[str, ..
     A key in `LIFTED_KEYS` is kept where its own path sits under a lifting key, so the lifted
     loads nested under sets, records and lifting_sets survive a disabled body weight.
     """
-    keys = {key for code in disabled for key in ANSWER_KEYS.get(code, ())}
+    keys = {key for code in disabled for key in ANSWER_KEYS.get(code, ())} - STRUCTURAL_KEYS
     if not keys:
         return payload
     if isinstance(payload, Mapping):
