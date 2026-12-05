@@ -333,6 +333,8 @@ class RecordsSource:
             page_size=MAX_PAGE_SIZE,
         )
         points = A.day_points(rows, self.tz)
+        if not points:
+            return points, truncated
         self.cache.write_json(
             self.cache_namespace,
             key,
@@ -371,16 +373,17 @@ class RecordsSource:
             params,
             page_size=MAX_PAGE_SIZE,
         )
-        self.cache.write_json(
-            self.cache_namespace,
-            key,
-            {
-                "fetched_at": time.time(),
-                "contract_version": self._client.contract_version,
-                "registry_version": self._client.registry_version,
-                "payload": {"panels": rows, "truncated": truncated},
-            },
-        )
+        if rows:
+            self.cache.write_json(
+                self.cache_namespace,
+                key,
+                {
+                    "fetched_at": time.time(),
+                    "contract_version": self._client.contract_version,
+                    "registry_version": self._client.registry_version,
+                    "payload": {"panels": rows, "truncated": truncated},
+                },
+            )
         return rows, truncated, None
 
     async def dose_rows(self, start: str, end: str) -> tuple[list[dict[str, Any]], bool]:

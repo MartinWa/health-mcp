@@ -6,6 +6,10 @@ LAN a new export has to show up promptly and no source needs its own answer.
 The store owns paths and freshness only. A source module decides whether it caches
 JSON or Parquet, and shapes the payload. Every cache key embeds the range it was
 fetched for, so each namespace is swept on write instead of growing forever.
+
+A source does not cache an empty result: no rows means the data has not arrived yet, not
+that it is absent, so the next call asks again rather than serving that answer for the
+whole freshness window.
 """
 
 from __future__ import annotations

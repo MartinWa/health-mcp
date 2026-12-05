@@ -217,6 +217,8 @@ class OmronSource:
             page_size=MAX_PAGE_SIZE,
         )
         points = A.day_points(rows, self.tz)
+        if not points:
+            return points, truncated
         self.cache.write_json(
             self.cache_namespace,
             key,
@@ -324,18 +326,19 @@ class OmronSource:
             weight_key = self._key(
                 "measurements", {**window, "metric": "body_weight", "level": "panel"}
             )
-            self.cache.write_json(
-                self.cache_namespace,
-                weight_key,
-                {
-                    "fetched_at": time.time(),
-                    "contract_version": self._client.contract_version,
-                    "payload": {
-                        "rows": [[day, value] for day, value in weight_points],
-                        "truncated": False,
+            if weight_points:
+                self.cache.write_json(
+                    self.cache_namespace,
+                    weight_key,
+                    {
+                        "fetched_at": time.time(),
+                        "contract_version": self._client.contract_version,
+                        "payload": {
+                            "rows": [[day, value] for day, value in weight_points],
+                            "truncated": False,
+                        },
                     },
-                },
-            )
+                )
         out = A.body_composition(
             readings,
             {code: registry[code]["unit"] for code in codes},

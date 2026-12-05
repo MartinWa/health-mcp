@@ -234,7 +234,7 @@ class OpenWearablesSource:
             raw = filter_range(raw, "date", start, end, self.tz)
             raw = raw.sort_values("_at").drop_duplicates(subset=["date"], keep="last")
             raw = raw[["date", "weight_kg", "_local_date"]].reset_index(drop=True)
-            if not page.truncated:
+            if len(raw) and not page.truncated:
                 self.cache.write_parquet(self.cache_namespace, key, raw)
             return raw, page.truncated
         return pd.DataFrame(columns=["date", "weight_kg"]), page.truncated

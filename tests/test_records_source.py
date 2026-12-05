@@ -595,3 +595,27 @@ def test_metric_points_keep_the_newest_reading_of_a_local_day(tmp_path):
     rows, truncated = run(source.metric_points("body_weight", "2026-01-01", "2026-01-02"))
     assert truncated is False
     assert rows == [("2026-01-01", 80.4), ("2026-01-02", 79.8)]
+
+
+def test_an_empty_panel_fetch_is_not_cached_as_truth(tmp_path):
+    """A sync that has not landed yet must not pin an empty answer for the window."""
+    seen = {"calls": 0}
+    panels = [
+        {
+            "at": "2026-01-05T08:00:00Z",
+            "components": [{"metric": "systolic_bp", "value": 122}],
+        }
+    ]
+
+    def measurements(request):
+        seen["calls"] += 1
+        return panels if seen["calls"] > 1 else []
+
+    source = records_source(tmp_path, {"measurements": measurements})
+
+    first = run(source.blood_pressure_panels("2026-01-05", "2026-01-06"))
+    second = run(source.blood_pressure_panels("2026-01-05", "2026-01-06"))
+
+    assert first[0] == []
+    assert len(second[0]) == 1
+    assert seen["calls"] == 2
