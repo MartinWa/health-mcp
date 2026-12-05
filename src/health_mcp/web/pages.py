@@ -440,12 +440,17 @@ def _token_write(form: Any) -> tuple[str, str | None] | None:
 
 
 def _has_token_after(name: str, form: Any) -> bool:
-    """Whether the source holds a token once this save is done."""
+    """Whether the source holds a token this process can use once the save is done.
+
+    A stored token this key ring cannot open is no token: the source would still be
+    skipped afterwards, so counting it as present would let the save answer "Applied."
+    for a source that is not configured. A token submitted here is judged as submitted.
+    """
     write = _token_write(form)
     if write is not None:
         return write[1] is not None
     row = get_source_config(name)
-    return row is not None and row.has_token
+    return row is not None and row.token_readable
 
 
 def store_token(form: Any) -> None:

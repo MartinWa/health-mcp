@@ -1319,6 +1319,52 @@ def test_a_source_with_no_stored_token_cannot_be_enabled(tmp_path, monkeypatch):
     assert stored.enabled is True
 
 
+def test_an_unreadable_stored_token_does_not_pass_the_enable_gate(tmp_path, monkeypatch):
+    """A token this key ring cannot open is no token, so the save must be refused."""
+    store(tmp_path, {"sources": {"strong": {"url": "https://strong.test"}}})
+    suite_key = os.environ["HEALTH_MCP_ENCRYPTION_KEYS"]
+    monkeypatch.setenv("HEALTH_MCP_ENCRYPTION_KEYS", OTHER_KEY)
+    store_token("strong", "synthetic-stored-token")
+    monkeypatch.setenv("HEALTH_MCP_ENCRYPTION_KEYS", suite_key)
+    app, _ = build(tmp_path, monkeypatch)
+    before = saved(tmp_path)
+
+    refused = request(
+        app,
+        "POST",
+        SOURCES_PATH,
+        headers={**session_headers(), "origin": BASE},
+        data={"source": "strong", "field": "enabled", "sources.strong.enabled": "on"},
+    )
+
+    assert refused.status_code == 400
+    assert "strong needs Token before it can be enabled" in refused.text
+    assert "Applied." not in refused.text
+    assert saved(tmp_path) == before
+    assert "strong" not in plan_sources(load_settings()).names
+
+
+def test_a_new_token_replaces_an_unreadable_one_and_the_source_then_runs(tmp_path, monkeypatch):
+    store(tmp_path, {"sources": {"strong": {"url": "https://strong.test"}}})
+    suite_key = os.environ["HEALTH_MCP_ENCRYPTION_KEYS"]
+    monkeypatch.setenv("HEALTH_MCP_ENCRYPTION_KEYS", OTHER_KEY)
+    store_token("strong", "synthetic-stored-token")
+    monkeypatch.setenv("HEALTH_MCP_ENCRYPTION_KEYS", suite_key)
+    app, _ = build(tmp_path, monkeypatch)
+    assert "strong" not in plan_sources(load_settings()).names
+
+    post, landed = post_and_follow(
+        app, SOURCES_PATH, sources_form(**{"sources.strong.token": "synthetic-typed-token"})
+    )
+
+    assert post.status_code == 303
+    assert "Applied." in landed.text
+    row = get_source_config("strong")
+    assert row is not None and row.token_readable
+    assert row.token == "synthetic-typed-token"
+    assert "strong" in plan_sources(load_settings()).names
+
+
 def test_the_card_says_a_stored_token_cannot_be_read_with_this_key(tmp_path, monkeypatch):
     store(tmp_path, {"sources": {"strong": {"url": "https://strong.test"}}})
     store_token()
