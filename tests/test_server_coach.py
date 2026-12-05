@@ -322,7 +322,7 @@ def test_get_consistency_counts_local_days(tmp_path):
 
 def test_goal_progress_uses_the_health_info_goal_and_labels_overrides(tmp_path):
     sources = sources_with_context(tmp_path)
-    sources["openwearables"].weight_points = async_return(  # type: ignore[method-assign]
+    sources["openwearables"].metric_points = async_return(  # type: ignore[method-assign]
         ([("2026-11-01", 80.0), ("2026-11-15", 79.0)], False)
     )
 

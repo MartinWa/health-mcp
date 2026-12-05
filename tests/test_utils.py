@@ -8,6 +8,7 @@ import pytest
 from health_mcp.utils import (
     event_days,
     filter_range,
+    local_instants,
     parse_date,
     to_local_dates,
     truncate_series,
@@ -190,3 +191,33 @@ def test_a_dst_change_west_of_utc_is_still_a_calendar_day():
         "2026-03-07",
         "2026-03-08",
     ]
+
+
+def test_a_bare_date_pair_is_the_whole_local_day():
+    start, end = local_instants("2026-09-01", "2026-09-01", "Europe/Berlin")
+    assert start == "2026-09-01T00:00:00+02:00"
+    assert end == "2026-09-01T23:59:59.999999+02:00"
+
+
+def test_a_range_of_bare_dates_covers_both_local_days_and_keeps_the_offset():
+    start, end = local_instants("2026-01-30", "2026-02-01", "Europe/Berlin")
+    assert start == "2026-01-30T00:00:00+01:00"
+    assert end == "2026-02-01T23:59:59.999999+01:00"
+
+
+def test_an_instant_passes_through_untouched():
+    assert local_instants("2026-09-01T07:00:00Z", "2026-09-01T09:00:00+02:00", "Europe/Berlin") == (
+        "2026-09-01T07:00:00Z",
+        "2026-09-01T09:00:00+02:00",
+    )
+
+
+def test_a_bare_start_beside_an_instant_still_means_local_midnight():
+    start, end = local_instants("2026-09-01", "2026-09-02T06:00:00Z", "Europe/Berlin")
+    assert start == "2026-09-01T00:00:00+02:00"
+    assert end == "2026-09-02T06:00:00Z"
+
+
+def test_a_backwards_bare_range_is_refused():
+    with pytest.raises(ValueError, match="after"):
+        local_instants("2026-09-02", "2026-09-01", "Europe/Berlin")

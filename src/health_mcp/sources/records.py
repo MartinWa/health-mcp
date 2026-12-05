@@ -36,6 +36,10 @@ EXPOSURE: dict[str, frozenset[str]] = {
     "get_health_timeline": AGENTS_ALL,
 }
 
+# Logged measurements, which is what the composites resolve against omron-data: a blood
+# pressure row carries its components, so this source can own a day's reading outright.
+SERIES: frozenset[str] = frozenset({"blood_pressure", "body_fat_pct", "body_weight"})
+
 
 def configured(settings: Settings) -> bool:
     return bool(settings.source_enabled(NAME)) and bool(
@@ -52,6 +56,7 @@ def skip_reason(settings: Settings) -> str:
 class RecordsSource:
     NAME: ClassVar[str] = NAME
     cache_namespace: ClassVar[str] = CACHE_NAMESPACE
+    SERIES: ClassVar[frozenset[str]] = SERIES
 
     def __init__(
         self,
@@ -309,7 +314,7 @@ class RecordsSource:
             )
         return {**body, "metric": code}
 
-    async def measurements_rows(
+    async def metric_points(
         self, metric: str, start: str, end: str
     ) -> tuple[list[tuple[str, float]], bool]:
         """One value per local day for a metric code, as the resolver reads it."""
@@ -328,6 +333,8 @@ class RecordsSource:
             page_size=MAX_PAGE_SIZE,
         )
         points = A.day_points(rows, self.tz)
+        if not points:
+            return points, truncated
         self.cache.write_json(
             self.cache_namespace,
             key,
@@ -342,6 +349,42 @@ class RecordsSource:
             },
         )
         return points, truncated
+
+    async def blood_pressure_panels(
+        self, start: str, end: str
+    ) -> tuple[list[dict[str, Any]], bool, dict[str, Any] | None]:
+        """Blood-pressure panels with their components, as the merged answer reads them.
+
+        health-info stores a reading as a `blood_pressure` row whose `value` is null and
+        whose systolic, diastolic and pulse children are its components, which is the shape
+        `analysis.blood_pressure` already reads. The third value is the window clamp, which
+        this service never applies.
+        """
+        params = {"metric": "blood_pressure", "start": start, "end": end}
+        key = self._key("panels", params)
+        cached = self.cache.read_json(self.cache_namespace, key)
+        if cached is not None and isinstance(cached.get("payload"), dict):
+            stored = cached["payload"]
+            panels, more = stored.get("panels"), stored.get("truncated")
+            if isinstance(panels, list) and isinstance(more, bool):
+                return [panel for panel in panels if isinstance(panel, dict)], more, None
+        rows, truncated = await self._client.pages(
+            "measurements",
+            params,
+            page_size=MAX_PAGE_SIZE,
+        )
+        if rows:
+            self.cache.write_json(
+                self.cache_namespace,
+                key,
+                {
+                    "fetched_at": time.time(),
+                    "contract_version": self._client.contract_version,
+                    "registry_version": self._client.registry_version,
+                    "payload": {"panels": rows, "truncated": truncated},
+                },
+            )
+        return rows, truncated, None
 
     async def dose_rows(self, start: str, end: str) -> tuple[list[dict[str, Any]], bool]:
         """Taken doses as one row per local day: the shape the impact analysis reads.
@@ -432,7 +475,15 @@ class RecordsSource:
         analyte: str | None = None,
         limit: PageLimit = None,
     ) -> dict[str, Any]:
-        """Lab analytes as recorded, with the report's own reference bounds."""
+        """Lab analytes as recorded, with the report's own reference bounds.
+
+        `panel` is the category a row belongs to ("lipids", "metabolic"), not one draw,
+        so rows of every historical draw in the same category come back together.
+        Whole groups are returned up to `limit`; a group larger than `limit` on its own
+        is cut to `limit` and named in `partial_panels`, and the groups that do not fit
+        at all are named in `panels_omitted` rather than reported as analytes that were
+        never measured.
+        """
         cap = page_count(limit, self.settings.default_page_limit)
         try:
             rows, more = await self._client.pages("labs", {}, page_size=MAX_PAGE_SIZE)
@@ -441,7 +492,6 @@ class RecordsSource:
         if analyte:
             wanted = analyte.strip().casefold()
             rows = [row for row in rows if wanted in str(row.get("analyte") or "").casefold()]
-        truncated = more or len(rows) > cap
         collected = pd.to_datetime(
             pd.Series(
                 [str(row.get("collected_at") or "") for row in rows],
@@ -458,16 +508,32 @@ class RecordsSource:
                 continue
             newest = instant
             last = str(row.get("collected_at") or "") or None
-        rows = rows[:cap]
-        panels: dict[str, list[dict[str, Any]]] = {}
+        grouped: dict[str, list[dict[str, Any]]] = {}
         for row in rows:
-            panels.setdefault(str(row.get("panel") or "unpanelled"), []).append(row)
+            grouped.setdefault(str(row.get("panel") or "unpanelled"), []).append(row)
+        panels: dict[str, list[dict[str, Any]]] = {}
+        omitted: list[str] = []
+        partial: list[str] = []
+        kept = 0
+        for name, members in grouped.items():
+            room = cap - kept
+            if len(members) <= room:
+                panels[name] = members
+                kept += len(members)
+            elif not panels and room > 0:
+                panels[name] = members[:room]
+                kept = cap
+                partial.append(name)
+            else:
+                omitted.append(name)
         return {
             "source": self.NAME,
-            "count": len(rows),
+            "count": kept,
             "panels": panels,
+            "panels_omitted": omitted,
+            "partial_panels": partial,
             "last_collected_at": last,
-            "truncated": truncated,
+            "truncated": more or bool(omitted) or bool(partial),
             "narrative": (
                 "Values are returned exactly as recorded, with the report's own reference "
                 "bounds. Nothing here is interpreted, graded or compared to a range."

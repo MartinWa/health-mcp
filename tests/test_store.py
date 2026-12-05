@@ -25,6 +25,45 @@ def test_json_roundtrip_and_freshness(tmp_path):
     assert store.read_json("strong", "summary-abc") is None
 
 
+def test_a_file_stamped_in_the_future_is_not_fresh(tmp_path):
+    """A skewed clock or a restored directory must not keep an entry fresh forever."""
+    store = CacheStore(tmp_path)
+    store.write_json("strong", "summary-abc", {"payload": {"volume_kg": 1}})
+    path = tmp_path / "strong" / "summary-abc.json"
+
+    ahead = time.time() + 3600
+    os.utime(path, (ahead, ahead))
+    assert store.read_json("strong", "summary-abc") is None
+
+    store.write_json("strong", "summary-abc", {"payload": {"volume_kg": 2}})
+    assert store.read_json("strong", "summary-abc") == {"payload": {"volume_kg": 2}}
+
+
+def test_a_small_clock_skew_is_still_fresh(tmp_path):
+    """A minute ahead is jitter rather than a broken clock, so it is not a refetch."""
+    store = CacheStore(tmp_path)
+    store.write_json("strong", "skewed", {"value": 1})
+    path = tmp_path / "strong" / "skewed.json"
+    ahead = time.time() + 30
+    os.utime(path, (ahead, ahead))
+    assert store.read_json("strong", "skewed") == {"value": 1}
+
+
+def test_a_recent_mtime_is_fresh_and_just_past_the_window_is_not(tmp_path):
+    store = CacheStore(tmp_path)
+    store.write_json("strong", "entry", {"value": 1})
+    path = tmp_path / "strong" / "entry.json"
+    window = CACHE_TTL_MINUTES * 60
+
+    inside = time.time() - window + 5
+    os.utime(path, (inside, inside))
+    assert store.read_json("strong", "entry") == {"value": 1}
+
+    outside = time.time() - window - 5
+    os.utime(path, (outside, outside))
+    assert store.read_json("strong", "entry") is None
+
+
 def test_freshness_is_one_policy_for_every_namespace(tmp_path):
     store = CacheStore(tmp_path)
     for namespace in ("strong", "openwearables", "omron", "records"):

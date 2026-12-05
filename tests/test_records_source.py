@@ -163,6 +163,42 @@ def test_labs_say_so_when_paging_stops_short_of_the_end(tmp_path):
     assert out["count"] < len(rows)
 
 
+def panel_rows(panel, count, prefix):
+    return [
+        {"panel": panel, "analyte": f"{prefix}-{index}", "value": 1.0} for index in range(count)
+    ]
+
+
+def test_labs_return_whole_panels_and_name_the_ones_that_do_not_fit(tmp_path):
+    rows = (
+        panel_rows("metabolic", 4, "marker")
+        + panel_rows("lipids", 3, "lipid")
+        + panel_rows("thyroid", 2, "thyroid")
+    )
+    source = records_source(tmp_path, {"labs": paged_labs(rows)})
+    out = run(source.get_labs(limit=8))
+    assert out["count"] == 7
+    assert out["count"] <= 8
+    assert list(out["panels"]) == ["metabolic", "lipids"]
+    assert len(out["panels"]["metabolic"]) == 4
+    assert len(out["panels"]["lipids"]) == 3
+    assert out["panels_omitted"] == ["thyroid"]
+    assert out["partial_panels"] == []
+    assert out["truncated"] is True
+
+
+def test_labs_cut_a_panel_that_is_larger_than_the_limit_itself(tmp_path):
+    rows = panel_rows("metabolic", 20, "marker") + panel_rows("lipids", 1, "lipid")
+    source = records_source(tmp_path, {"labs": paged_labs(rows)})
+    out = run(source.get_labs(limit=10))
+    assert out["count"] == 10
+    assert list(out["panels"]) == ["metabolic"]
+    assert len(out["panels"]["metabolic"]) == 10
+    assert out["partial_panels"] == ["metabolic"]
+    assert out["panels_omitted"] == ["lipids"]
+    assert out["truncated"] is True
+
+
 def test_timeline_merges_entities_and_counts_each(tmp_path):
     source = records_source(
         tmp_path,
@@ -581,7 +617,7 @@ def test_a_dose_with_no_usable_day_is_not_reported_as_an_exposure(tmp_path):
     assert truncated is False
 
 
-def test_measurements_rows_keep_the_newest_reading_of_a_local_day(tmp_path):
+def test_metric_points_keep_the_newest_reading_of_a_local_day(tmp_path):
     source = local_zone_source(
         tmp_path,
         {
@@ -592,6 +628,30 @@ def test_measurements_rows_keep_the_newest_reading_of_a_local_day(tmp_path):
             ]
         },
     )
-    rows, truncated = run(source.measurements_rows("body_weight", "2026-01-01", "2026-01-02"))
+    rows, truncated = run(source.metric_points("body_weight", "2026-01-01", "2026-01-02"))
     assert truncated is False
     assert rows == [("2026-01-01", 80.4), ("2026-01-02", 79.8)]
+
+
+def test_an_empty_panel_fetch_is_not_cached_as_truth(tmp_path):
+    """A sync that has not landed yet must not pin an empty answer for the window."""
+    seen = {"calls": 0}
+    panels = [
+        {
+            "at": "2026-01-05T08:00:00Z",
+            "components": [{"metric": "systolic_bp", "value": 122}],
+        }
+    ]
+
+    def measurements(request):
+        seen["calls"] += 1
+        return panels if seen["calls"] > 1 else []
+
+    source = records_source(tmp_path, {"measurements": measurements})
+
+    first = run(source.blood_pressure_panels("2026-01-05", "2026-01-06"))
+    second = run(source.blood_pressure_panels("2026-01-05", "2026-01-06"))
+
+    assert first[0] == []
+    assert len(second[0]) == 1
+    assert seen["calls"] == 2

@@ -725,7 +725,7 @@ def test_source_status_flags_an_empty_cache(tmp_path):
 
 
 def test_two_readings_on_one_day_keep_the_newer_one_whatever_the_upstream_order(tmp_path):
-    """`weight_points` is one point per local day, and it is the newest reading."""
+    """`metric_points` is one point per local day, and it is the newest reading."""
     rows = [
         {"type": "weight", "timestamp": "2026-01-05T18:00:00Z", "value": 78.0},
         {"type": "weight", "timestamp": "2026-01-05T06:00:00Z", "value": 79.0},
@@ -735,10 +735,74 @@ def test_two_readings_on_one_day_keep_the_newer_one_whatever_the_upstream_order(
 
     async def go():
         try:
-            return await source.weight_points("2026-01-01", "2026-01-31")
+            return await source.metric_points("body_weight", "2026-01-01", "2026-01-31")
         finally:
             await client.aclose()
 
     points, truncated = run(go())
     assert truncated is False
     assert points == [("2026-01-01", 80.0), ("2026-01-05", 78.0)]
+
+
+def test_timeseries_sends_a_bare_date_as_that_local_day(tmp_path):
+    seen: dict[str, str] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["start"] = request.url.params["start_time"]
+        seen["end"] = request.url.params["end_time"]
+        return httpx.Response(200, json=page([]))
+
+    source, client = make_source(tmp_path, handler)
+
+    async def go():
+        try:
+            return await source.get_timeseries(["heart_rate"], "2026-09-01", "2026-09-01", "1day")
+        finally:
+            await client.aclose()
+
+    out = run(go())
+    assert seen["start"] == "2026-09-01T00:00:00+02:00"
+    assert seen["end"] == "2026-09-01T23:59:59.999999+02:00"
+    assert out["period"] == {"start_time": seen["start"], "end_time": seen["end"]}
+
+
+def test_timeseries_sends_an_instant_unchanged(tmp_path):
+    seen: dict[str, str] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["start"] = request.url.params["start_time"]
+        return httpx.Response(200, json=page([]))
+
+    source, client = make_source(tmp_path, handler)
+
+    async def go():
+        try:
+            return await source.get_timeseries(
+                ["heart_rate"], "2026-09-01T07:00:00Z", "2026-09-01T09:00:00Z", "raw"
+            )
+        finally:
+            await client.aclose()
+
+    run(go())
+    assert seen["start"] == "2026-09-01T07:00:00Z"
+
+
+def test_the_weight_series_asks_for_a_local_day_not_a_utc_span(tmp_path):
+    seen: dict[str, str] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["start"] = request.url.params["start_time"]
+        seen["end"] = request.url.params["end_time"]
+        return httpx.Response(200, json=page([]))
+
+    source, client = make_source(tmp_path, handler)
+
+    async def go():
+        try:
+            return await source.metric_points("body_weight", "2026-09-01", "2026-09-01")
+        finally:
+            await client.aclose()
+
+    run(go())
+    assert seen["start"] == "2026-09-01T00:00:00+02:00"
+    assert seen["end"] == "2026-09-01T23:59:59.999999+02:00"

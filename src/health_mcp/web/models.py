@@ -82,15 +82,20 @@ def revoke(token: Token) -> Token:
     return token
 
 
-def active_digests() -> dict[str, str]:
-    """`username:token-name -> digest` for every token that still opens `/mcp`."""
-    moment = timezone.now()
-    live = Token.objects.filter(user__is_active=True, revoked__isnull=True).select_related("user")
-    return {
-        f"{token.user.username}:{token.name}": token.digest
-        for token in live
-        if token.is_active(moment)
-    }
+def token_identity(digest: str) -> str | None:
+    """`username:token-name` for the one live token with this digest, or None.
+
+    `digest` is unique, so an unknown bearer token costs one indexed probe instead of
+    a scan of every token in the table.
+    """
+    token = (
+        Token.objects.filter(digest=digest, user__is_active=True, revoked__isnull=True)
+        .select_related("user")
+        .first()
+    )
+    if token is None or not token.is_active():
+        return None
+    return f"{token.user.username}:{token.name}"
 
 
 def _other_admins(user: Any) -> int:

@@ -374,7 +374,7 @@ def test_a_registry_read_error_answers_the_tool_instead_of_raising(tmp_path, mon
     assert out["source"] == "records"
 
 
-def test_measurements_rows_are_cached_until_the_cache_is_dropped(tmp_path):
+def test_metric_points_are_cached_until_the_cache_is_dropped(tmp_path):
     calls = {"count": 0}
 
     def handler(_: httpx.Request) -> httpx.Response:
@@ -389,21 +389,19 @@ def test_measurements_rows_are_cached_until_the_cache_is_dropped(tmp_path):
         )
 
     source = records_source(tmp_path, {"measurements": handler})
-    rows, truncated = run(source.measurements_rows("body_weight", "2026-01-01", "2026-01-02"))
+    rows, truncated = run(source.metric_points("body_weight", "2026-01-01", "2026-01-02"))
     assert rows == [("2026-01-01", 80.4)]
     assert truncated is True
     fetched = calls["count"]
     assert fetched > 1
 
-    again, again_truncated = run(
-        source.measurements_rows("body_weight", "2026-01-01", "2026-01-02")
-    )
+    again, again_truncated = run(source.metric_points("body_weight", "2026-01-01", "2026-01-02"))
     assert again == rows
     assert again_truncated is True
     assert calls["count"] == fetched
 
     source.refresh()
-    run(source.measurements_rows("body_weight", "2026-01-01", "2026-01-02"))
+    run(source.metric_points("body_weight", "2026-01-01", "2026-01-02"))
     assert calls["count"] == 2 * fetched
 
 

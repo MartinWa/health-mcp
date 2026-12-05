@@ -1,18 +1,21 @@
 """The `/mcp` gate: FastMCP's own verifier, backed by the Token table.
 
 `MCP_BEARER_TOKENS` from the environment still counts, so an installation that never
-creates an account keeps working.
+creates an account keeps working. The `client_id` of the granted token names the
+consumer: the configured name for an environment token, `username:token-name` for one
+issued on `/tokens`.
 """
 
 from __future__ import annotations
 
-import hashlib
 import logging
 import secrets
 from collections.abc import Mapping
 
 from asgiref.sync import sync_to_async
 from fastmcp.server.auth import AccessToken, TokenVerifier
+
+from health_mcp.config import hash_token
 
 log = logging.getLogger(__name__)
 
@@ -22,25 +25,35 @@ class DatabaseTokenVerifier(TokenVerifier):
 
     def __init__(self, digests: Mapping[str, str]) -> None:
         super().__init__()
-        self.digests = tuple(digest.lower() for digest in digests.values())
+        self.digests = {name: digest.lower() for name, digest in digests.items()}
 
     async def verify_token(self, token: str) -> AccessToken | None:
-        digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
-        matched = False
-        for expected in self.digests:
-            matched |= secrets.compare_digest(digest, expected)
-        if not matched:
-            from django.db import DatabaseError
-
-            from health_mcp.web.models import active_digests
-
-            try:
-                stored = await sync_to_async(active_digests, thread_sensitive=True)()
-            except DatabaseError:
-                log.warning("token table unavailable; refusing the tokens stored there")
-                return None
-            for expected in stored.values():
-                matched |= secrets.compare_digest(digest, expected.lower())
-        if not matched:
+        digest = hash_token(token)
+        name: str | None = None
+        for candidate, expected in self.digests.items():
+            if secrets.compare_digest(digest, expected):
+                name = candidate
+        if name is not None:
+            return AccessToken(token=token, client_id=name, scopes=[])
+        stored = await sync_to_async(stored_identity, thread_sensitive=True)(digest)
+        if stored is None:
             return None
-        return AccessToken(token=token, client_id="health-mcp", scopes=[])
+        return AccessToken(token=token, client_id=stored, scopes=[])
+
+
+def stored_identity(digest: str) -> str | None:
+    """Read the token table in a worker thread and refuse it rather than raise.
+
+    The connection is that thread's own, so it can be stale after a database restart
+    and stay broken for the rest of the process without this.
+    """
+    from django.db import Error, close_old_connections
+
+    from health_mcp.web.models import token_identity
+
+    try:
+        close_old_connections()
+        return token_identity(digest)
+    except Error:
+        log.warning("token table unavailable; refusing the tokens stored there")
+        return None

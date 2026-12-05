@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import hashlib
+from typing import Any
 
 import pytest
+from django.urls import get_resolver
 
 from health_mcp.config import Settings, data_dir, database_path, hash_token, read_setting
 
@@ -31,6 +33,35 @@ def test_mcp_path_must_be_a_path_and_not_healthz(tmp_path):
     ):
         with pytest.raises(ValueError, match=reserved):
             Settings(_env_file=None, mcp_path=reserved, cache_dir=str(tmp_path))
+
+
+def _served_paths() -> list[str]:
+    """Every path Django serves, read from the real URL table rather than a copy of it."""
+
+    def walk(patterns: Any, prefix: str) -> list[str]:
+        served: list[str] = []
+        for entry in patterns:
+            route = prefix + str(entry.pattern)
+            served.append(route)
+            nested = getattr(entry, "url_patterns", None)
+            if nested:
+                served.extend(walk(nested, route))
+        return served
+
+    routes = walk(get_resolver().url_patterns, "")
+    return sorted({"/" + route.split("<")[0].split("(")[0].rstrip("/") for route in routes})
+
+
+def test_every_django_route_is_refused_as_mcp_path(tmp_path):
+    """A route added later fails here, instead of shadowing a page that can unset it."""
+    routes = _served_paths()
+    assert {"/", "/admin", "/tokens", "/accounts/login"} <= set(routes)
+    for route in routes:
+        with pytest.raises(ValueError, match="must not be"):
+            Settings(_env_file=None, mcp_path=route, cache_dir=str(tmp_path))
+        if route != "/":
+            with pytest.raises(ValueError, match="must not be"):
+                Settings(_env_file=None, mcp_path=f"{route}/page", cache_dir=str(tmp_path))
 
 
 def test_invalid_timezone_fails_at_startup(tmp_path):
@@ -125,3 +156,26 @@ def test_a_file_companion_in_dotenv_is_honoured(tmp_path, monkeypatch):
     (tmp_path / ".env").write_text(f"HEALTH_MCP_SECRET_KEY_FILE={key}\n", encoding="utf-8")
 
     assert read_setting("HEALTH_MCP_SECRET_KEY") == "synthetic-key-from-dotenv-file"
+
+
+def test_a_bearer_name_cannot_be_given_twice(tmp_path):
+    digest = hashlib.sha256(b"synthetic-one").hexdigest()
+    settings = Settings(
+        _env_file=None, mcp_bearer_tokens=f"pi:{digest},pi:{digest}", cache_dir=str(tmp_path)
+    )
+    with pytest.raises(ValueError, match="twice"):
+        settings.bearer_digests()
+
+
+def test_one_digest_cannot_name_two_consumers(tmp_path):
+    digest = hashlib.sha256(b"synthetic-one").hexdigest()
+    settings = Settings(
+        _env_file=None, mcp_bearer_tokens=f"pi:{digest},zeroclaw:{digest}", cache_dir=str(tmp_path)
+    )
+    with pytest.raises(ValueError, match="same digest"):
+        settings.bearer_digests()
+
+
+def test_a_legitimate_mcp_path_is_still_accepted(tmp_path):
+    settings = Settings(_env_file=None, mcp_path="/mcp", cache_dir=str(tmp_path))
+    assert settings.mcp_path == "/mcp"
