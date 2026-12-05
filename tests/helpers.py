@@ -101,6 +101,7 @@ class FakeSource:
     """Minimal source double for composites, registry and ASGI tests."""
 
     cache_namespace = "fake"
+    SERIES: frozenset[str] = frozenset({"body_weight"})
 
     def __init__(
         self,
@@ -113,6 +114,8 @@ class FakeSource:
         volume: dict[str, float] | None = None,
         status: dict[str, Any] | None = None,
         weight_points: list[tuple[str, float]] | None = None,
+        series: dict[str, list[tuple[str, float]]] | None = None,
+        truncated_metrics: set[str] | None = None,
     ):
         self.NAME = name
         self.cache_namespace = name
@@ -123,6 +126,11 @@ class FakeSource:
         self._volume = volume or {}
         self._status = status or {"ok": True, "source": name}
         self._weight_points = weight_points or []
+        self._points = {name: list(points) for name, points in (series or {}).items()}
+        if weight_points is not None:
+            self._points["body_weight"] = list(weight_points)
+        self._truncated = set(truncated_metrics or ())
+        self.SERIES = frozenset(self._points) or self.SERIES
         self.refreshed = 0
         self.closed = False
 
@@ -145,8 +153,10 @@ class FakeSource:
     async def daily(self, day: str) -> dict[str, Any]:
         return self._daily
 
-    async def weight_points(self, start: str, end: str) -> tuple[list[tuple[str, float]], bool]:
-        return list(self._weight_points), False
+    async def metric_points(
+        self, metric: str, start: str, end: str
+    ) -> tuple[list[tuple[str, float]], bool]:
+        return list(self._points.get(metric, [])), metric in self._truncated
 
     async def sleep_hours_by_date(self, start: str, end: str) -> dict[str, Any]:
         return {"hours": self._sleep_hours, "fetch_truncated": self._sleep_truncated}

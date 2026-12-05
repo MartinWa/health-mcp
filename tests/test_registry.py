@@ -6,12 +6,14 @@ from helpers import (
     make_settings,
     omron_settings,
     ow_settings,
+    records_settings,
     strong_settings,
     write_settings,
 )
 
 from health_mcp import sources as registry
 from health_mcp.config import load_settings
+from health_mcp.store import CacheStore
 
 pytestmark = pytest.mark.django_db
 
@@ -99,4 +101,26 @@ def test_startup_log_names_enabled_and_skipped_sources(tmp_path, caplog):
     assert (
         started.fields["skipped"]["records"]
         == "the URL and the token must both be entered on the sources page"
+    )
+
+
+@pytest.mark.parametrize(
+    ("name", "settings_factory"),
+    [
+        ("openwearables", ow_settings),
+        ("strong", strong_settings),
+        ("records", records_settings),
+        ("omron", omron_settings),
+    ],
+)
+def test_every_tool_a_module_registers_is_in_its_exposure(name, settings_factory, tmp_path):
+    """One surface, not two lists: a tool in `tools()` but not in `EXPOSURE` vanishes from
+    every client allowlist while still registering, and that is silent."""
+    spec = registry.get(name)
+    source = spec.build(settings_factory(tmp_path), CacheStore(tmp_path / f"cache-{name}"))
+    registered = {tool.__name__ for tool in source.tools()}
+    documented = set(spec.exposure)
+    assert registered == documented, (
+        f"{name}: registered but not documented: {sorted(registered - documented)}; "
+        f"documented but never registered: {sorted(documented - registered)}"
     )

@@ -20,6 +20,9 @@ from typing import Any
 import pandas as pd
 
 CACHE_TTL_MINUTES = 5
+# A file stamped further ahead than this came from a clock skew or a restored directory,
+# and its negative age would keep it fresh forever. Refetching it writes a sound mtime.
+FUTURE_TOLERANCE_SECONDS = 60
 
 LEGACY_FILE = re.compile(r"^[0-9a-f]{12}_.+\.(json|parquet)$")
 SAFE_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
@@ -57,7 +60,12 @@ class CacheStore:
 
     def _fresh(self, path: Path, ttl_minutes: int | None) -> bool:
         ttl = CACHE_TTL_MINUTES if ttl_minutes is None else ttl_minutes
-        return path.exists() and (time.time() - path.stat().st_mtime) < ttl * 60
+        try:
+            written = path.stat().st_mtime
+        except OSError:
+            return False
+        age = time.time() - written
+        return -FUTURE_TOLERANCE_SECONDS <= age < ttl * 60
 
     def read_json(
         self, namespace: str, key: str, ttl_minutes: int | None = None

@@ -145,7 +145,7 @@ def test_a_source_tool_registered_under_selection_loses_the_disabled_key(tmp_pat
         return {"weight_kg": 80.0, "sleep_hours": 7.0}
 
     out = run(_selection(weight_trend, settings)())
-    assert out == {"sleep_hours": 7.0}
+    assert out == {"sleep_hours": 7.0, "suppressed_categories": ["body_weight"]}
 
 
 def test_the_correlation_tool_is_refused_through_the_one_filter(tmp_path, monkeypatch):
@@ -168,7 +168,7 @@ def test_the_disabled_list_is_read_per_call_so_a_save_applies_without_a_rebuild(
     assert run(wrapped())["weight"]
 
     settings._document.categories.disabled = ["body_weight"]
-    assert run(wrapped()) == {"sleep": 7.0}
+    assert run(wrapped()) == {"sleep": 7.0, "suppressed_categories": ["body_weight"]}
 
 
 async def _answer() -> dict[str, object]:
@@ -233,10 +233,10 @@ def test_merged_body_composition_propagates_weight_truncation(tmp_path, monkeypa
     settings = disabled(tmp_path, monkeypatch, [])
     ow = FakeSource("openwearables")
 
-    async def capped(start: str, end: str):
+    async def capped(metric: str, start: str, end: str):
         return [("2026-01-01", 81.0), ("2026-01-02", 80.5)], True
 
-    ow.weight_points = capped  # type: ignore[method-assign]
+    ow.metric_points = capped  # type: ignore[method-assign]
     answer = {
         "period": {"start": "2026-01-01", "end": "2026-01-02"},
         "metrics": {"body_weight": {"unit": "kg", "n": 1}},

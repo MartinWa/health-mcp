@@ -70,6 +70,18 @@ SECRET_KEY_PLACEHOLDERS = frozenset(
         "dev-only-insecure-key-0000000000000000",
     }
 )
+# Every path `web/urls.py` serves, as written there: `asgi.Gateway` sends `MCP_PATH` and
+# everything under it to FastMCP, so a page shadowed here is a page the owner cannot open,
+# including the ones that would let them change the setting back.
+RESERVED_PATHS: tuple[str, ...] = (
+    "/healthz",
+    "/static",
+    "/accounts",
+    "/settings",
+    "/sources",
+    "/tokens",
+    "/admin",
+)
 
 # health-info's writable collections. A document that lists one of them may write it.
 WRITE_COLLECTIONS: tuple[str, ...] = (
@@ -548,11 +560,8 @@ class Settings(BaseSettings):
         if not value.startswith("/"):
             raise ValueError("MCP_PATH must start with '/'")
         trimmed = value.rstrip("/")
-        if (
-            trimmed in ("", "/healthz", "/settings", "/sources", "/static/app.css")
-            or trimmed.startswith("/settings/")
-            or trimmed.startswith("/sources/")
-            or trimmed.startswith("/accounts/")
+        if trimmed == "" or any(
+            trimmed == path or trimmed.startswith(f"{path}/") for path in RESERVED_PATHS
         ):
             raise ValueError(f"MCP_PATH must not be {value}")
         return value
@@ -596,7 +605,15 @@ class Settings(BaseSettings):
                     "MCP_BEARER_TOKENS entries must be name:sha256(token) pairs "
                     "with a 64-character hex digest"
                 )
-            digests[name] = digest.lower()
+            lowered = digest.lower()
+            if name in digests:
+                raise ValueError(f"MCP_BEARER_TOKENS names {name!r} twice; one entry per consumer")
+            if lowered in digests.values():
+                raise ValueError(
+                    f"MCP_BEARER_TOKENS gives two names the same digest ({name!r} is the "
+                    "second); a token identifies one consumer"
+                )
+            digests[name] = lowered
         if not digests:
             raise ValueError("MCP_BEARER_TOKENS is set but contains no entries")
         return digests

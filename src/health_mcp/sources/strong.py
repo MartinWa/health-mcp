@@ -103,6 +103,7 @@ def skip_reason(settings: Settings) -> str:
 class StrongSource:
     NAME: ClassVar[str] = NAME
     cache_namespace: ClassVar[str] = CACHE_NAMESPACE
+    SERIES: ClassVar[frozenset[str]] = frozenset()
 
     def __init__(
         self,

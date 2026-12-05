@@ -504,3 +504,36 @@ def test_the_correlation_is_refused_with_either_side_switched_off():
         assert refusal is not None
         assert code in refusal["error"]
     assert priority.disabled_tool_error("get_sleep_training_correlation", ["medicine"]) is None
+
+
+def test_resolve_days_gives_a_day_to_the_first_source_in_the_order():
+    owner = priority.resolve_days(
+        {"omron": ["2026-01-01", "2026-01-02"], "records": ["2026-01-02", "2026-01-03"]},
+        ["records", "omron"],
+    )
+    assert owner == {
+        "2026-01-01": "omron",
+        "2026-01-02": "records",
+        "2026-01-03": "records",
+    }
+
+
+def test_resolve_days_ignores_a_source_the_order_does_not_name():
+    assert priority.resolve_days({"omron": ["2026-01-01"]}, ["records"]) == {}
+
+
+def test_suppressed_names_the_category_whose_keys_a_payload_lost():
+    payload = {"total_points": 480, "by_type": {"heart_rate_variability_rmssd": [[1, 2]]}}
+    assert priority.suppressed(payload, ["recovery"]) == ["recovery"]
+    assert priority.suppressed(payload, ["activity"]) == []
+
+
+def test_suppressed_stays_quiet_for_a_category_that_names_no_answer_keys():
+    payload = {"by_category": {"activity": {"score": 70}, "sleep": {"score": 80}}}
+    assert priority.suppressed(payload, ["health_scores"]) == []
+    assert priority.suppressed(payload, ["activity"]) == ["activity"]
+
+
+def test_suppressed_keeps_a_lifted_load_a_disabled_body_weight_does_not_touch():
+    payload = {"sets": [{"exercise": "squat", "weight_kg": 100.0}], "weight_kg": 80.0}
+    assert priority.suppressed(payload, ["body_weight"]) == ["body_weight"]

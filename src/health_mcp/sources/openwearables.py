@@ -18,6 +18,7 @@ from ..utils import (
     DATE_FMT,
     filter_range,
     local_day_str,
+    local_instants,
     to_local_dates,
     today_local,
     validate_range,
@@ -69,6 +70,11 @@ EXPOSURE: dict[str, frozenset[str]] = {
     "get_consistency": frozenset({"health-coach"}),
 }
 
+# Open Wearables reports body weight as a series. Body fat, blood pressure and the rest of
+# the body panel are single readings on its `/body` endpoint, so they are not a per-day
+# series here and the composites say so instead of reading the gap as missing data.
+SERIES: frozenset[str] = frozenset({"body_weight"})
+
 
 def configured(settings: Settings) -> bool:
     return bool(settings.source_enabled(NAME)) and bool(
@@ -85,6 +91,7 @@ def skip_reason(settings: Settings) -> str:
 class OpenWearablesSource:
     NAME: ClassVar[str] = NAME
     cache_namespace: ClassVar[str] = CACHE_NAMESPACE
+    SERIES: ClassVar[frozenset[str]] = SERIES
 
     def __init__(
         self,
@@ -426,7 +433,7 @@ class OpenWearablesSource:
         include_series: SeriesFlag = False,
         max_points: MaxPoints = None,
     ) -> dict[str, Any]:
-        """Weight trend and rate of change. Series = weight samples (kg)."""
+        """Weight trend from this source only, in kg. The registered tool merges sources."""
         try:
             validate_range(start_date, end_date)
             frame, _ = await self._weight_df(start_date, end_date)
@@ -571,9 +578,23 @@ class OpenWearablesSource:
             ),
         ],
         start_time: Annotated[
-            str, Field(description="ISO start, e.g. 2026-09-01 or 2026-09-01T00:00:00")
+            str,
+            Field(
+                description=(
+                    "ISO start. A bare YYYY-MM-DD means that whole local day, from local "
+                    "midnight; a full instant (2026-09-01T07:00:00) is sent as given."
+                )
+            ),
         ],
-        end_time: Annotated[str, Field(description="ISO end")],
+        end_time: Annotated[
+            str,
+            Field(
+                description=(
+                    "ISO end. A bare YYYY-MM-DD ends at the last instant of that local day, "
+                    "so start_time = end_time = one date is that one day."
+                )
+            ),
+        ],
         resolution: Annotated[
             Resolution,
             Field(
@@ -585,16 +606,15 @@ class OpenWearablesSource:
             ),
         ] = "raw",
     ) -> dict[str, Any]:
-        """Granular biometric series. Prefer 1day/1hour to bound tokens; fetch is capped."""
+        """Granular biometric series. A bare date is a whole local day, not a UTC instant."""
         try:
             resolved = [TS_ALIASES[item] for item in types]
-            page = await self._client.timeseries(
-                self.user_id, start_time, end_time, resolved, resolution
-            )
+            first, last = local_instants(start_time, end_time, self.tz)
+            page = await self._client.timeseries(self.user_id, first, last, resolved, resolution)
             frame = pd.json_normalize(page.rows) if page.rows else pd.DataFrame()
             stats = A.timeseries_stats(frame)
             stats.update(
-                period={"start_time": start_time, "end_time": end_time},
+                period={"start_time": first, "end_time": last},
                 resolution=resolution,
                 fetch_truncated=page.truncated,
                 pages=page.pages,
@@ -629,7 +649,14 @@ class OpenWearablesSource:
             Field(description="Only show point readings measured within this window", ge=1, le=24),
         ] = 4,
     ) -> dict[str, Any]:
-        """Body composition (latest values) plus averaged vitals and point readings."""
+        """One undated snapshot: the body panel, averaged vitals and recent point readings.
+
+        Returns `static` (weight_kg, body_fat_pct, height_cm and the rest of the panel),
+        `averaged` resting HR (bpm) and HRV (ms) over `average_period` days, and `latest`
+        point readings from the last `latest_window_hours`. It carries no measurement time
+        for the panel and no series. For a dated window with per-metric change use
+        get_body_composition, and for a weight series use get_weight_trend.
+        """
         try:
             key = f"body-{average_period}-{latest_window_hours}"
             cached = self.cache.read_json(self.cache_namespace, key)
@@ -738,7 +765,12 @@ class OpenWearablesSource:
         frame, truncated = await self._sleep_df(start, end)
         return _sleep_hours(frame), truncated
 
-    async def weight_points(self, start: str, end: str) -> tuple[list[tuple[str, float]], bool]:
+    async def metric_points(
+        self, metric: str, start: str, end: str
+    ) -> tuple[list[tuple[str, float]], bool]:
+        """One value per local day for a metric code. This source serves body weight only."""
+        if metric != "body_weight":
+            raise ValueError(f"Open Wearables has no {metric} series; it reports readings")
         frame, truncated = await self._weight_df(start, end)
         if frame is None or len(frame) == 0 or "weight_kg" not in frame.columns:
             return [], truncated

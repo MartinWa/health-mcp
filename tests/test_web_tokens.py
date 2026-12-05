@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 from datetime import timedelta
 
 import pytest
@@ -11,7 +12,7 @@ from django.contrib.auth.models import User
 from django.test import Client
 from django.utils import timezone
 
-from health_mcp.web.models import Token, active_digests, issue, revoke
+from health_mcp.web.models import Token, issue, revoke, token_identity
 
 pytestmark = pytest.mark.django_db
 
@@ -53,19 +54,19 @@ def test_an_expired_token_is_not_active(member: User) -> None:
 
 def test_a_revoked_token_leaves_the_active_set(member: User) -> None:
     token, _ = issue(member, "laptop-agent")
-    assert f"{USER}:laptop-agent" in active_digests()
+    assert token_identity(token.digest) == f"{USER}:laptop-agent"
 
     revoke(token)
 
     assert token.revoked is not None
-    assert active_digests() == {}
+    assert token_identity(token.digest) is None
 
 
 def test_a_disabled_account_takes_its_tokens_with_it(member: User) -> None:
-    issue(member, "laptop-agent")
+    token, _ = issue(member, "laptop-agent")
     member.is_active = False
     member.save()
-    assert active_digests() == {}
+    assert token_identity(token.digest) is None
 
 
 def test_the_page_shows_a_new_secret_once(member: User) -> None:
@@ -119,19 +120,21 @@ def test_a_bad_expiry_is_reported_on_the_page(member: User) -> None:
     assert "1-3650 days" in response.content.decode()
 
 
-def test_an_environment_token_survives_an_unreadable_table(monkeypatch) -> None:
+def test_an_environment_token_survives_an_unreadable_table(monkeypatch, caplog) -> None:
     from django.db import OperationalError
 
     from health_mcp.mcp_auth import DatabaseTokenVerifier
 
-    def unreadable():
+    def unreadable(digest):
         raise OperationalError("unable to open database file")
 
-    monkeypatch.setattr("health_mcp.web.models.active_digests", unreadable)
+    monkeypatch.setattr("health_mcp.web.models.token_identity", unreadable)
     verifier = DatabaseTokenVerifier({"ci": hashlib.sha256(b"synthetic-token").hexdigest()})
 
     assert asyncio.run(verifier.verify_token("synthetic-token")) is not None
-    assert asyncio.run(verifier.verify_token("wrong-token")) is None
+    with caplog.at_level(logging.WARNING):
+        assert asyncio.run(verifier.verify_token("wrong-token")) is None
+    assert "token table unavailable" in caplog.text
 
 
 def test_a_name_taken_by_a_racing_insert_is_a_refusal_not_a_500(monkeypatch, member: User) -> None:

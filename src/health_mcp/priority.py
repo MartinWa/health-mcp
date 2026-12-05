@@ -266,7 +266,7 @@ TOOL_CATEGORIES: dict[str, tuple[str, ...]] = {
 # Default order per local day, best first: health-info's `Metric.authority` with the
 # measuring scale ahead of it. A code absent here has one owner and is not a choice.
 ORDER: dict[str, tuple[str, ...]] = {
-    "body_fat_pct": ("omron", "openwearables"),
+    "body_fat_pct": ("omron", "records"),
     "body_weight": ("omron", "openwearables", "records"),
     "blood_pressure": ("omron", "records"),
 }
@@ -317,24 +317,52 @@ def disabled_tool_error(tool_name: str, disabled: Iterable[str]) -> dict[str, st
     return None
 
 
-def apply_disabled(payload: Any, disabled: Iterable[str], *, path: tuple[str, ...] = ()) -> Any:
+def apply_disabled(
+    payload: Any,
+    disabled: Iterable[str],
+    *,
+    path: tuple[str, ...] = (),
+    dropped: set[str] | None = None,
+) -> Any:
     """Drop the answer keys the disabled codes would fill, at every depth.
 
     A key in `LIFTED_KEYS` is kept where its own path sits under a lifting key, so the lifted
-    loads nested under sets, records and lifting_sets survive a disabled body weight.
+    loads nested under sets, records and lifting_sets survive a disabled body weight. A set
+    passed as `dropped` receives the names this removed, so `suppressed` can report which
+    category an answer lost without a second copy of this rule.
     """
     keys = {key for code in disabled for key in ANSWER_KEYS.get(code, ())} - STRUCTURAL_KEYS
     if not keys:
         return payload
     if isinstance(payload, Mapping):
-        return {
-            key: apply_disabled(value, disabled, path=path + (str(key),))
-            for key, value in payload.items()
-            if key not in keys or (key in LIFTED_KEYS and is_lifted(path + (str(key),)))
-        }
+        kept: dict[Any, Any] = {}
+        for key, value in payload.items():
+            lifted = key in LIFTED_KEYS and is_lifted(path + (str(key),))
+            if key in keys and not lifted:
+                if dropped is not None:
+                    dropped.add(str(key))
+                continue
+            kept[key] = apply_disabled(value, disabled, path=path + (str(key),), dropped=dropped)
+        return kept
     if isinstance(payload, list):
-        return [apply_disabled(item, disabled, path=path) for item in payload]
+        return [apply_disabled(item, disabled, path=path, dropped=dropped) for item in payload]
     return payload
+
+
+def suppressed(payload: Any, disabled: Iterable[str]) -> list[str]:
+    """The disabled codes whose answer keys this payload actually lost.
+
+    `apply_disabled` drops matching key names at any depth, and a name can sit in a tool
+    that is not that category's own answer: an hrv series goes with `recovery`, an
+    `activity` entry goes out of a category map. The answer then has to say which
+    categories it lost, or a point count with nothing under it reads as a defect.
+    """
+    codes = [code for code in dict.fromkeys(disabled) if ANSWER_KEYS.get(code)]
+    if not codes:
+        return []
+    dropped: set[str] = set()
+    apply_disabled(payload, codes, dropped=dropped)
+    return [code for code in codes if dropped.intersection(ANSWER_KEYS[code])]
 
 
 def resolve(
@@ -393,6 +421,21 @@ def resolve(
         "switches": switches,
         "sources_used": list(dict.fromkeys(segment["source"] for segment in segments)),
     }
+
+
+def resolve_days(available: Mapping[str, Sequence[str]], order: Sequence[str]) -> dict[str, str]:
+    """One source per local day: the first in `order` that has that day.
+
+    The rule `resolve` applies to a scalar series, for a metric whose reading is a panel
+    rather than a value, so a blood-pressure answer and a weight answer agree about which
+    source owns a day.
+    """
+    owner: dict[str, str] = {}
+    for source in order:
+        for day in available.get(source) or ():
+            if day:
+                owner.setdefault(str(day), source)
+    return owner
 
 
 def _day(value: str) -> date:

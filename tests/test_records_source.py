@@ -581,7 +581,7 @@ def test_a_dose_with_no_usable_day_is_not_reported_as_an_exposure(tmp_path):
     assert truncated is False
 
 
-def test_measurements_rows_keep_the_newest_reading_of_a_local_day(tmp_path):
+def test_metric_points_keep_the_newest_reading_of_a_local_day(tmp_path):
     source = local_zone_source(
         tmp_path,
         {
@@ -592,6 +592,6 @@ def test_measurements_rows_keep_the_newest_reading_of_a_local_day(tmp_path):
             ]
         },
     )
-    rows, truncated = run(source.measurements_rows("body_weight", "2026-01-01", "2026-01-02"))
+    rows, truncated = run(source.metric_points("body_weight", "2026-01-01", "2026-01-02"))
     assert truncated is False
     assert rows == [("2026-01-01", 80.4), ("2026-01-02", 79.8)]

@@ -10,6 +10,11 @@ A module under `sources/` exports:
 A `Source` instance owns its client, its cache namespace and its tools. It never
 raises at the server boundary: it returns `{"error", "source", "cache_age_hours"}`.
 Caps (`include_series`, `max_points`, `truncated`) are the module's responsibility.
+
+`SERIES` is what the source can answer as a per-day series, by metric code. The
+composites resolve a metric across sources in the configured priority order, and a
+source that does not declare a metric is reported as unable to supply it rather than
+read as "no data": an empty series and an absent reader otherwise look the same.
 """
 
 from __future__ import annotations
@@ -50,6 +55,7 @@ PageLimit = Annotated[
 class Source(Protocol):
     NAME: ClassVar[str]
     cache_namespace: ClassVar[str]
+    SERIES: ClassVar[frozenset[str]]
 
     def tools(self) -> list[ToolFn]: ...
 
