@@ -974,7 +974,9 @@ def health_info_create_tool(sources: Mapping[str, Source], settings: Settings) -
             allowed = list(settings.write_collections())
             if collection in WRITE_COLLECTIONS:
                 return {
-                    "error": f"{collection} is not enabled for writes; tick it in the admin",
+                    "error": (
+                        f"{collection} is not allowed for writes; tick it on the settings page"
+                    ),
                     "allowed": allowed,
                 }
             return {"error": f"Unknown collection {collection!r}", "allowed": allowed}

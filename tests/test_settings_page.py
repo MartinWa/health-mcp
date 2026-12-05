@@ -27,6 +27,7 @@ from health_mcp.config import (
     SETTINGS_ROW,
     SOURCE_DISPLAY,
     SOURCE_FIELDS,
+    WRITE_COLLECTIONS,
     SettingsDocument,
     hash_token,
     load_settings,
@@ -169,8 +170,18 @@ def sources_form(
 
 
 def categories_form(**values: object) -> dict[str, object]:
-    """A complete settings form: the browser always posts every ticked category."""
-    return {"category": CATEGORIES, **values}
+    """A complete settings form: the browser posts every ticked category, rank and box."""
+    ranks: dict[str, object] = {
+        f"priority.{code}.{rank}": source
+        for code, order in priority.ORDER.items()
+        for rank, source in enumerate(order, start=1)
+    }
+    return {"category": CATEGORIES, **ranks, **values}
+
+
+def category_box(page: str, code: str) -> str:
+    """One category's checkbox tag: its state, and whether it can be ticked at all."""
+    return page.split(f'id="category-{code}"', 1)[1].split(">", 1)[0]
 
 
 def test_the_page_renders_without_echoing_a_stored_token(tmp_path, monkeypatch):
@@ -205,14 +216,61 @@ def test_the_priority_editors_render_the_default_orders_with_no_row(tmp_path, mo
             assert f'<option value="{source}" selected>' in block
 
 
-def test_an_absent_row_renders_every_category_and_the_default_writes(tmp_path, monkeypatch):
+def test_an_absent_row_renders_every_category_and_the_writes_block(tmp_path, monkeypatch):
+    """A category is shown either way; only the ones a live source fills can be ticked."""
     app, _ = build(tmp_path, monkeypatch)
 
     response = request(app, "GET", SETTINGS_PATH, headers=session_headers())
 
     for code in CATEGORIES:
-        assert f'name="category" value="{code}" checked' in response.text
-    assert "Off (memory, measurements, checkins, symptoms, doses, events)" in response.text
+        assert f'id="category-{code}"' in response.text
+    # Only strong runs here, so the categories the other three would fill cannot be ticked
+    # and read clear: a tick would say this installation serves what nothing fills.
+    assert "disabled" not in category_box(response.text, "lifting")
+    assert "checked" in category_box(response.text, "lifting")
+    assert "disabled" in category_box(response.text, "body_weight")
+    assert "checked" not in category_box(response.text, "body_weight")
+    assert 'for="category-labs" title="No source that fills this is available"' in (response.text)
+    assert "Allowed writes" in response.text
+    for name in WRITE_COLLECTIONS:
+        box = response.text.split(f'id="writes-{name}"', 1)[1].split(">", 1)[0]
+        assert "checked" not in box
+
+
+def test_writes_is_the_boxes_and_nothing_else(tmp_path, monkeypatch):
+    """No master switch and no locked collection: each box is a collection, ticked or not."""
+    app, _ = build(tmp_path, monkeypatch)
+
+    page = request(app, "GET", SETTINGS_PATH, headers=session_headers()).text
+
+    assert 'name="writes.enabled"' not in page
+    assert "disabled" not in page.split('id="writes-memory"', 1)[1].split(">", 1)[0]
+
+
+def test_a_writes_save_reaches_the_document(tmp_path, monkeypatch):
+    """Ticking a box is what allows a write, so the list is the whole document block."""
+    app, _ = build(tmp_path, monkeypatch)
+
+    post, _ = post_and_follow(
+        app,
+        SETTINGS_PATH,
+        categories_form(**{"writes.collection": ["memory", "checkins", "notes"]}),
+    )
+
+    assert post.status_code == 303
+    assert read_settings().writes.collections == ["checkins", "notes", "memory"]
+    assert load_settings().writes_enabled() is True
+
+
+def test_clearing_every_box_turns_writes_off(tmp_path, monkeypatch):
+    store(tmp_path, {"writes": {"collections": ["memory", "notes"]}})
+    app, _ = build(tmp_path, monkeypatch)
+
+    post, _ = post_and_follow(app, SETTINGS_PATH, categories_form())
+
+    assert post.status_code == 303
+    assert read_settings().writes.collections == []
+    assert load_settings().writes_enabled() is False
 
 
 @pytest.mark.parametrize("path", [SETTINGS_PATH, SOURCES_PATH])
@@ -836,7 +894,7 @@ def test_a_successful_save_answers_a_redirect_and_no_page(tmp_path, monkeypatch)
 def test_the_settings_save_carries_its_own_marker(tmp_path, monkeypatch):
     app, _ = build(tmp_path, monkeypatch)
 
-    post, landed = post_and_follow(app, SETTINGS_PATH, {"category": CATEGORIES})
+    post, landed = post_and_follow(app, SETTINGS_PATH, categories_form())
 
     assert post.status_code == 303
     assert post.headers["location"] == f"{SETTINGS_PATH}?saved=settings"
@@ -1081,6 +1139,9 @@ def test_the_login_and_settings_pages_are_plain_html(tmp_path, monkeypatch, path
     headers = {} if path == LOGIN_PATH else session_headers()
     response = request(app, "GET", path, headers=headers)
     assert response.headers["content-type"].startswith("text/html")
+    # A tag that ends twice leaves a stray ">" as text at the top of the body.
+    assert '%3C/svg%3E">\n' in response.text
+    assert '%3C/svg%3E">>' not in response.text
 
 
 def test_the_root_sends_an_anonymous_visitor_to_the_login_page(tmp_path, monkeypatch):
@@ -1136,7 +1197,9 @@ def test_a_slow_source_does_not_hold_the_page(tmp_path, monkeypatch):
 
     assert response.status_code == 200
     assert time.monotonic() - started < 0.9
-    assert "records: unknown" in response.text
+    # The reading timed out, so the page says nothing about what can run instead of
+    # switching a category off on a guess.
+    assert "disabled" not in category_box(response.text, "labs")
 
 
 def test_a_forged_session_cookie_is_rejected(tmp_path, monkeypatch):
@@ -1168,9 +1231,10 @@ def test_save_renders_post_reload_availability(tmp_path, monkeypatch):
     assert 'class="hint"' not in card
     assert plan_sources(load_settings()).skipped["omron"] == "turned off on the sources page"
 
-    # The settings page names the same state beside the categories omron can fill.
-    note = request(app, "GET", SETTINGS_PATH, headers=session_headers()).text
-    assert "omron: not configured" in note
+    # The settings page greys the categories omron filled instead of naming them.
+    page = request(app, "GET", SETTINGS_PATH, headers=session_headers()).text
+    assert "disabled" in category_box(page, "body_weight")
+    assert 'for="category-body_weight" title="No source that fills this is available"' in (page)
 
 
 def test_priority_dropdowns_only_offer_sources_for_that_metric(tmp_path, monkeypatch):
@@ -1260,12 +1324,98 @@ def test_a_priority_order_saves_with_no_sources_block_in_the_file(tmp_path, monk
     post, response = post_and_follow(
         app,
         SETTINGS_PATH,
-        categories_form(**{"priority.body_weight.1": "records", "priority.body_weight.2": "omron"}),
+        categories_form(
+            **{
+                "priority.body_weight.1": "records",
+                "priority.body_weight.2": "openwearables",
+                "priority.body_weight.3": "omron",
+            }
+        ),
     )
 
     assert post.status_code == 303
     stored = read_settings()
-    assert stored.priority["body_weight"] == ["records", "omron"]
+    assert stored.priority["body_weight"] == ["records", "openwearables", "omron"]
+
+
+def test_a_rank_left_empty_is_refused(tmp_path, monkeypatch):
+    """A save cannot leave a day's order short: the metric needs a source at every rank."""
+    app, _ = build(tmp_path, monkeypatch)
+
+    refused = request(
+        app,
+        "POST",
+        SETTINGS_PATH,
+        headers={**session_headers(), "origin": BASE},
+        data=categories_form(**{"priority.body_weight.3": ""}),
+    )
+
+    assert refused.status_code == 400
+    assert "body_weight needs a source at every rank; unset: 3" in refused.text
+    assert SettingsRow.objects.count() == 0
+
+
+def test_a_source_ranked_twice_is_refused(tmp_path, monkeypatch):
+    app, _ = build(tmp_path, monkeypatch)
+
+    refused = request(
+        app,
+        "POST",
+        SETTINGS_PATH,
+        headers={**session_headers(), "origin": BASE},
+        data=categories_form(**{"priority.blood_pressure.2": "omron"}),
+    )
+
+    assert refused.status_code == 400
+    assert "blood_pressure ranks omron twice; each source takes one rank" in refused.text
+    assert SettingsRow.objects.count() == 0
+
+
+def test_a_rank_for_a_switched_off_source_is_refused(tmp_path, monkeypatch):
+    store(tmp_path, {"sources": {"records": {"enabled": False}}})
+    app, _ = build(tmp_path, monkeypatch)
+
+    refused = request(
+        app,
+        "POST",
+        SETTINGS_PATH,
+        headers={**session_headers(), "origin": BASE},
+        data=categories_form(**{"priority.blood_pressure.1": "records"}),
+    )
+
+    assert refused.status_code == 400
+    assert "blood_pressure ranks records, which no enabled source fills" in refused.text
+
+
+def test_a_switched_off_source_is_no_rank_on_the_page(tmp_path, monkeypatch):
+    """The priority editors rank what runs, so a source the row switches off is no choice."""
+    store(tmp_path, {"sources": {"records": {"enabled": False}}})
+    app, _ = build(tmp_path, monkeypatch)
+
+    page = request(app, "GET", SETTINGS_PATH, headers=session_headers()).text
+
+    assert 'name="priority.blood_pressure.1"' in page
+    assert 'name="priority.blood_pressure.2"' not in page
+    assert 'value="records"' not in page.split('id="priority-h"', 1)[1]
+
+
+def test_a_category_no_source_fills_reads_clear_and_keeps_the_state_the_row_holds(
+    tmp_path, monkeypatch
+):
+    """Clear because nothing fills it, and carried by a hidden field so a save keeps it."""
+    app, _ = build(tmp_path, monkeypatch)
+    page = request(app, "GET", SETTINGS_PATH, headers=session_headers()).text
+    assert "disabled" in category_box(page, "labs")
+    assert "checked" not in category_box(page, "labs")
+
+    live = [code for code in CATEGORIES if "disabled" not in category_box(page, code)]
+    carried = re.findall(r'<input type="hidden" name="category" value="([a-z_]+)">', page)
+    post, _ = post_and_follow(
+        app, SETTINGS_PATH, categories_form(**{"category": [*live, *carried]})
+    )
+
+    assert post.status_code == 303
+    assert read_settings().categories.disabled == []
 
 
 def test_a_submitted_token_reaches_the_database_and_never_the_document(tmp_path, monkeypatch):

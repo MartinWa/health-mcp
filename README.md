@@ -141,7 +141,7 @@ exception: the environment does not reach it at all, so its url and ids come fro
 document and its token from `SourceConfig`. A field the environment owns is shown read-only on the
 page: a save that silently did nothing would be worse than a page that says who owns it.
 
-Two pages write that row in HTTP mode, each holding its own half of it:
+Two pages write that row in HTTP mode, each holding its own part of it:
 
 - `/sources` is one collapsed card per source — `omron-data`, `Open Wearables`,
   `strong-data` and `health-info` — each a single row with the name as plain text, a badge
@@ -156,8 +156,17 @@ Two pages write that row in HTTP mode, each holding its own half of it:
   field only reports whether one is stored — `set`, `not set`, or `unreadable with this
   key` — and when one is stored a `Clear the stored token` box removes it on the next
   save. Every other field goes to the settings document.
-- `/settings` edits the categories served, and which source answers one when more than
-  one has it.
+- `/settings` edits the other three blocks, and saving applies the change live.
+  **Categories** is one box per category under body, activity and sleep, training, and
+  records: unticking one refuses the tools whose whole answer it is and drops its keys
+  from every other answer, so the agent stops asking. A category no running source fills
+  is a disabled box, shown clear with the reason on hover; the row keeps it, so it comes
+  back ticked once its source does. **Priority** is one rank per source that can win a
+  local day, best first: a switched-off source takes no rank, every rank is filled, and a
+  save that leaves one blank, ranks a source twice or names a switched-off one is refused
+  with the reason at the top of the page. **Allowed writes** is one box per health-info
+  collection: a ticked box is one `health_info_create` may fill, and none ticked is writes
+  off.
 
 Either page writes the whole row, carrying the other page's section over unchanged, and
 reloads the running server: the next tool call uses the new credentials and the tool list
@@ -185,12 +194,12 @@ The document holds three switches worth knowing:
   local day wins it; two readings on a day are not averaged. A change of source is
   reported as a `seam` with its step, so a scale swap shows up as a change instead of
   a silent jump. Everything else has one owner and is not a choice.
-- `writes` — `enabled` plus the health-info collections `health_info_create` may
-  write. The page shows this block but does not edit it: change it in the admin at
-  `/admin/`, on the one settings row, which revalidates the whole document on save.
-  `memory` is always allowed. Writing `measurements` needs health-info to serve
-  `/api/v1/metrics`; a metric code it does not list, or one it does not accept as
-  `log`, is refused here before anything is sent.
+- `writes` — the health-info collections `health_info_create` may fill. That list is the
+  switch: empty, and the tool is not registered. `enabled` was the master switch, and a
+  document that still carries it keeps its list when it was on and loses it when it was
+  off. Writing `measurements` needs health-info to serve `/api/v1/metrics`; a metric code
+  it does not list, or one it does not accept as `log`, is refused here before anything is
+  sent.
 
 In stdio mode there is no page, but the same row is read: `prepare()`, `migrate` and
 `load_settings()` run before the transport is chosen. An unknown source, metric or
@@ -245,13 +254,14 @@ account. Keep the keys out of `.env` — the suite's "refuses to start without o
 fails on the host if one is there — and export them, or put them in `.env.dev` for the
 container.
 
-That account is an administrator, so `/admin/` opens for it: create, disable, promote
-and delete accounts, and set a password. The last active administrator cannot be
-disabled, demoted or deleted, so the admin cannot lock itself out. Accounts, sessions,
-bearer tokens, source configurations and the settings row all live in one SQLite file:
-`db.sqlite3` in `HEALTH_MCP_DATA_DIR` (`data/` by default), or wherever `HEALTH_MCP_DB`
-points. Django hashes the passwords, `/tokens` keeps only a digest of each bearer token,
-and the source tokens in `SourceConfig` are encrypted at rest.
+That account is an administrator, so `/admin/` opens for it: create, disable, promote and
+delete accounts, and set a password. The admin holds accounts and the login-lockout
+records; the settings row and the tokens are on `/settings` and `/tokens`. The last active
+administrator cannot be disabled, demoted or deleted, so the admin cannot lock itself out.
+Accounts, sessions, bearer tokens, source configurations and the settings row all live in
+one SQLite file: `db.sqlite3` in `HEALTH_MCP_DATA_DIR` (`data/` by default), or wherever
+`HEALTH_MCP_DB` points. Django hashes the passwords, `/tokens` keeps only a digest of each
+bearer token, and the source tokens in `SourceConfig` are encrypted at rest.
 
 - `/tokens` is every signed-in person's own page: name a token, give it an expiry in
   days or none, and copy the secret that is shown once. Only a sha256 digest and an
@@ -331,7 +341,7 @@ type** in Open Wearables — `sleep` there is a 400, so use `get_sleep_summary` 
 | `omron-data` | `get_blood_pressure`, `get_body_composition` |
 | Composite | `get_overview`, `get_daily_checkin`, `get_sleep_training_correlation`, `get_profile`, `get_medication_adherence`, `get_goal_progress`, `get_readiness`, `get_workload`, `get_medicine_impact` |
 | Any source | `get_status`, `get_data_quality`, `refresh_cache` |
-| health-info writes | `health_info_create` (registered only when `writes.enabled`) |
+| health-info writes | `health_info_create` (registered only when a collection is allowed) |
 
 Open Wearables tools need an Open Wearables source, the lifting tools need `strong-data`,
 the context tools need `health-info`, the blood-pressure and body tools need `omron-data`,
@@ -458,10 +468,10 @@ Goals, environment, programme, constraints, the regimen, doses, measurements,
 symptoms, check-ins, notes, labs and memory are authored in `health-info`, a
 separate self-hosted service, and read here over its API. Authoring stays in that
 service's own UI. This server stores nothing of its own, and its one write tool,
-`health_info_create`, creates rows in the collections the settings document enables —
+`health_info_create`, creates rows in the collections the settings document allows —
 memory for conclusions, symptoms and check-ins for events, measurements for numbers.
-Notes are not enabled by default, and are only written if the settings document lists
-`notes` among the writable collections. Nothing is ever deleted.
+Nothing is allowed by default: a collection is written only when it is ticked on
+`/settings`. Nothing is ever deleted.
 
 `get_profile` is one call to its `/summary`, which returns the person block (age,
 sex, height — never the name or birth date), the goals, the programme, the

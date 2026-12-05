@@ -19,8 +19,8 @@ STYLES = """
     --muted: #56616f;
     --line: #dde2e9;
     --line-strong: #b3bdc9;
-    --accent: #1f6b4a;
-    --accent-ink: #ffffff;
+    --accent: #db7c14;
+    --accent-ink: #08130d;
     --focus: #0b57d0;
     --alert-ink: #8c1d18;
     --alert-bg: #fdeeec;
@@ -42,7 +42,7 @@ STYLES = """
       --muted: #9aa6b4;
       --line: #2a323c;
       --line-strong: #3b4553;
-      --accent: #58c294;
+      --accent: #f9a03f;
       --accent-ink: #08130d;
       --focus: #8ab4ff;
       --alert-ink: #ffc9c2;
@@ -429,7 +429,7 @@ STYLES = """
     font-weight: 600;
   }
 
-  .categories .checks {
+  .checks {
     display: grid;
     gap: 0 1rem;
     grid-template-columns: repeat(auto-fill, minmax(17rem, 1fr));

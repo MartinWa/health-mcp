@@ -37,7 +37,7 @@ def source_with(tmp_path, routes, *, settings=None):
 def writing_settings(tmp_path, monkeypatch, **extra):
     monkeypatch.chdir(tmp_path)
     document = {
-        "writes": {"enabled": True, "collections": ["memory", "measurements"]},
+        "writes": {"collections": ["memory", "measurements"]},
         **extra,
     }
     write_settings(document)
@@ -427,12 +427,18 @@ def test_the_tool_is_registered_and_refuses_an_unknown_collection_by_name(tmp_pa
     assert "memory" in out["allowed"]
 
 
-def test_memory_is_writable_even_when_the_file_does_not_list_it(tmp_path, monkeypatch):
+def test_a_collection_the_document_does_not_list_is_refused(tmp_path, monkeypatch):
+    """The list is the switch: nothing is writable that the settings page does not tick."""
     monkeypatch.chdir(tmp_path)
-    document = {"writes": {"enabled": True, "collections": ["measurements"]}}
-    write_settings(document)
+    write_settings({"writes": {"collections": ["measurements"]}})
     settings = load_settings()
-    assert "memory" in settings.write_collections()
+    source = source_with(tmp_path, {"memory": {"item": {"id": 1}}})
+    tool = health_info_create_tool({"records": source}, settings)
+
+    assert settings.write_collections() == ("measurements",)
+    out = run(tool({"claim": "synthetic"}, "memory"))
+    assert "memory" in out["error"]
+    assert out["allowed"] == ["measurements"]
 
 
 @pytest.mark.parametrize("collection", ["memory", "measurements"])
