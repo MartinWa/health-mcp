@@ -222,7 +222,8 @@ class OpenWearablesSource:
         cached = self.cache.read_parquet(self.cache_namespace, key)
         if cached is not None:
             return cached, False
-        page = await self._client.timeseries(self.user_id, start, end, ["weight"], "raw")
+        first, last = local_instants(start, end, self.tz)
+        page = await self._client.timeseries(self.user_id, first, last, ["weight"], "raw")
         raw: Any = pd.json_normalize(page.rows) if page.rows else pd.DataFrame()
         if len(raw) and "type" in raw.columns:
             raw = raw[raw["type"] == "weight"].copy()
@@ -250,7 +251,7 @@ class OpenWearablesSource:
         frame = pd.json_normalize(page.rows) if page.rows else pd.DataFrame()
         if len(frame) and "recorded_at" in frame.columns:
             frame = filter_range(frame, "recorded_at", start, end, self.tz)
-            if not page.truncated:
+            if len(frame) and not page.truncated:
                 self.cache.write_parquet(self.cache_namespace, key, frame)
         return frame, page.truncated
 
@@ -635,7 +636,7 @@ class OpenWearablesSource:
         frame = pd.json_normalize(page.rows) if page.rows else pd.DataFrame()
         if len(frame) and "start_time" in frame.columns:
             frame = filter_range(frame, "start_time", start, end, self.tz)
-            if not page.truncated:
+            if len(frame) and not page.truncated:
                 self.cache.write_parquet(self.cache_namespace, key, frame)
         return frame, page.truncated
 

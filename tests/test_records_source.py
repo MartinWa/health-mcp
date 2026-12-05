@@ -163,6 +163,42 @@ def test_labs_say_so_when_paging_stops_short_of_the_end(tmp_path):
     assert out["count"] < len(rows)
 
 
+def panel_rows(panel, count, prefix):
+    return [
+        {"panel": panel, "analyte": f"{prefix}-{index}", "value": 1.0} for index in range(count)
+    ]
+
+
+def test_labs_return_whole_panels_and_name_the_ones_that_do_not_fit(tmp_path):
+    rows = (
+        panel_rows("metabolic", 4, "marker")
+        + panel_rows("lipids", 3, "lipid")
+        + panel_rows("thyroid", 2, "thyroid")
+    )
+    source = records_source(tmp_path, {"labs": paged_labs(rows)})
+    out = run(source.get_labs(limit=8))
+    assert out["count"] == 7
+    assert out["count"] <= 8
+    assert list(out["panels"]) == ["metabolic", "lipids"]
+    assert len(out["panels"]["metabolic"]) == 4
+    assert len(out["panels"]["lipids"]) == 3
+    assert out["panels_omitted"] == ["thyroid"]
+    assert out["partial_panels"] == []
+    assert out["truncated"] is True
+
+
+def test_labs_cut_a_panel_that_is_larger_than_the_limit_itself(tmp_path):
+    rows = panel_rows("metabolic", 20, "marker") + panel_rows("lipids", 1, "lipid")
+    source = records_source(tmp_path, {"labs": paged_labs(rows)})
+    out = run(source.get_labs(limit=10))
+    assert out["count"] == 10
+    assert list(out["panels"]) == ["metabolic"]
+    assert len(out["panels"]["metabolic"]) == 10
+    assert out["partial_panels"] == ["metabolic"]
+    assert out["panels_omitted"] == ["lipids"]
+    assert out["truncated"] is True
+
+
 def test_timeline_merges_entities_and_counts_each(tmp_path):
     source = records_source(
         tmp_path,

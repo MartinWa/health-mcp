@@ -349,20 +349,18 @@ def apply_disabled(
     return payload
 
 
-def suppressed(payload: Any, disabled: Iterable[str]) -> list[str]:
-    """The disabled codes whose answer keys this payload actually lost.
+def suppressed_codes(dropped: Iterable[str], disabled: Iterable[str]) -> list[str]:
+    """The disabled codes that own one of the names `apply_disabled` removed.
 
-    `apply_disabled` drops matching key names at any depth, and a name can sit in a tool
-    that is not that category's own answer: an hrv series goes with `recovery`, an
-    `activity` entry goes out of a category map. The answer then has to say which
-    categories it lost, or a point count with nothing under it reads as a defect.
+    Takes the names rather than the payload, so a caller that has already filtered an
+    answer does not walk it a second time to find out what it lost.
     """
-    codes = [code for code in dict.fromkeys(disabled) if ANSWER_KEYS.get(code)]
-    if not codes:
-        return []
-    dropped: set[str] = set()
-    apply_disabled(payload, codes, dropped=dropped)
-    return [code for code in codes if dropped.intersection(ANSWER_KEYS[code])]
+    names = set(dropped)
+    return [
+        code
+        for code in dict.fromkeys(disabled)
+        if ANSWER_KEYS.get(code) and names.intersection(ANSWER_KEYS[code])
+    ]
 
 
 def resolve(

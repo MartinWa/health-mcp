@@ -33,7 +33,7 @@ from health_mcp.server import (
     create_server,
     merged_blood_pressure,
     merged_body_composition,
-    merged_body_fat,
+    merged_panel_metric,
     merged_weight,
     merged_weight_trend,
     tool_annotations,
@@ -767,7 +767,7 @@ def test_body_fat_reports_the_same_local_days_as_weight_west_of_utc(tmp_path):
 
     out = run(merged_body_composition(sources, answer, settings, include_series=True))
 
-    weight_dates = out["metrics"]["body_weight"]["dates"]
+    weight_dates = out["metrics"]["body_weight"]["series"]["dates"]
     assert weight_dates == ["2026-01-05", "2026-01-12"]
     assert out["metrics"]["body_fat_pct"]["series"]["dates"] == weight_dates
     assert out["metrics"]["body_fat_pct"]["first"]["date"] == "2026-01-05"
@@ -784,8 +784,14 @@ def test_body_fat_takes_the_day_from_the_first_source_in_the_order(tmp_path):
         ),
     }
     _resolved, block, _truncated = run(
-        merged_body_fat(
-            sources, "2026-01-05", "2026-01-06", settings, include_series=False, max_points=100
+        merged_panel_metric(
+            sources,
+            "body_fat_pct",
+            "2026-01-05",
+            "2026-01-06",
+            settings,
+            include_series=False,
+            max_points=100,
         )
     )
 
@@ -831,3 +837,148 @@ def test_every_source_in_the_order_is_accounted_for_even_when_it_is_not_built(tm
 
     assert resolved["order"] == ["omron", "openwearables"]
     assert resolved["rows_by_source"] == {"omron": 1, "openwearables": 0}
+
+
+def test_a_single_day_panel_resolves_both_metrics(tmp_path):
+    """weight_stats refuses one point, so the panel shaper keeps a single day working."""
+    settings = make_settings(tmp_path)
+    day = [("2026-01-05", 80.0)]
+    fat = [("2026-01-05", 18.0)]
+    sources = {"omron": FakeSource("omron", series={"body_weight": day, "body_fat_pct": fat})}
+    answer = {
+        "period": {"start": "2026-01-05", "end": "2026-01-05"},
+        "metrics": {"body_weight": {"unit": "kg", "n": 1}, "body_fat_pct": {"unit": "%", "n": 1}},
+    }
+
+    out = run(merged_body_composition(sources, answer, settings))
+
+    assert out["metrics"]["body_weight"]["n"] == 1
+    assert out["metrics"]["body_fat_pct"]["n"] == 1
+    assert out["metrics"]["body_fat_pct"]["first"]["date"] == "2026-01-05"
+
+
+def test_the_panel_names_only_the_sources_that_won(tmp_path):
+    """A panel metric the order answers elsewhere must not keep the panel's source listed."""
+    settings = make_settings(tmp_path)
+    settings._document.priority["body_weight"] = ["records"]
+    settings._document.priority["body_fat_pct"] = ["records"]
+    sources = {
+        "records": FakeSource(
+            "records",
+            series={
+                "body_weight": [("2026-01-05", 80.0)],
+                "body_fat_pct": [("2026-01-05", 18.0)],
+            },
+        )
+    }
+    answer = {
+        "period": {"start": "2026-01-05", "end": "2026-01-05"},
+        "metrics": {"body_weight": {"unit": "kg", "n": 9}, "body_fat_pct": {"unit": "%", "n": 9}},
+        "sources_used": ["omron"],
+        "source": "omron",
+    }
+
+    out = run(merged_body_composition(sources, answer, settings))
+
+    assert out["sources_used"] == ["records"]
+    assert out["source"] == "records"
+    assert out["metrics"]["body_weight"]["n"] == 1
+
+
+def test_a_panel_with_no_resolved_metric_says_so_instead_of_the_panel_note(tmp_path):
+    settings = make_settings(tmp_path)
+    settings._document.priority["body_weight"] = ["records"]
+    settings._document.priority["body_fat_pct"] = ["records"]
+    answer = {
+        "period": {"start": "2026-01-05", "end": "2026-01-05"},
+        "metrics": {"body_weight": {"unit": "kg", "n": 9}, "body_fat_pct": {"unit": "%", "n": 9}},
+        "note": "no readings in this range",
+        "sources_used": ["omron"],
+    }
+
+    out = run(merged_body_composition({"records": FakeSource("records")}, answer, settings))
+
+    assert out["metrics"] == {}
+    assert "no body weight or body fat readings" in out["note"]
+
+
+def test_blood_pressure_with_every_source_down_is_an_error(tmp_path):
+    """AGENTS.md: an unavailable source is an error, not an empty range."""
+    settings = make_settings(tmp_path)
+    settings._document.priority["blood_pressure"] = ["omron", "records"]
+
+    class Broken(FakeSource):
+        SERIES: frozenset[str] = frozenset({"blood_pressure"})
+
+        async def blood_pressure_panels(self, start: str, end: str):
+            raise RuntimeError("connection refused")
+
+    out = run(
+        merged_blood_pressure({"omron": Broken("omron")}, settings, "2026-01-01", "2026-01-02")
+    )
+
+    assert "error" in out
+    assert "omron" in out["error"]
+    assert out["failed_sources"] == {"omron": "connection refused"}
+
+
+def test_a_panel_stamped_with_a_bare_date_keeps_its_local_day(tmp_path):
+    settings = make_settings(tmp_path, tz="America/New_York")
+    settings._document.priority["blood_pressure"] = ["omron"]
+    bare = {
+        "date": "2026-01-05",
+        "components": [
+            {"metric": "systolic_bp", "value": 120.0},
+            {"metric": "diastolic_bp", "value": 80.0},
+        ],
+    }
+    sources = _pressure_sources(records=[], omron=[bare])
+
+    out = run(merged_blood_pressure(sources, settings, "2026-01-05", "2026-01-05"))
+
+    assert out["last"]["date"] == "2026-01-05"
+    assert out["coverage"]["pct"] == 100.0
+
+
+def test_a_day_outside_the_window_is_clipped_from_the_answer(tmp_path):
+    settings = make_settings(tmp_path)
+    sources = {
+        "omron": FakeSource("omron", weight_points=[("2026-01-04", 81.0), ("2026-01-05", 80.0)])
+    }
+
+    points, resolved, _truncated = run(merged_weight(sources, "2026-01-05", "2026-01-05", settings))
+
+    assert points == [("2026-01-05", 80.0)]
+    assert resolved["rows_by_source"]["omron"] == 1
+
+
+def test_a_capped_source_outside_the_order_does_not_flag_the_answer(tmp_path):
+    settings = make_settings(tmp_path)
+    settings._document.priority["body_weight"] = ["omron"]
+    sources = {
+        "omron": FakeSource("omron", weight_points=[("2026-01-05", 80.0)]),
+        "records": FakeSource(
+            "records",
+            series={"body_weight": [("2026-01-06", 79.0)]},
+            truncated_metrics={"body_weight"},
+        ),
+    }
+
+    _points, _resolved, truncated = run(
+        merged_weight(sources, "2026-01-05", "2026-01-06", settings)
+    )
+
+    assert truncated == set()
+
+
+def test_a_capped_source_inside_the_order_does_flag_the_answer(tmp_path):
+    settings = make_settings(tmp_path)
+    capped = FakeSource(
+        "omron", weight_points=[("2026-01-05", 80.0)], truncated_metrics={"body_weight"}
+    )
+
+    _points, _resolved, truncated = run(
+        merged_weight({"omron": capped}, "2026-01-05", "2026-01-05", settings)
+    )
+
+    assert truncated == {"omron"}

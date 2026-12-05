@@ -100,6 +100,25 @@ def skip_reason(settings: Settings) -> str:
     return "the URL and the token must both be entered on the sources page"
 
 
+def _carries_rows(payload: dict[str, Any]) -> bool:
+    """Whether a strong-data payload carries at least one row.
+
+    The endpoints do not share one shape: most answer with `items`, a session detail
+    with `sets`, a yearly pace with `pace`, and a summary with the `sessions` count
+    instead of a list. A payload with no rows means the export has not caught up yet,
+    not that nothing was lifted, so it is fetched again rather than cached for the
+    whole freshness window.
+    """
+    for key in ("items", "sets", "pace"):
+        rows = payload.get(key)
+        if isinstance(rows, list):
+            return bool(rows)
+    sessions = payload.get("sessions")
+    if isinstance(sessions, int) and not isinstance(sessions, bool):
+        return sessions > 0
+    return True
+
+
 class StrongSource:
     NAME: ClassVar[str] = NAME
     cache_namespace: ClassVar[str] = CACHE_NAMESPACE
@@ -198,16 +217,17 @@ class StrongSource:
             else:
                 return cached["payload"]
         payload = await fetcher()
-        self.cache.write_json(
-            self.cache_namespace,
-            key,
-            {
-                "fetched_at": time.time(),
-                "contract_version": payload.get("contract_version"),
-                "generated_at": payload.get("generated_at"),
-                "payload": payload,
-            },
-        )
+        if _carries_rows(payload):
+            self.cache.write_json(
+                self.cache_namespace,
+                key,
+                {
+                    "fetched_at": time.time(),
+                    "contract_version": payload.get("contract_version"),
+                    "generated_at": payload.get("generated_at"),
+                    "payload": payload,
+                },
+            )
         return payload
 
     async def status(self) -> dict[str, Any]:

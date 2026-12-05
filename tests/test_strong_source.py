@@ -360,3 +360,86 @@ def test_trend_and_breakdown_shapes(tmp_path):
     assert trend["truncated"] is False
     assert breakdown["items"][0]["share_pct"] == 75.0
     assert breakdown["items"][1]["share_pct"] == 25.0
+
+
+def test_an_empty_lifting_read_is_not_cached_as_truth(tmp_path):
+    """A sync that has not landed yet must not pin an empty answer for the window."""
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        items = [] if calls["n"] == 1 else [{"bucket_start": "2026-01-05", "value": 100.0}]
+        return httpx.Response(200, json=series_payload(items))
+
+    source, client = make_source(tmp_path, handler)
+
+    async def go():
+        try:
+            first = await source.get_lifting_trend(
+                "2026-01-01", "2026-01-31", metric="volume", bucket="week", max_points=50
+            )
+            second = await source.get_lifting_trend(
+                "2026-01-01", "2026-01-31", metric="volume", bucket="week", max_points=50
+            )
+        finally:
+            await client.aclose()
+        return first, second
+
+    first, second = run(go())
+    assert first["total_points"] == 0
+    assert second["total_points"] == 1
+    assert calls["n"] == 2
+
+
+def test_a_lifting_read_that_carries_rows_is_served_from_the_cache(tmp_path):
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        return httpx.Response(
+            200,
+            json=series_payload([{"bucket_start": "2026-01-05", "value": 100.0}]),
+        )
+
+    source, client = make_source(tmp_path, handler)
+
+    async def go():
+        try:
+            first = await source.get_lifting_trend(
+                "2026-01-01", "2026-01-31", metric="volume", bucket="week", max_points=50
+            )
+            second = await source.get_lifting_trend(
+                "2026-01-01", "2026-01-31", metric="volume", bucket="week", max_points=50
+            )
+        finally:
+            await client.aclose()
+        return first, second
+
+    first, second = run(go())
+    assert second == first
+    assert calls["n"] == 1
+
+
+def test_a_summary_with_no_sessions_is_not_cached_as_truth(tmp_path):
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if not request.url.path.endswith("/summary"):
+            return httpx.Response(200, json=breakdown_payload([]))
+        calls["n"] += 1
+        return httpx.Response(200, json=summary_payload(sessions=0 if calls["n"] == 1 else 2))
+
+    source, client = make_source(tmp_path, handler)
+
+    async def go():
+        try:
+            first = await source.get_lifting_summary("2026-01-01", "2026-01-31")
+            second = await source.get_lifting_summary("2026-01-01", "2026-01-31")
+        finally:
+            await client.aclose()
+        return first, second
+
+    first, second = run(go())
+    assert first["sessions"] == 0
+    assert second["sessions"] == 2
+    assert calls["n"] == 2

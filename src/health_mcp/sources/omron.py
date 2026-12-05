@@ -20,6 +20,7 @@ from __future__ import annotations
 import hashlib
 import json
 import time
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from datetime import time as clock
 from typing import Any, ClassVar
@@ -47,6 +48,9 @@ EXPOSURE: dict[str, frozenset[str]] = {
 }
 
 SERIES: frozenset[str] = frozenset({"blood_pressure", "body_fat_pct", "body_weight"})
+
+# The two metric codes the composites resolve out of the body panel it already fetched.
+RESOLVED_METRICS: frozenset[str] = frozenset({"body_fat_pct", "body_weight"})
 
 # The nine body readings this server reports. The registry is read at call time,
 # so a code that upstream retires drops out instead of reading as empty.
@@ -269,17 +273,44 @@ class OmronSource:
         the upstream cut the window short.
         """
         window, clamped = self._window(start_date, end_date)
+        params = {
+            **window,
+            "metric": "blood_pressure",
+            "level": "panel",
+            "include": "components",
+        }
+        key = self._key("panels", params)
+        cached = self.cache.read_json(self.cache_namespace, key)
+        if cached is not None and isinstance(cached.get("payload"), dict):
+            stored = cached["payload"]
+            panels, more = stored.get("panels"), stored.get("truncated")
+            if isinstance(panels, list) and isinstance(more, bool):
+                return (
+                    [panel for panel in panels if isinstance(panel, dict)],
+                    more,
+                    self._clamp(clamped, window),
+                )
         panels, truncated = await self._client.pages(
             "measurements",
-            {
-                **window,
-                "metric": "blood_pressure",
-                "level": "panel",
-                "include": "components",
-            },
+            params,
             page_size=MAX_PAGE_SIZE,
         )
-        return panels, truncated, ({"until": window["until"]} if clamped else None)
+        if panels:
+            self.cache.write_json(
+                self.cache_namespace,
+                key,
+                {
+                    "fetched_at": time.time(),
+                    "contract_version": self._client.contract_version,
+                    "payload": {"panels": panels, "truncated": truncated},
+                },
+            )
+        return panels, truncated, self._clamp(clamped, window)
+
+    @staticmethod
+    def _clamp(clamped: bool, window: Mapping[str, str]) -> dict[str, Any] | None:
+        """The clamp note a windowed read reports, or None when nothing was cut."""
+        return {"until": window["until"]} if clamped else None
 
     async def get_blood_pressure(self, start_date: DateStr, end_date: DateStr) -> dict[str, Any]:
         """Blood-pressure readings in a window: averages, range, AHA bands, morning vs evening."""
@@ -320,25 +351,9 @@ class OmronSource:
             return self._error(exc)
         codes = BODY_METRICS & set(registry)
         readings = [row for row in rows if str(row.get("metric") or "") in codes]
-        if not truncated and "body_weight" in codes:
-            weight_rows = [row for row in readings if str(row.get("metric") or "") == "body_weight"]
-            weight_points = A.day_points(weight_rows, self.tz)
-            weight_key = self._key(
-                "measurements", {**window, "metric": "body_weight", "level": "panel"}
-            )
-            if weight_points:
-                self.cache.write_json(
-                    self.cache_namespace,
-                    weight_key,
-                    {
-                        "fetched_at": time.time(),
-                        "contract_version": self._client.contract_version,
-                        "payload": {
-                            "rows": [[day, value] for day, value in weight_points],
-                            "truncated": False,
-                        },
-                    },
-                )
+        if not truncated:
+            for code in RESOLVED_METRICS & codes:
+                self._warm_metric(code, readings, window)
         out = A.body_composition(
             readings,
             {code: registry[code]["unit"] for code in codes},
@@ -356,6 +371,27 @@ class OmronSource:
         out["fetch_truncated"] = truncated
         out["contract_version"] = self._client.contract_version
         return out
+
+    def _warm_metric(
+        self, code: str, readings: list[dict[str, Any]], window: Mapping[str, str]
+    ) -> None:
+        """Cache one metric's daily points from a panel fetch already in hand.
+
+        The composites resolve body weight and body fat through `metric_points`, so
+        without this the panel read is followed by the same rows again, per metric.
+        """
+        points = A.day_points([row for row in readings if str(row.get("metric")) == code], self.tz)
+        if not points:
+            return
+        self.cache.write_json(
+            self.cache_namespace,
+            self._key("measurements", {**window, "metric": code, "level": "panel"}),
+            {
+                "fetched_at": time.time(),
+                "contract_version": self._client.contract_version,
+                "payload": {"rows": [[day, value] for day, value in points], "truncated": False},
+            },
+        )
 
     def tools(self) -> list[Any]:
         return [self.get_blood_pressure, self.get_body_composition]

@@ -89,6 +89,17 @@ def _day_end(value: str, zone: ZoneInfo) -> str:
     return datetime.combine(parse_date(value), time(23, 59, 59, 999999), tzinfo=zone).isoformat()
 
 
+def instant_or_day(value: str, tz: str | None = None) -> str:
+    """A stamp for a reader that parses instants: a bare date becomes its local noon.
+
+    Use this wherever a stored value can be either a date or an instant. Handing a bare
+    date to something that reads instants turns it into UTC midnight, which is the
+    previous local day anywhere west of UTC.
+    """
+    text = str(value).strip()
+    return local_noon(text, tz) if _STRICT_DATE.match(text) else text
+
+
 def local_noon(day: str, tz: str | None = None) -> str:
     """Local noon of a calendar date, as an instant.
 

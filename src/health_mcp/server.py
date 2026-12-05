@@ -33,6 +33,7 @@ from .sources.strong import StrongSource
 from .store import CACHE_TTL_MINUTES, CacheStore
 from .utils import (
     filter_range,
+    instant_or_day,
     local_day_str,
     local_noon,
     parse_date,
@@ -239,7 +240,12 @@ async def merged_series(
     """
     order = settings.priority_order(metric) if settings else priority.ORDER.get(metric, ())
     considered = [name for name in order if name in sources]
-    series, truncated, failed = await _metric_series(sources, metric, start_date, end_date)
+    series, capped, failed = await _metric_series(sources, metric, start_date, end_date)
+    series = {
+        name: [(day, value) for day, value in points if start_date <= str(day) <= end_date]
+        for name, points in series.items()
+    }
+    truncated = {name for name in capped if name in considered}
     resolved = priority.resolve(series, considered)
     resolved["order"] = list(order)
     resolved["rows_by_source"] = {
@@ -319,48 +325,51 @@ def weight_block(
     return out
 
 
-async def merged_body_fat(
+PANEL_METRICS: dict[str, str] = {"body_weight": "kg", "body_fat_pct": "%"}
+
+
+async def merged_panel_metric(
     sources: Mapping[str, Source],
+    metric: str,
     start_date: str,
     end_date: str,
     settings: Settings,
     *,
     include_series: bool,
     max_points: int,
-) -> tuple[dict[str, Any], dict[str, Any] | None, set[str]]:
-    """The body-fat metric from the resolver, shaped like the panel's own metric block.
+) -> tuple[dict[str, Any], dict[str, Any] | None, bool]:
+    """One body-panel metric from the resolver, shaped the way the panel shapes its own.
 
     The panel reports one block per metric, so the resolved series goes through the same
-    shaper rather than a second implementation here. That keeps a body-fat figure and the
-    source named beside it from disagreeing, which is how the weight answer went wrong.
+    shaper rather than a second implementation here. That gives a metric the panel's own
+    shape — one point included, which `weight_stats` refuses — and keeps the figure and the
+    source named beside it from disagreeing.
     """
-    resolved, truncated = await merged_series(
-        sources, "body_fat_pct", start_date, end_date, settings
-    )
+    resolved, truncated = await merged_series(sources, metric, start_date, end_date, settings)
     points = [(str(day), float(value)) for day, value, _source in resolved["points"]]
     if not points:
-        return resolved, None, truncated
+        return resolved, None, bool(truncated)
     rows = [
-        {"metric": "body_fat_pct", "value": value, "at": local_noon(day, settings.tz)}
+        {"metric": metric, "value": value, "at": local_noon(day, settings.tz)}
         for day, value in points
     ]
     shaped = A.body_composition(
         rows,
-        {"body_fat_pct": "%"},
+        {metric: PANEL_METRICS[metric]},
         settings.tz,
         include_series=include_series,
         max_points=max_points,
     )
-    block = (shaped.get("metrics") or {}).get("body_fat_pct")
+    block = (shaped.get("metrics") or {}).get(metric)
     if not isinstance(block, dict):
-        return resolved, None, truncated
+        return resolved, None, bool(truncated)
     block["sources_used"] = resolved["sources_used"]
     block["order"] = resolved["order"]
     block["rows_by_source"] = resolved["rows_by_source"]
     for key in ("failed_sources", "unavailable_sources"):
         if key in resolved:
             block[key] = resolved[key]
-    return resolved, block, truncated
+    return resolved, block, bool(truncated)
 
 
 async def merged_body_composition(
@@ -371,47 +380,53 @@ async def merged_body_composition(
     include_series: bool = False,
     max_points: int | None = None,
 ) -> dict[str, Any]:
-    """The panel's weight metric from the resolver, so it agrees with every other weight answer."""
+    """Replace the panel's weight and body-fat metrics with the resolved ones.
+
+    Both are replaced or removed, never left as the panel's own un-merged figures: the
+    panel is one source's read, and a metric the priority order answers elsewhere must not
+    survive beside it. Neither is skipped for having too few points, so a single-day
+    question still resolves both.
+    """
     period = answer.get("period") or {}
     metrics = answer.get("metrics")
     start_date, end_date = period.get("start"), period.get("end")
     if "error" in answer or not start_date or not end_date or not isinstance(metrics, dict):
         return answer
-    points, resolved, truncated = await merged_weight(sources, start_date, end_date, settings)
-    if not points:
-        if truncated:
-            answer["fetch_truncated"] = True
-        return answer
-    block = weight_block(
-        points,
-        resolved,
-        settings.tz,
-        start_date,
-        end_date,
-        include_series=include_series,
-        max_points=max_points or settings.default_max_points,
-    )
-    if "error" in block:
-        if truncated:
-            answer["fetch_truncated"] = True
-        return answer
-    block["unit"] = (metrics.get("body_weight") or {}).get("unit") or "kg"
-    answer["metrics"] = {**metrics, "body_weight": block}
-    fat_resolved, fat_block, fat_truncated = await merged_body_fat(
-        sources,
-        start_date,
-        end_date,
-        settings,
-        include_series=include_series,
-        max_points=max_points or settings.default_max_points,
-    )
-    if fat_block is not None:
-        answer["metrics"] = {**answer["metrics"], "body_fat_pct": fat_block}
-    used = list(dict.fromkeys([*resolved["sources_used"], *fat_resolved["sources_used"]]))
-    other_metrics = set(metrics) - {"body_weight"}
-    existing = list(answer.get("sources_used") or ())
-    answer["sources_used"] = list(dict.fromkeys([*existing, *used])) if other_metrics else used
-    if truncated or fat_truncated:
+    kept: dict[str, Any] = dict(metrics)
+    used: list[str] = []
+    truncated = False
+    for metric in PANEL_METRICS:
+        resolved, block, capped = await merged_panel_metric(
+            sources,
+            metric,
+            start_date,
+            end_date,
+            settings,
+            include_series=include_series,
+            max_points=max_points or settings.default_max_points,
+        )
+        truncated = truncated or capped
+        if block is None:
+            kept.pop(metric, None)
+            continue
+        kept[metric] = block
+        used = list(dict.fromkeys([*used, *resolved["sources_used"]]))
+    answer["metrics"] = kept
+    if not kept:
+        answer["note"] = (
+            "no body weight or body fat readings in this range from the sources the "
+            "priority order names"
+        )
+    else:
+        answer.pop("note", None)
+    if set(kept) - set(PANEL_METRICS):
+        existing = list(answer.get("sources_used") or ())
+        answer["sources_used"] = list(dict.fromkeys([*existing, *used]))
+    else:
+        answer["sources_used"] = used
+    if used:
+        answer["source"] = used[0] if len(used) == 1 else "merged"
+    if truncated:
         answer["fetch_truncated"] = True
     return answer
 
@@ -430,6 +445,13 @@ async def merged_weight_trend(
     except ValueError as exc:
         return {"error": str(exc)}
     points, resolved, truncated = await merged_weight(sources, start_date, end_date, settings)
+    if not points and resolved.get("failed_sources"):
+        return {
+            "error": "no weight source answered: " + ", ".join(sorted(resolved["failed_sources"])),
+            "order": resolved["order"],
+            "rows_by_source": resolved["rows_by_source"],
+            "failed_sources": resolved["failed_sources"],
+        }
     out = weight_block(
         points,
         resolved,
@@ -470,9 +492,10 @@ def _panel_pairs(panels: Sequence[Any], tz: str) -> list[tuple[str, dict[str, An
         stamp = str(panel.get("at") or panel.get("recorded_at") or panel.get("date") or "")
         if not stamp:
             continue
-        day = local_day_str(to_local_dates([stamp], tz).iloc[0])
+        instant = instant_or_day(stamp, tz)
+        day = local_day_str(to_local_dates([instant], tz).iloc[0])
         if day:
-            pairs.append((day, {**panel, "at": stamp}))
+            pairs.append((day, {**panel, "at": instant}))
     return pairs
 
 
@@ -513,14 +536,24 @@ async def merged_blood_pressure(
         try:
             call: Any = reader(start_date, end_date)
             fetched, capped, note = await call
-            panels[name] = _panel_pairs(fetched, settings.tz)
+            panels[name] = [
+                pair
+                for pair in _panel_pairs(fetched, settings.tz)
+                if start_date <= pair[0] <= end_date
+            ]
         except Exception as exc:
             failed[name] = str(exc) or type(exc).__name__
             continue
-        if capped:
+        if capped and name in considered:
             truncated.add(name)
         if note is not None:
             clamped[name] = note
+    if not panels and failed:
+        return {
+            "error": "no blood-pressure source answered: " + ", ".join(sorted(failed)),
+            "order": list(order),
+            "failed_sources": failed,
+        }
     owner = priority.resolve_days(
         {name: [day for day, _panel in pairs if day] for name, pairs in panels.items()},
         considered,
@@ -1535,8 +1568,9 @@ def _selection(tool: Any, settings: Settings) -> Any:
         answer = await tool(*args, **kwargs)
         if not disabled:
             return answer
-        filtered = priority.apply_disabled(answer, disabled)
-        lost = priority.suppressed(answer, disabled)
+        dropped: set[str] = set()
+        filtered = priority.apply_disabled(answer, disabled, dropped=dropped)
+        lost = priority.suppressed_codes(dropped, disabled)
         if isinstance(filtered, Mapping) and lost:
             return {**filtered, "suppressed_categories": lost}
         return filtered

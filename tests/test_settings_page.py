@@ -1399,6 +1399,54 @@ def test_a_switched_off_source_is_no_rank_on_the_page(tmp_path, monkeypatch):
     assert 'value="records"' not in page.split('id="priority-h"', 1)[1]
 
 
+def test_a_stored_source_that_cannot_fill_a_metric_is_offered_no_rank_and_a_save_prunes_it(
+    tmp_path, monkeypatch
+):
+    """An order saved before `openwearables` lost body_fat_pct must not trap the owner.
+
+    The stale name is no rank, so the save needs none for it and the rebuilt map drops it.
+    """
+    store(tmp_path, {"priority": {"body_fat_pct": ["omron", "openwearables"]}})
+    app, _ = build(tmp_path, monkeypatch)
+
+    page = request(app, "GET", SETTINGS_PATH, headers=session_headers()).text
+
+    block = page.split('name="priority.body_fat_pct.1"', 1)[1].split("</select>", 1)[0]
+    assert 'value="omron"' in block
+    assert 'value="records"' in block
+    assert 'value="openwearables"' not in block
+    assert 'name="priority.body_fat_pct.3"' not in page
+
+    post, _ = post_and_follow(app, SETTINGS_PATH, categories_form())
+
+    assert post.status_code == 303
+    assert saved(tmp_path)["priority"]["body_fat_pct"] == ["omron", "records"]
+
+
+def test_a_custom_order_among_offered_sources_survives_a_save(tmp_path, monkeypatch):
+    """Ranking only the sources that can fill a metric leaves the owner's order alone."""
+    app, _ = build(tmp_path, monkeypatch)
+
+    post, _ = post_and_follow(
+        app,
+        SETTINGS_PATH,
+        categories_form(
+            **{
+                "priority.body_fat_pct.1": "records",
+                "priority.body_fat_pct.2": "omron",
+                "priority.body_weight.1": "records",
+                "priority.body_weight.2": "omron",
+                "priority.body_weight.3": "openwearables",
+            }
+        ),
+    )
+
+    assert post.status_code == 303
+    stored = read_settings()
+    assert stored.priority["body_fat_pct"] == ["records", "omron"]
+    assert stored.priority["body_weight"] == ["records", "omron", "openwearables"]
+
+
 def test_a_category_no_source_fills_reads_clear_and_keeps_the_state_the_row_holds(
     tmp_path, monkeypatch
 ):

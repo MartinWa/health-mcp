@@ -477,9 +477,12 @@ class RecordsSource:
     ) -> dict[str, Any]:
         """Lab analytes as recorded, with the report's own reference bounds.
 
-        A panel is never cut in half: whole panels are returned up to `limit`, and the
-        panels that did not fit are named in `panels_omitted` rather than reported as
-        analytes that were never measured.
+        `panel` is the category a row belongs to ("lipids", "metabolic"), not one draw,
+        so rows of every historical draw in the same category come back together.
+        Whole groups are returned up to `limit`; a group larger than `limit` on its own
+        is cut to `limit` and named in `partial_panels`, and the groups that do not fit
+        at all are named in `panels_omitted` rather than reported as analytes that were
+        never measured.
         """
         cap = page_count(limit, self.settings.default_page_limit)
         try:

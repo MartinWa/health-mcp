@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import html
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from typing import Any
 
 from fastmcp import FastMCP
@@ -268,11 +268,15 @@ def _enabled(document: SettingsDocument) -> set[str]:
     }
 
 
-def _choices(code: str, defaults: Sequence[str], document: SettingsDocument) -> list[str]:
-    """The sources a metric can rank, best first: a switched-off source is not one of them."""
+def _choices(code: str, document: SettingsDocument) -> list[str]:
+    """The sources a metric can rank, best first: a switched-off source is not one of them.
+
+    `priority.ORDER` is the per-metric capability list, so a name the stored order holds
+    that is no longer in it cannot fill the metric: it gets no rank, and the next save
+    drops it.
+    """
     enabled = _enabled(document)
-    stored = document.priority.get(code) or ()
-    return [name for name in dict.fromkeys([*defaults, *stored]) if name in enabled]
+    return [name for name in priority.ORDER.get(code) or () if name in enabled]
 
 
 def sources_form(
@@ -361,10 +365,10 @@ def _priority(document: SettingsDocument) -> str:
         '<section class="group" aria-labelledby="priority-h">'
         '<h2 id="priority-h">Priority</h2>'
         '<p class="lede">The first source that has a value for a day wins it '
-        "(applied live to body_weight).</p>"
+        "(applied live to body_weight, body_fat_pct and blood_pressure).</p>"
     ]
-    for code, defaults in priority.ORDER.items():
-        choices = _choices(code, defaults, document)
+    for code in priority.ORDER:
+        choices = _choices(code, document)
         if not choices:
             continue
         stored = [name for name in document.priority.get(code) or () if name in choices]
@@ -583,8 +587,8 @@ def settings_from_form(form: Any, current: SettingsDocument) -> SettingsDocument
         "disabled": [code for code in priority.CODES if code not in form.getlist("category")]
     }
     chosen_order: dict[str, list[str]] = {}
-    for code, defaults in priority.ORDER.items():
-        choices = _choices(code, defaults, current)
+    for code in priority.ORDER:
+        choices = _choices(code, current)
         if not choices:
             continue
         chosen = [_text(form.get(f"priority.{code}.{rank}")) for rank in range(1, len(choices) + 1)]

@@ -391,3 +391,60 @@ def test_an_empty_fetch_is_not_cached_as_truth(tmp_path):
     assert first == ([], False)
     assert second[0] == [("2026-01-05", 80.0)]
     assert seen["calls"] == 2
+
+
+def test_the_body_panel_warms_both_metrics_the_resolver_asks_for(tmp_path):
+    """The panel read is the fetch: resolving weight and fat afterwards must not repeat it."""
+    calls: list = []
+    rows = [
+        {"metric": "body_weight", "at": "2026-01-05T08:00:00Z", "value": 80.0},
+        {"metric": "body_fat_pct", "at": "2026-01-05T08:00:00Z", "value": 18.0},
+    ]
+    source = omron_source(
+        tmp_path,
+        {
+            "metrics": [
+                {"code": "body_weight", "unit": "kg", "kind": "measurement"},
+                {"code": "body_fat_pct", "unit": "%", "kind": "measurement"},
+            ],
+            "measurements": rows,
+        },
+        calls=calls,
+    )
+
+    async def go():
+        try:
+            await source.get_body_composition("2026-01-05", "2026-01-06")
+            after_panel = len(calls)
+            weight = await source.metric_points("body_weight", "2026-01-05", "2026-01-06")
+            fat = await source.metric_points("body_fat_pct", "2026-01-05", "2026-01-06")
+            return after_panel, weight, fat
+        finally:
+            await source.close()
+
+    after_panel, weight, fat = run(go())
+    assert weight[0] == [("2026-01-05", 80.0)]
+    assert fat[0] == [("2026-01-05", 18.0)]
+    assert len(calls) == after_panel
+
+
+def test_blood_pressure_panels_are_cached_like_records_are(tmp_path):
+    calls: list = []
+    panels = [
+        {"at": "2026-01-05T08:00:00Z", "components": [{"metric": "systolic_bp", "value": 122.0}]}
+    ]
+    source = omron_source(tmp_path, {"measurements": panels}, calls=calls)
+
+    async def go():
+        try:
+            first = await source.blood_pressure_panels("2026-01-05", "2026-01-06")
+            after_first = len(calls)
+            second = await source.blood_pressure_panels("2026-01-05", "2026-01-06")
+            return first, after_first, second
+        finally:
+            await source.close()
+
+    first, after_first, second = run(go())
+    assert len(first[0]) == 1
+    assert second[0] == first[0]
+    assert len(calls) == after_first

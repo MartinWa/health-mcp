@@ -785,3 +785,24 @@ def test_timeseries_sends_an_instant_unchanged(tmp_path):
 
     run(go())
     assert seen["start"] == "2026-09-01T07:00:00Z"
+
+
+def test_the_weight_series_asks_for_a_local_day_not_a_utc_span(tmp_path):
+    seen: dict[str, str] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["start"] = request.url.params["start_time"]
+        seen["end"] = request.url.params["end_time"]
+        return httpx.Response(200, json=page([]))
+
+    source, client = make_source(tmp_path, handler)
+
+    async def go():
+        try:
+            return await source.metric_points("body_weight", "2026-09-01", "2026-09-01")
+        finally:
+            await client.aclose()
+
+    run(go())
+    assert seen["start"] == "2026-09-01T00:00:00+02:00"
+    assert seen["end"] == "2026-09-01T23:59:59.999999+02:00"

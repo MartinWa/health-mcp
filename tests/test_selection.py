@@ -205,26 +205,30 @@ def test_the_body_panel_weight_metric_comes_from_the_resolver(tmp_path, monkeypa
 
     out = run(merged_body_composition({"openwearables": ow}, answer, settings))
 
-    assert out["metrics"]["body_weight"]["points"] == 2
-    assert out["metrics"]["body_weight"]["start_kg"] == 81.0
-    assert out["metrics"]["body_weight"]["end_kg"] == 80.5
-    assert out["metrics"]["body_weight"]["sources_used"] == ["openwearables"]
-    assert out["metrics"]["body_weight"]["unit"] == "kg"
+    block = out["metrics"]["body_weight"]
+    assert block["n"] == 2
+    assert block["first"] == {"date": "2026-01-01", "value": 81.0}
+    assert block["last"] == {"date": "2026-01-02", "value": 80.5}
+    assert block["sources_used"] == ["openwearables"]
+    assert block["unit"] == "kg"
     assert out["metrics"]["bmi"] == {"n": 2}
     assert out["sources_used"] == ["omron", "openwearables"]
 
 
-def test_empty_merged_weight_leaves_the_panel_alone(tmp_path, monkeypatch):
+def test_an_unmerged_panel_metric_is_dropped_not_left_behind(tmp_path, monkeypatch):
+    """The panel is one source's read: its weight cannot stand in when the order says otherwise."""
     settings = disabled(tmp_path, monkeypatch, [])
     ow = FakeSource("openwearables", weight_points=[])
     answer = {
         "period": {"start": "2026-01-01", "end": "2026-01-02"},
-        "metrics": {"bmi": {"n": 2}},
+        "metrics": {"body_weight": {"unit": "kg", "n": 9}, "bmi": {"n": 2}},
         "sources_used": ["omron"],
+        "source": "omron",
     }
 
     out = run(merged_body_composition({"openwearables": ow}, answer, settings))
 
+    assert "body_weight" not in out["metrics"]
     assert out["metrics"] == {"bmi": {"n": 2}}
     assert out["sources_used"] == ["omron"]
 
@@ -248,7 +252,8 @@ def test_merged_body_composition_propagates_weight_truncation(tmp_path, monkeypa
     assert out["fetch_truncated"] is True
 
 
-def test_one_merged_reading_leaves_the_panel_own_weight_stats_alone(tmp_path, monkeypatch):
+def test_one_merged_reading_still_replaces_the_panel_own_weight_block(tmp_path, monkeypatch):
+    """A single day is a real question: weight_stats refuses it, the panel shaper does not."""
     settings = disabled(tmp_path, monkeypatch, [])
     ow = FakeSource("openwearables", weight_points=[("2026-01-01", 81.0)])
     answer = {
@@ -258,7 +263,11 @@ def test_one_merged_reading_leaves_the_panel_own_weight_stats_alone(tmp_path, mo
 
     out = run(merged_body_composition({"openwearables": ow}, answer, settings))
 
-    assert out["metrics"]["body_weight"] == {"unit": "kg", "n": 1}
+    block = out["metrics"]["body_weight"]
+    assert block["n"] == 1
+    assert block["first"] == {"date": "2026-01-01", "value": 81.0}
+    assert block["sources_used"] == ["openwearables"]
+    assert out["source"] == "openwearables"
 
 
 @pytest.mark.parametrize(
