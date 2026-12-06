@@ -1,0 +1,245 @@
+# API
+
+This is an MCP server, not a REST API. There is no endpoint per resource and no
+generated schema: the surface is a tool catalogue, and an MCP client discovers it
+with `tools/list` against `/mcp` (or reads it over stdio). The registered tool list,
+not any table in these pages, is authoritative — it depends on which sources are
+configured and which collections writes allow — and this command prints it:
+
+```sh
+uv run python -m health_mcp.tools --names --all-sources   # the full surface of this build
+uv run python -m health_mcp.tools --names --agent health-coach   # one exposure set
+```
+
+This page covers what a tool list cannot express: authentication, which tool exists
+for what, the conventions every answer follows, the profile contract, the one write
+path and the cache.
+
+## Authentication
+
+`/mcp` takes the `Authorization: Bearer` header only; there is no session or query
+parameter path in. A token is verified in two places, in order:
+
+1. **Environment digests** — `MCP_BEARER_TOKENS` as `name:sha256hex` pairs (one entry
+   per consumer, no name or digest repeated), or a single `MCP_BEARER_TOKEN` hashed to
+   the name `default`. These install without a database and keep an installation with
+   no account working.
+2. **The Token table** — a per-user token issued on `/tokens`, stored as its SHA-256
+   digest and an 8-character prefix; see [usage](usage.md#tokens). The client id the
+   server records is the configured consumer name, or `username:token-name` for an
+   issued token.
+
+A missing, malformed, unknown, revoked or expired token is refused before any tool
+runs. An HTTP-mode boot fails outright when it holds no digest and no active account
+exists: the server does not start open.
+
+`/healthz` answers without a token (`{"status": "ok", "version": ..., "today": ...}`);
+so do `/static/app.css`, the login and logout views and the admin's static files.
+Everything else under the Django pages needs a signed-in session, and `/mcp` never
+accepts one. `MCP_PATH` defaults to `/mcp` and may not shadow the pages
+(`/healthz`, `/static`, `/accounts`, `/settings`, `/sources`, `/tokens`, `/admin`).
+
+## Exposure sets
+
+Every tool is labelled for one or both of two exposure sets, `health` and
+`health-coach`. The labels are for the client side: they say which subset a given
+client persona should be given and auto-approve, and the command above prints exactly
+that list. The server registers every tool of every configured source; narrowing a
+client to its set is done in the client's tool selection, not by a server-side filter.
+
+Both sets share the general composites and the per-day reads. The health-coach set adds
+the coaching composites — adherence, goal progress, readiness, workload, medicine
+impact — the deeper Open Wearables reads, medicine logs and labs, and the write tool.
+It is not a superset: `get_exercise_detail`, `get_lifting_records`, `get_lifting_sets`
+and `get_yearly_progress` are `health` only.
+
+## Tool catalogue
+
+Composites, always registered and answering `missing` for whatever is not configured:
+
+| Tool | Set | Purpose |
+| --- | --- | --- |
+| `get_overview` | both | One window: weight, sleep, activity, recovery, workouts, lifting; `missing` names absent sources |
+| `get_daily_checkin` | both | One day: sleep hours, workout minutes, recovery score, weight, lifting, `subjective` check-in answers; the newest check-in wins a day that holds two |
+| `get_sleep_training_correlation` | both | Lifting volume vs sleep, `lag_days` 0-7, default 1 |
+| `get_profile` | both | Authored context from health-info; [the profile contract](#the-profile-contract) |
+| `get_medication_adherence` | health-coach | Expected, taken, skipped, unlogged, coverage — as health-info computes it |
+| `get_goal_progress` | health-coach | Progress toward a weight or workouts goal, or an explicit `target` override |
+| `get_readiness` | health-coach | Per day: recovery, sleep, prior-day lifting volume, subjective 1-5 answers |
+| `get_workload` | health-coach | Weekly lifting volume against its 4-week baseline (ACWR) |
+| `get_medicine_impact` | health-coach | Dose days vs other days for sleep efficiency, recovery and resting HR |
+| `get_status` | both | Today, timezone, version, tool count, per-source status, `skipped`, disabled categories and blocks, cache info, context gaps |
+| `get_data_quality` | both | Per source: cache entries, newest entry age against the TTL, and why a skipped source is skipped |
+| `refresh_cache` | both | Clear one source's cache namespace (`"all"` clears everything); the one destructive tool |
+
+Open Wearables tools (`openwearables` source):
+
+| Tool | Set | Purpose |
+| --- | --- | --- |
+| `get_weight_trend` | both | Weight over the merged daily series, with resolver provenance |
+| `get_sleep_summary`, `get_activity_summary`, `get_recovery_summary` | both | Per-metric summaries over a window |
+| `get_workouts` | both | Workouts in a window |
+| `get_health_scores` | both | Upstream health scores |
+| `get_timeseries` | both | Raw series by type; a request for only switched-off types answers an empty `by_type` |
+| `get_body` | health-coach | One undated body snapshot |
+| `get_data_sources` | health-coach | Which sources the upstream sees |
+| `get_sleep_sessions` | health-coach | Individual sleep sessions |
+| `get_consistency` | health-coach | Logging consistency |
+
+strong-data tools (`strong` source):
+
+| Tool | Set | Purpose |
+| --- | --- | --- |
+| `get_lifting_summary`, `get_lifting_trend`, `get_lifting_breakdown`, `get_lifting_sessions` | both | Volume, trend, grouping and session list |
+| `get_exercise_detail`, `get_lifting_records`, `get_lifting_sets`, `get_yearly_progress` | health | Per-exercise detail, records, raw sets and year-by-year progress |
+
+health-info tools (`records` source):
+
+| Tool | Set | Purpose |
+| --- | --- | --- |
+| `get_health_timeline`, `get_memory` | both | The event timeline, and the memory lookup (pinned first, `subject`/`contains`/`kind`/`pinned` filters, cap 25) |
+| `get_medicine_logs`, `get_labs` | health-coach | Dose logs and lab panels |
+
+omron-data tools (`omron` source):
+
+| Tool | Set | Purpose |
+| --- | --- | --- |
+| `get_blood_pressure` | both | Readings in a window, one source per day by the priority order |
+| `get_body_composition` | both | Per-metric body panel, with weight and body fat from the merged series |
+
+`get_weight_trend`, `get_body_composition` and `get_blood_pressure` are the per-day
+resolver's own tools: whatever their nominal source, their weight, body-fat and
+blood-pressure figures come from the configured priority order across sources.
+
+## Answer conventions
+
+Every tool answer is one JSON object.
+
+**Dates** are `YYYY-MM-DD`, local to the installation's `TZ` (default UTC): a
+"weight on 2025-03-04" question is answered against that calendar day where the
+installation runs, not against UTC.
+
+**Caps are reported, never silent.** A series kept short says so with `truncated`,
+`capped` names a block cut to a row count in `get_profile`, and `fetch_truncated` means
+upstream had more rows than were read. `truncated` and `capped` are this server's
+answer-size budget, `fetch_truncated` is a page ceiling upstream. In `get_memory` the
+pair appears as `truncated` (this read kept fewer rows than it matched) and
+`fetch_truncated` (upstream had more pages), because one is a filter and the other a
+ceiling.
+
+**Errors are `{"error": ..., "reason": ...}`, not exceptions.** A switched-off
+category, context block or goal metric answers:
+
+```json
+{
+  "error": "memory is intentionally not recorded: it is switched off on the settings page",
+  "reason": "disabled"
+}
+```
+
+A source that could not be read answers `reason: "unavailable"` with the error; a
+block health-info has never been filled with answers `reason: "unfilled"`, and a
+source that is not set up answers `reason: "unconfigured"` — see
+[usage](usage.md#settings). An answer that lost keys to switched-off categories
+carries `suppressed_categories`: the disabled category codes whose answer keys were
+dropped from this payload, so a missing field reads as a setting rather than a
+defect.
+
+**Resolver provenance.** `get_weight_trend`, and the `weight` block of `get_overview`,
+carry the full set:
+
+| Field | Meaning |
+| --- | --- |
+| `order` | The configured priority order for the metric |
+| `rows_by_source` | Row count each source actually returned, including one outside the order |
+| `sources_used` | The sources that won at least one day |
+| `seams` | Boundaries where both sides span 2 or more days: `date`, `from_source`, `to_source`, `step` |
+| `switches` | Count of single-day fallbacks — a missed sync, not a real change of device |
+| `failed_sources` | Sources in the order that raised, with the reason |
+| `unavailable_sources` | Sources in the order that do not hold the metric at all |
+
+The other merged answers carry a subset: `get_blood_pressure` has `order`,
+`rows_by_source` and `days_by_source`; each block of `get_body_composition` has
+`sources_used`, `order`, `rows_by_source`, `failed_sources` and `unavailable_sources`;
+`get_daily_checkin` has `weight_sources`. `seams` and `switches` are the weight series'
+own — do not branch on them for the per-day tools. `window_clamped` plus a `warning` (a
+source stopped its window at the upstream cap) appear where they apply. The distinction
+the table exists for: `unavailable_sources` is a mis-set setting, `failed_sources` is a
+source that broke, and an empty `sources_used` with neither is a real gap.
+
+**Range arguments are strict.** Dates must be `YYYY-MM-DD`; an invalid or reversed
+range is refused with `{"error": ...}` rather than clamped.
+
+## The profile contract
+
+`get_profile(include)` reads health-info's authored context. `include` is a list of
+blocks — `context`, `environment`, `memory`, `constraints` — defaulting to all four.
+`context` is always fetched even when omitted: it is the one `/summary` call, and the
+memory counts, the gap list and the person block come from it.
+
+Each block answers with a discriminator, so an omitted block, an empty one and a
+broken one never look alike:
+
+- `{"available": true, "state": "present", ...}` — the block was read and holds rows.
+- `{"available": true, "state": "none", ...}` — the block was read and holds none.
+- `{"available": false, "reason": "unfilled"}` — the owner never recorded it.
+- `{"available": false, "reason": "disabled"}` — switched off on `/settings`, or
+  health-info switched off on `/sources`; no request is made.
+- `{"available": false, "reason": "unconfigured"}` — health-info is not set up on
+  `/sources`.
+- `{"available": false, "reason": "unavailable", "error": ...}` — the read failed.
+
+A row-bearing block (an allergy, injury, condition, memory head) replaces its
+`/summary` copy rather than sitting beside it, so a row is never reported twice at
+two cache ages. `included` lists the blocks that answered. The constraint blocks and
+the memory block are capped at a row count — 7 per block, 6 for memory — and `capped`
+names a block that was cut. Every free-text string is cut at 400 characters, so one
+long note cannot become the whole answer. The whole composite runs under one
+25-second deadline — `unavailable` with an error naming the deadline means it ran
+out, and the reason is an upstream that is slow, not missing.
+
+The environment block serves `gym_access`, `equipment`, `work_pattern`, `work_load`,
+`cooks_for`, `cooking_facilities` and `notes`. The substance and region fields of the
+upstream page are deliberately never read.
+
+## The write tool
+
+`health_info_create(fields, collection)` is the one write tool and the only path that
+changes stored data. It is registered only when `writes.collections` is non-empty and
+health-info is configured, and it is exposed to health-coach only. It POSTs one row
+into one health-info collection; it never updates and never deletes.
+
+- `collection` must be on the allow list from
+  [usage](usage.md#writes) (`goals`, `programs`, `events`, `conditions`, `injuries`,
+  `doses`, `measurements`, `symptoms`, `checkins`, `notes`, `appointments`,
+  `memory`); a refusal names the settings page. An unknown name is refused with the
+  allowed list.
+- `pinned` in a `memory` row is refused: pinning is the owner's own gesture.
+- A `measurements` row is validated locally against health-info's metric registry
+  before anything is sent: an unknown code, or a shape (`log` vs `panel`) the
+  registry does not allow for that code, is refused here, naming the field. An
+  upstream `422` names the field too.
+- A successful write answers `collection`, `location`, `created` and upstream
+  `warnings`, and invalidates the affected cache.
+- A row carrying `corrects_id` names an existing row for health-info to supersede.
+  This is the only way data already stored is ever replaced, and it is still a POST —
+  the correcting row is appended, the supersession is upstream's
+  ([API in brief](../README.md#api)).
+- Tool annotations say what a client may assume: `health_info_create` is
+  `read_only: false` and non-destructive; `refresh_cache` is `read_only: false`,
+  `destructive: true`, idempotent; every other tool is `read_only: true` and
+  idempotent.
+
+## Caching
+
+Every source's responses are cached for `CACHE_TTL_MINUTES` = 5 minutes, fixed —
+not a setting. Namespaces are per source, under the data directory's `cache/`; a
+cache key embeds the query window, so one fresh entry says nothing about another
+range. A frame source does not cache an empty result; health-info stores a page as
+fetched, an empty one included, unless the read hit the page ceiling.
+
+`get_data_quality` reports, per source, the entry count and the newest entry's age
+against that TTL; `refresh_cache(source)` clears a namespace and the next query
+re-fetches. A sweep on write keeps 30 days of entries and at most 500 files per
+namespace, oldest beyond the cap dropped. One process owns one cache: never point
+two servers at one data directory.

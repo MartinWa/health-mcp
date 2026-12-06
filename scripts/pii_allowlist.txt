@@ -27,6 +27,8 @@ test_pii_audit\.py:.*10\.0\.0\.5|synthetic fixture: this file exists to prove th
 test_pii_audit\.py:.*172\.16\.4\.9|synthetic fixture: this file exists to prove the audit rejects this value
 test_pii_audit\.py:.*100\.101\.102\.103|synthetic fixture: this file exists to prove the audit rejects this value
 README\.md:.*MCP_BEARER_TOKENS="pi:|documented shell idiom that hashes a locally generated token; the value is a command, never a credential
+development\.md:.*HEALTH_MCP_SECRET_KEY=.{0,2}\(uv run python|documented shell idiom that generates a local key; the value is a command, never a credential
+deployment\.md:.*http://health-mcp|example container-network upstream name for the reverse-proxy pattern; the project's own name, not a real host
 test_pii_audit\.py:.*C:/Users/someone|synthetic absolute path in the worktree .git fixture: this file exists to prove the audit rejects one
 test_pii_audit\.py:.*"token": "9f2c1d7e4b8a6c3f"|synthetic JSON body fixture: this file exists to prove the audit rejects one
 test_pii_audit\.py:.*hunter2hunter2|synthetic weak-password fixture: this file exists to prove the audit rejects one

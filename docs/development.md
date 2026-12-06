@@ -1,0 +1,193 @@
+# Development
+
+Local setup, the checks a change has to pass, and how the pieces fit. The project is a
+FastMCP server factory (`server.py`) over a Django app (`web/`) that owns accounts,
+tokens and the settings pages, four source modules under `sources/`, and a test suite
+that builds every payload synthetically. Python is `>= 3.11` (`requires-python` in
+[pyproject.toml](../pyproject.toml); the runtime image is 3.13).
+
+## Setup
+
+```sh
+uv sync
+export HEALTH_MCP_SECRET_KEY="$(uv run python -c 'import secrets; print(secrets.token_urlsafe(48))')"
+export HEALTH_MCP_ENCRYPTION_KEYS="$(uv run python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')"
+uv run python -m health_mcp.server        # stdio
+MCP_TRANSPORT=http uv run python -m health_mcp.server   # HTTP on 0.0.0.0:8000; set MCP_HOST=127.0.0.1 for loopback
+```
+
+Both keys are needed in either transport, and for every `manage.py` command that touches
+the database: there is one boot path — `prepare()`, `migrate`, `load_settings()` — and
+`web/settings.py` refuses to import without them, before any command runs. stdio has no
+page, so a source is entered in one HTTP-mode run against the same database; both
+transports then read the same rows. Keep the keys out of `.env`: the suite's
+"refuses to start without one" test fails on the host if one is there.
+
+For accounts, in HTTP mode:
+
+```sh
+uv run python manage.py migrate          # the server also migrates at boot
+uv run python manage.py createsuperuser  # the first account, and an administrator
+```
+
+The test suite needs none of this: `src/health_mcp/web/test_settings.py` supplies its
+own fixed keys, an in-memory database and a switched-off lockout, and `tests/conftest.py`
+keeps the data directory and the legacy settings path inside each test's temp directory.
+`uv run pytest -q` never touches a real database.
+
+## Commands
+
+Run from the repository root. `bash scripts/check.sh` and `make check` are the same
+five steps; the script works without `make`.
+
+| Command | What it checks |
+| --- | --- |
+| `make lint` / `uv run ruff check .` | Lint, rule set in `pyproject.toml` |
+| `make format` / `uv run ruff format .` | Reformat, 100 columns |
+| `make format-check` / `uv run ruff format --check .` | Formatting only |
+| `make type` / `uv run pyright` | Type check, `standard` mode over `src/` |
+| `make test` / `uv run pytest -q` | The whole suite |
+| `make audit` / `bash scripts/pii_audit.sh` | The PII / secret audit |
+| `bash scripts/check.sh` | All five, in order |
+
+### The PII audit
+
+The repository is public, so `scripts/pii_audit.sh` scans every file in the tree with
+ripgrep and fails on any hit it cannot justify. It looks for two classes: personal data
+(absolute user paths, NAS volume paths, private
+IP ranges, `.local`/`.lan`/`.internal` hostnames, private key blocks, e-mail addresses)
+and secret values (assignments to names containing `api_key`, `token`, `secret` or
+`password`, and bare bearer tokens). Every URL in the tree is checked against an
+allowlist of public hosts, so a private deployment hostname cannot be added by habit; a
+new host needs a deliberate line in `scripts/pii_allowlist.txt`, formatted
+`<regex>|<reason>`. Host-specific terms — the owner's namespace, hostnames, personal
+names — are read from `scripts/pii_terms.local`, which is gitignored, so the public
+script never names them and CI runs the generic checks alone. The audit also fails when
+one of its excluded paths (`.env`, `data/`, `planning/`) has been force-added to git,
+because those are exactly the files the scan must stay quiet about.
+
+## Layout
+
+| Path | Contents |
+| --- | --- |
+| `src/health_mcp/server.py` | FastMCP server factory, composite tools, tool selection, the source reload behind a `/sources` save |
+| `src/health_mcp/asgi.py` | The ASGI entrypoint: Django serves the pages, FastMCP serves `MCP_PATH`, one `Gateway` dispatches between them |
+| `src/health_mcp/web/` | The Django app: `settings.py`, `urls.py`, `views.py`, `models.py` (the `Token`, `SourceConfig` and `SettingsRow` tables and the last-administrator guard), `pages.py`, `templates/`, `migrations/` |
+| `src/health_mcp/mcp_auth.py` | The `/mcp` verifier: FastMCP's `TokenVerifier` over the `Token` table and the `MCP_BEARER_TOKENS` digests |
+| `src/health_mcp/runtime.py` | The running FastMCP instance the Django views reach |
+| `src/health_mcp/sources/` | One module per source, wired through the `MODULES` registry in `__init__.py` and the contract in `base.py` |
+| `src/health_mcp/client.py` | Open Wearables API client |
+| `src/health_mcp/strong_client.py` | `strong-data` API client |
+| `src/health_mcp/sibling.py` | Shared client for the sibling apps: envelope, paging, GET, and the one `post` that creates a row — no other verb |
+| `src/health_mcp/store.py` | Cache primitives: paths, one fixed five-minute freshness window, the bounded sweep |
+| `src/health_mcp/analysis.py` | Pure shaping and statistics, no I/O |
+| `src/health_mcp/utils.py` | Date validation, filtering, caps |
+| `src/health_mcp/config.py` | The one settings loader: the settings document in `SettingsRow`, its save, the env/`_FILE`/document precedence, the legacy import |
+| `src/health_mcp/priority.py` | The metric vocabulary, the per-day source resolver, the disabled-category filter; pure |
+| `src/health_mcp/tools.py` | Tool-name generator for docs and agent config |
+| `src/health_mcp/ui.py`, `log.py` | The stylesheet served at `/static/app.css`; JSON log configuration |
+| `manage.py` | Django's commands: `migrate`, `createsuperuser`, the rest |
+| `tools/` | Container, image-audit and release checks used by CI and releases |
+| `scripts/` | `check.sh` and the PII audit |
+| `tests/` | Unit tests with synthetic payloads |
+| `docs/` | This documentation |
+
+## Tests
+
+The suite runs under pytest-django with
+`DJANGO_SETTINGS_MODULE = health_mcp.web.test_settings`: an in-memory SQLite database,
+fixed keys, the axes lockout off. Every payload is synthetic — a fixture derived from a
+real export, a real token or a real database file must never be committed, and the PII
+audit is the backstop. `tests/conftest.py` points `HEALTH_MCP_DATA_DIR` and
+`HEALTH_MCP_SETTINGS` at each test's temp directory, so a test cannot read or delete the
+repository's own data.
+
+The `live` marker (`tests/test_live.py`) runs contract checks against a live
+strong-data API and is skipped unless `HEALTH_MCP_LIVE=1` is set along with credentials;
+CI never runs it.
+
+`tests/test_sources_readonly.py` is the guard worth knowing before you touch a client:
+it scans every module under `src/health_mcp/` for write verbs and fails the build if a
+read becomes a write. Only `sibling.py` and `sources/records.py` may name `post`, and
+nothing anywhere may name `PUT`, `PATCH`, `DELETE`, `urlopen` or a raw socket.
+
+## Sources architecture
+
+One module per upstream under `src/health_mcp/sources/` — `openwearables`, `strong`,
+`records` (health-info), `omron`. A module owns its client, its cache namespace and its
+tools, and implements the contract in `base.py`: a `NAME` (also the cache namespace), a
+`SERIES` set of the metric codes it can answer as a per-day series, and `tools()`,
+`refresh()`, `status()` and `close()`.
+
+`sources/__init__.py` holds the `MODULES` registry: one `SourceSpec` per module naming
+its exposure sets, how to tell it is configured, how to build it and why it was skipped.
+The server asks the registry which sources to build, and `get_status.skipped` reports
+the rest with the spec's own reason. A new source is a module plus three registrations:
+its `SourceSpec` in `MODULES`, its fields and `SOURCE_FIELDS` line in `config.py`, and —
+when it overlaps a metric another source answers — an order in `priority.ORDER`.
+
+Reads are GET everywhere, and that is a property of this repository rather than of the
+upstream APIs: `sibling.py` exposes `get` and `post` and nothing else, and
+`tests/test_sources_readonly.py` fails if that changes. The one write call site is
+`create_record` in `sources/records.py`, reached only from `health_info_create`: it
+posts one row into a collection the settings document enables. A `measurements` row is
+validated locally against health-info's own metric registry before anything is sent, and
+the upstream 422 names the field. A memory row carrying `corrects_id` makes health-info
+itself supersede the row it names; this code still posts one row and never patches one.
+Nothing updates or deletes.
+
+## Settings precedence
+
+A plain setting takes the first of its environment variable, the same name in the
+gitignored `.env`, then a `<NAME>_FILE` companion; a blank value counts as unset. The
+switches — categories, priority, writes and context — come from the settings document
+stored in the `SettingsRow` database row, which no environment variable reaches. Source
+fields are the one exception: the environment does not
+reach them at all, so a source's url and ids come from the document, its token from the
+encrypted `SourceConfig` row, and `/sources` is the only place either is entered.
+
+The document is validated by the pydantic `SettingsDocument` in `config.py` and written
+only by `/sources`, `/settings` and the admin. A `settings.json` left by an older
+version (`data/settings.json`, or the path in `HEALTH_MCP_SETTINGS`) is imported into
+the row on the first read while no row exists, then deleted; a malformed file, or one
+that does not read back equal, is left in place with an error, and a token in it is
+dropped — tokens are not imported and are entered again on `/sources`. A retired
+`cache_ttl_hours` key in a stored document is dropped on read with one warning.
+
+## Definition of done
+
+From [AGENTS.md](../AGENTS.md): `bash scripts/check.sh` passes; the PII audit reports no
+private host, identifier, secret or personal data; the affected tool still returns
+`{"error": ...}` instead of a traceback when a source is unavailable; and HTTP mode
+still refuses to start without `HEALTH_MCP_SECRET_KEY`. Beyond the checks,
+`README.md` and `docs/` are expected to describe the behaviour that is actually there.
+[CONTRIBUTING.md](../CONTRIBUTING.md) covers the paperwork, including the contributor
+agreement.
+
+## Development container
+
+`compose.development.yaml` runs the server from the working copy in HTTP mode, with the
+dev dependencies and the `check.sh` tooling baked into the `development` image stage:
+
+```sh
+docker compose -f compose.development.yaml up --build      # then http://127.0.0.1:8040/settings
+docker compose -f compose.development.yaml exec app bash   # then the commands above
+```
+
+It publishes `127.0.0.1:${HEALTH_MCP_DEV_PORT:-8040}:8000` only and bind-mounts the
+working copy at `/app`, so an edit needs a restart, not a rebuild. The container reads
+the gitignored `.env` from the working copy for the server's own settings and `TZ`;
+three values go in `.env.dev` instead, which compose passes as the environment —
+`HEALTH_MCP_SECRET_KEY`, `HEALTH_MCP_ENCRYPTION_KEYS` and `MCP_BEARER_TOKEN`, without
+the first two of which HTTP mode refuses to start. The virtualenv lives at `/opt/venv`,
+outside the bind mount, so the mounted `src/` is the editable install and `data/` stays
+on the host. Rebuild after a dependency change so the baked venv is refreshed.
+
+## Releasing
+
+Releasing is tag-driven and documented in [CONTRIBUTING.md](../CONTRIBUTING.md#releases):
+a bare `X.Y.Z` tag on a tested `main` commit starts
+[`.github/workflows/release.yml`](../.github/workflows/release.yml), which builds both
+platforms, verifies them, publishes to GHCR and creates the GitHub Release. The tag is
+the version the service reports; `pyproject.toml`'s `project.version` feeds package
+metadata only.
