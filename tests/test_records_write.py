@@ -439,6 +439,102 @@ def test_a_collection_the_document_does_not_list_is_refused(tmp_path, monkeypatc
     assert out["allowed"] == ["measurements"]
 
 
+def test_memory_is_the_default_collection(tmp_path, monkeypatch):
+    """The one write tool writes a conclusion unless it is told which collection to fill."""
+    settings = writing_settings(tmp_path, monkeypatch)
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.path)
+        return httpx.Response(201, json=ROW, headers={"location": "x"})
+
+    source = records_source(
+        tmp_path,
+        {"metrics": REGISTRY, "memory": handler},
+        settings=make_settings(tmp_path),
+    )
+    tool = health_info_create_tool({"records": source}, settings)
+
+    out = run(tool({"subject": "synthetic", "statement": "a conclusion"}))
+
+    assert out["collection"] == "memory"
+    assert seen == ["/api/v1/memory"]
+
+
+def test_pinned_is_the_owners_gesture_and_is_refused(tmp_path, monkeypatch):
+    settings = writing_settings(tmp_path, monkeypatch)
+    sent: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request.url.path)
+        return httpx.Response(201, json=ROW, headers={"location": "x"})
+
+    source = records_source(
+        tmp_path, {"metrics": REGISTRY, "memory": handler}, settings=make_settings(tmp_path)
+    )
+    tool = health_info_create_tool({"records": source}, settings)
+
+    out = run(tool({"statement": "synthetic", "pinned": True}))
+
+    assert "pinned" in out["error"]
+    assert sent == []
+
+
+def test_a_correction_forwards_corrects_id_and_lets_upstream_set_the_kind(tmp_path, monkeypatch):
+    """`kind: correction` is health-info's decision, so the tool forwards the target only."""
+    settings = writing_settings(tmp_path, monkeypatch)
+    written: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        import json
+
+        written.append(json.loads(request.content))
+        return httpx.Response(201, json=ROW, headers={"location": "x"})
+
+    source = records_source(
+        tmp_path,
+        {"metrics": REGISTRY, "memory": handler},
+        settings=make_settings(tmp_path),
+    )
+    tool = health_info_create_tool({"records": source}, settings)
+
+    out = run(tool({"statement": "corrected", "corrects_id": 2}))
+
+    assert written == [{"statement": "corrected", "corrects_id": 2}]
+    assert "kind" not in written[0]
+    assert out["collection"] == "memory"
+
+
+def test_a_locked_target_is_an_error_and_not_a_worked_around_row(tmp_path, monkeypatch):
+    settings = writing_settings(tmp_path, monkeypatch)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            422,
+            json={
+                "contract_version": "1.0",
+                "error": {
+                    "code": "locked",
+                    "message": "the corrected row is locked",
+                    "details": ["corrects_id"],
+                },
+            },
+        )
+
+    source = records_source(
+        tmp_path,
+        {"metrics": REGISTRY, "memory": handler},
+        settings=make_settings(tmp_path),
+    )
+    tool = health_info_create_tool({"records": source}, settings)
+
+    out = run(tool({"statement": "synthetic", "corrects_id": 2}))
+
+    assert "locked" in out["error"]
+    # The 422 is reported, not worked around with a second, un-corrected row.
+    assert "location" not in out
+
+
 @pytest.mark.parametrize("collection", ["memory", "measurements"])
 def test_the_registered_tool_is_listed_when_writes_are_on(tmp_path, monkeypatch, collection):
     settings = writing_settings(tmp_path, monkeypatch)
@@ -446,3 +542,12 @@ def test_the_registered_tool_is_listed_when_writes_are_on(tmp_path, monkeypatch,
     tool = health_info_create_tool({"records": source}, settings)
     assert collection in settings.write_collections()
     assert tool.__name__ == "health_info_create"
+
+
+def test_the_docstring_no_longer_claims_a_prohibition_the_page_contradicts(tmp_path, monkeypatch):
+    settings = writing_settings(tmp_path, monkeypatch)
+    source = source_with(tmp_path, {"memory": {"item": {"id": 1}}})
+    tool = health_info_create_tool({"records": source}, settings)
+
+    assert tool.__doc__
+    assert "clinical intent is never authored" not in tool.__doc__

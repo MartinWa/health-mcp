@@ -26,7 +26,12 @@ def test_registry_names_and_exposure():
         merged |= set(spec.exposure)
     assert set(registry.exposure()) == merged
     exposure = registry.get("records").exposure
-    assert set(exposure) == {"get_medicine_logs", "get_labs", "get_health_timeline"}
+    assert set(exposure) == {
+        "get_medicine_logs",
+        "get_labs",
+        "get_health_timeline",
+        "get_memory",
+    }
     assert exposure["get_medicine_logs"] == frozenset({"health-coach"})
     with pytest.raises(ValueError, match="Unknown source"):
         registry.get("hevy")

@@ -192,16 +192,16 @@ def test_page_count_clamps_the_default_as_well_as_an_explicit_limit():
     assert page_count(None, 5000) == 500
 
 
-def test_paging_stops_when_the_total_deadline_is_gone():
+def test_paging_raises_when_the_deadline_is_gone_before_the_first_page():
+    """An unread collection is not an empty one: the caller must see the deadline, not zero."""
     calls = {"count": 0}
 
     def handler(_: httpx.Request) -> httpx.Response:
         calls["count"] += 1
         return httpx.Response(200, json=body(items=[{"id": 1}], has_more=True))
 
-    items, truncated = run(client(handler, deadline=0).pages("doses", {}, page_size=1))
-    assert items == []
-    assert truncated is True
+    with pytest.raises(SiblingUnavailable):
+        run(client(handler, deadline=0).pages("doses", {}, page_size=1))
     assert calls["count"] == 0
 
 

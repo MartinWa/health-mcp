@@ -655,3 +655,22 @@ def test_an_empty_panel_fetch_is_not_cached_as_truth(tmp_path):
     assert first[0] == []
     assert len(second[0]) == 1
     assert seen["calls"] == 2
+
+
+def test_a_read_cut_short_is_not_cached_for_the_next_caller(tmp_path):
+    """One composite's tight deadline must not become everyone's five-minute answer."""
+    seen = {"offset": []}
+
+    def endless(request):
+        seen["offset"].append(int(request.url.params.get("offset", 0)))
+        return {"items": [{"id": 1}], "count": 1000, "has_more": True}
+
+    source = records_source(tmp_path, {"allergies": endless})
+
+    first, truncated = run(source.allergies())
+    assert truncated is True
+    assert len(seen["offset"]) == 20
+
+    run(source.allergies())
+
+    assert len(seen["offset"]) == 40

@@ -350,7 +350,8 @@ def test_goal_progress_refuses_weight_when_the_metric_is_switched_off(tmp_path):
         compose_goal_progress(sources, "2026-11-01", "2026-11-30", "weight", settings=settings)
     )
 
-    assert set(out) == {"error"}
+    assert set(out) == {"error", "reason"}
+    assert out["reason"] == "disabled"
     assert "body_weight" in out["error"]
 
 

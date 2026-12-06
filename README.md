@@ -156,7 +156,7 @@ Two pages write that row in HTTP mode, each holding its own part of it:
   field only reports whether one is stored — `set`, `not set`, or `unreadable with this
   key` — and when one is stored a `Clear the stored token` box removes it on the next
   save. Every other field goes to the settings document.
-- `/settings` edits the other three blocks, and saving applies the change live.
+- `/settings` edits the other four blocks, and saving applies the change live.
   **Categories** is one box per category under body, activity and sleep, training, and
   records: unticking one refuses the tools whose whole answer it is and drops its keys
   from every other answer, so the agent stops asking. A category no running source fills
@@ -164,9 +164,13 @@ Two pages write that row in HTTP mode, each holding its own part of it:
   back ticked once its source does. **Priority** is one rank per source that can win a
   local day, best first: a switched-off source takes no rank, every rank is filled, and a
   save that leaves one blank, ranks a source twice or names a switched-off one is refused
-  with the reason at the top of the page. **Allowed writes** is one box per health-info
-  collection: a ticked box is one `health_info_create` may fill, and none ticked is writes
-  off.
+  with the reason at the top of the page. **Context** is one box per health-info block —
+  allergies, conditions, injuries, check-ins, environment, memory: unticking one makes the
+  block answer `available: false` with `reason: "disabled"` instead of reading anything, and
+  a block never ticked is served. A name ticked for writing here and unticked for reading
+  is refused, because the agent could then write what it cannot read back. **Allowed
+  writes** is one box per health-info collection: a ticked box is one `health_info_create`
+  may fill, and none ticked is writes off.
 
 Either page writes the whole row, carrying the other page's section over unchanged, and
 reloads the running server: the next tool call uses the new credentials and the tool list
@@ -182,7 +186,7 @@ believed and the cookie marked `Secure`. `*` buys no trust here. Writes are addi
 checked against `Origin` (or `Sec-Fetch-Site: same-origin`), and a cross-origin `POST` is
 `403`.
 
-The document holds three switches worth knowing:
+The document holds four switches worth knowing:
 
 - `categories.disabled` — the data categories this installation does not serve. The
   tools whose whole answer is one category refuse, the category's keys are dropped from
@@ -200,6 +204,12 @@ The document holds three switches worth knowing:
   off. Writing `measurements` needs health-info to serve `/api/v1/metrics`; a metric code
   it does not list, or one it does not accept as `log`, is refused here before anything is
   sent.
+- `context.disabled` — the health-info blocks `get_profile`, `get_daily_checkin`,
+  `get_readiness` and `get_memory` may read. A deny list, not an allow list, because a read
+  cannot lose data: a document with no `context` key serves every block. A block in it
+  answers `available: false` with `reason: "disabled"` and makes no request. One name in
+  both this list and `writes.collections` is refused, because the agent could then write
+  what it cannot read back.
 
 In stdio mode there is no page, but the same row is read: `prepare()`, `migrate` and
 `load_settings()` run before the transport is chosen. An unknown source, metric or
@@ -337,7 +347,7 @@ type** in Open Wearables — `sleep` there is a 400, so use `get_sleep_summary` 
 | --- | --- |
 | Open Wearables | `get_weight_trend`, `get_sleep_summary`, `get_activity_summary`, `get_recovery_summary`, `get_workouts`, `get_health_scores`, `get_timeseries`, `get_body`, `get_data_sources`, `get_sleep_sessions`, `get_consistency` |
 | `strong-data` | `get_lifting_summary`, `get_lifting_trend`, `get_lifting_breakdown`, `get_lifting_sessions`, `get_exercise_detail`, `get_lifting_records`, `get_lifting_sets`, `get_yearly_progress` |
-| `health-info` | `get_medicine_logs`, `get_labs`, `get_health_timeline` |
+| `health-info` | `get_medicine_logs`, `get_labs`, `get_health_timeline`, `get_memory` |
 | `omron-data` | `get_blood_pressure`, `get_body_composition` |
 | Composite | `get_overview`, `get_daily_checkin`, `get_sleep_training_correlation`, `get_profile`, `get_medication_adherence`, `get_goal_progress`, `get_readiness`, `get_workload`, `get_medicine_impact` |
 | Any source | `get_status`, `get_data_quality`, `refresh_cache` |
@@ -348,11 +358,21 @@ the context tools need `health-info`, the blood-pressure and body tools need `om
 and the composites use whichever of them are configured on `/sources`. `get_status` and
 `refresh_cache` are registered whenever the server starts.
 
-`get_profile` answers from `health-info`'s own `/summary`, so goals, programme,
-constraints and the list of what is *not* recorded yet all come from one call, and
-`get_medication_adherence` reports the numbers that service computes rather than
-re-deriving a second schedule grid. An empty window is reported with its source
-and period, never as a zero.
+`get_profile` always answers from `health-info`'s own `/summary`, so goals, programme,
+the constraint state and the list of what is *not* recorded yet come from that one call.
+`include` adds up to four blocks — `context`, `environment`, `constraints`, `memory` — and
+the three that are not `context` cost at most five further reads, each behind a switch on
+`/settings`: the environment page, the full allergy, injury and condition rows, and six
+memory rows. A block that is served replaces its `/summary` copy, so one allergy is never
+reported twice at two cache ages; `included` names the blocks that answered, so a block
+nobody asked for never looks like an empty one. Each block says `available: true` with
+`state: present` or `none`, or `available: false` with a `reason`: `unfilled` (never
+recorded), `disabled` (switched off on `/settings`, or health-info switched off on
+`/sources`), `unconfigured` (health-info is not set up on `/sources`) or `unavailable`
+with the error. Free text is cut at 400 characters per field, so one long note cannot
+become the whole answer. `get_medication_adherence` reports the numbers that service
+computes rather than re-deriving a second schedule grid. An empty window is reported with
+its source and period, never as a zero.
 
 `get_overview` and `get_daily_checkin` draw on both sources; without one they
 return the partial answer plus `"missing": [...]`, while
@@ -473,13 +493,20 @@ memory for conclusions, symptoms and check-ins for events, measurements for numb
 Nothing is allowed by default: a collection is written only when it is ticked on
 `/settings`. Nothing is ever deleted.
 
-`get_profile` is one call to its `/summary`, which returns the person block (age,
+`get_profile` starts with one call to its `/summary`, which returns the person block (age,
 sex, height — never the name or birth date), the goals, the programme, the
 constraints it holds, the active regimen and a computed `missing` list, so an
 answer can say "I do not have labs" instead of asking for something already
-recorded. `get_labs` returns analytes with the report's own reference bounds,
+recorded. It adds, on request and never by default, the environment page (what equipment
+the owner has), the full allergy, injury and condition rows (`reaction`, `rehab`, `since`
+and an injury's `limits[]`, which `/summary` truncates), and six memory rows. `get_memory`
+is the lookup for what was concluded before — pinned first, then open follow-ups by due
+date, then newest — filtered by subject, text, kind or pinned, capped at 25 rows.
+`get_labs` returns analytes with the report's own reference bounds,
 never interpreted. `get_health_timeline` merges events, notes, symptoms, doses,
-appointments and vaccinations by local day.
+appointments and vaccinations by local day, and `get_daily_checkin` and `get_readiness`
+carry the owner's own 1-5 ratings for that local day beside the measured numbers, the
+newest check-in winning a day that holds more than one.
 
 Because the API is force-English, response keys and metric codes are the stable
 identifiers; `error.message` and `warnings[]` are display text. Windows default to

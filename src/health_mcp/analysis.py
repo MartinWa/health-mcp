@@ -1576,3 +1576,126 @@ def body_composition(
         "recorded upstream and are never averaged."
     )
     return out
+
+
+MEMORY_FIELDS: tuple[str, ...] = (
+    "id",
+    "kind",
+    "subject",
+    "statement",
+    "observed_at",
+    "due_at",
+    "valid_until",
+    "pinned",
+    "importance",
+    "status",
+    "corrects_id",
+)
+# 25 rows of a 280-character statement is already 13 KB, so the lookup stops there.
+MEMORY_ROWS = 25
+MEMORY_PROFILE_ROWS = 6
+
+
+def memory_row(row: Mapping[str, Any]) -> dict[str, Any]:
+    """One memory row with the fields a reader needs, and none of the free text it cannot filter."""
+    return {key: row.get(key) for key in MEMORY_FIELDS}
+
+
+def _importance(row: Mapping[str, Any]) -> int:
+    value = row.get("importance")
+    return value if isinstance(value, int) and not isinstance(value, bool) else 99
+
+
+def _memory_tier(row: Mapping[str, Any]) -> int:
+    """0 pinned, 1 an open follow-up, 2 the rest: the owner's emphasis, then the owed answer."""
+    if row.get("pinned"):
+        return 0
+    if str(row.get("kind") or "") == "follow_up" and str(row.get("status") or "active") == (
+        "active"
+    ):
+        return 1
+    return 2
+
+
+def memory_order(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Pinned first, then open follow-ups by `due_at`, then newest, `importance` breaking a tie."""
+    instants: Any = pd.to_datetime(
+        pd.Series([str(row.get("observed_at") or "") for row in rows], dtype="string"),
+        format="ISO8601",
+        utc=True,
+        errors="coerce",
+    )
+    tiers: dict[int, list[tuple[float, dict[str, Any]]]] = {0: [], 1: [], 2: []}
+    for row, instant in zip(rows, instants, strict=True):
+        # A stamp sorts as the moment it names, not as the text it is written with: `Z`,
+        # `+02:00` and a fraction must not outrank a real difference in time.
+        observed = float("-inf") if pd.isna(instant) else instant.timestamp()
+        tiers[_memory_tier(row)].append((observed, memory_row(row)))
+    for tier in (0, 2):
+        tiers[tier].sort(key=lambda item: _importance(item[1]))
+        tiers[tier].sort(key=lambda item: item[0], reverse=True)
+    tiers[1].sort(
+        key=lambda item: (str(item[1].get("due_at") or "9999-12-31"), _importance(item[1]))
+    )
+    return [row for tier in (0, 1, 2) for _observed, row in tiers[tier]]
+
+
+def memory_head(rows: Sequence[Mapping[str, Any]], cap: int) -> list[dict[str, Any]]:
+    """The rows a profile block shows, one pinned and one follow-up slot reserved.
+
+    A reserved slot is what keeps the block from contradicting the counts beside it: a
+    summary saying one follow-up is open can never sit next to a block showing none.
+    """
+    ordered = memory_order(rows)
+    reserved = [
+        candidates[:1]
+        for candidates in (
+            [row for row in ordered if _memory_tier(row) == 0],
+            [row for row in ordered if _memory_tier(row) == 1],
+        )
+    ]
+    kept = [row for group in reserved for row in group]
+    for row in ordered:
+        if len(kept) >= cap:
+            break
+        if not any(row is item for item in kept):
+            kept.append(row)
+    return [row for row in ordered if any(row is item for item in kept)][:cap]
+
+
+def checkin_subjective(row: Mapping[str, Any]) -> dict[str, Any]:
+    """A day's own 1-5 ratings, null where the owner left one empty, and its scale.
+
+    Symptom severity in the same service is 0-10, so the scale travels with the numbers.
+    """
+    out: dict[str, Any] = {
+        key: row.get(key)
+        for key in ("energy", "mood", "soreness", "stress", "sleep_quality", "hunger")
+    }
+    out["note"] = row.get("note")
+    out["scale"] = "1-5"
+    return out
+
+
+def checkin_day(rows: Sequence[Mapping[str, Any]], tz: str) -> dict[str, dict[str, Any]]:
+    """Each local day's ratings: a day with more than one check-in keeps the newest.
+
+    The stamp decides the day, not the UTC date: a check-in at 23:30 UTC is the next day in
+    the installation zone. A row whose day cannot be read is dropped rather than guessed at.
+    """
+    stamps = pd.Series(
+        [str(row.get("at") or row.get("date") or "") for row in rows], dtype="string"
+    )
+    days = [local_day_str(day) for day in to_local_dates(stamps, tz)]
+    instants: Any = pd.to_datetime(stamps, format="ISO8601", utc=True, errors="coerce")
+    chosen: dict[str, tuple[Any, dict[str, Any]]] = {}
+    for row, day, instant in zip(rows, days, instants, strict=True):
+        if not day:
+            continue
+        current = chosen.get(day)
+        newer = current is None or (
+            pd.notna(instant) and (pd.isna(current[0]) or instant > current[0])
+        )
+        if newer:
+            chosen[day] = (instant, checkin_subjective(row))
+    return {day: block for day, (_instant, block) in chosen.items()}

@@ -400,7 +400,8 @@ def test_real_omron_tools_drop_disabled_metrics_and_bp_categories(tmp_path, monk
     )
     mcp = create_server(settings, sources={"omron": omron})
     answers = _answers(mcp)
-    assert set(answers["get_blood_pressure"]) == {"error"}
+    assert set(answers["get_blood_pressure"]) == {"error", "reason"}
+    assert answers["get_blood_pressure"]["reason"] == "disabled"
     assert "body_weight" not in answers["get_body_composition"]["metrics"]
     assert "body_fat_pct" not in answers["get_body_composition"]["metrics"]
     assert "bmi" in answers["get_body_composition"]["metrics"]

@@ -179,3 +179,50 @@ def test_one_digest_cannot_name_two_consumers(tmp_path):
 def test_a_legitimate_mcp_path_is_still_accepted(tmp_path):
     settings = Settings(_env_file=None, mcp_path="/mcp", cache_dir=str(tmp_path))
     assert settings.mcp_path == "/mcp"
+
+
+def test_an_unknown_context_block_is_refused_by_name():
+    from health_mcp.config import CONTEXT_BLOCKS, SettingsDocument
+
+    with pytest.raises(ValueError) as refused:
+        SettingsDocument.model_validate({"context": {"disabled": ["moods"]}})
+    assert "moods" in str(refused.value)
+    assert CONTEXT_BLOCKS[0] in str(refused.value)
+
+
+def test_a_document_without_a_context_key_serves_every_block(tmp_path):
+    from health_mcp.config import CONTEXT_BLOCKS, SettingsDocument
+
+    settings = Settings(_env_file=None, cache_dir=str(tmp_path))
+    settings._document = SettingsDocument.model_validate({})
+
+    assert settings.disabled_blocks() == []
+    assert all(settings.context_enabled(block) for block in CONTEXT_BLOCKS)
+
+
+def test_a_block_that_is_both_writable_and_switched_off_is_refused():
+    from health_mcp.config import SettingsDocument
+
+    with pytest.raises(ValueError) as refused:
+        SettingsDocument.model_validate(
+            {
+                "writes": {"collections": ["memory"]},
+                "context": {"disabled": ["memory"]},
+            }
+        )
+    message = str(refused.value)
+    assert "writes.collections" in message
+    assert "context.disabled" in message
+    assert "memory" in message
+
+
+def test_a_switched_off_source_serves_no_context_block(tmp_path):
+    from health_mcp.config import SettingsDocument
+
+    settings = Settings(_env_file=None, cache_dir=str(tmp_path))
+    settings._document = SettingsDocument.model_validate(
+        {"sources": {"records": {"url": "https://records.test", "enabled": False}}}
+    )
+
+    assert settings.context_enabled("memory") is False
+    assert settings.disabled_blocks() == []

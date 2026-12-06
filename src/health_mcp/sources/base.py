@@ -30,6 +30,9 @@ ToolFn = Callable[..., Any]
 AGENTS_ALL = frozenset({"health", "health-coach"})
 
 DateStr = Annotated[str, Field(description="Date as YYYY-MM-DD", pattern=r"^\d{4}-\d{2}-\d{2}$")]
+DateOrNone = Annotated[
+    str | None, Field(description="Date as YYYY-MM-DD", pattern=r"^\d{4}-\d{2}-\d{2}$")
+]
 SeriesFlag = Annotated[
     bool, Field(description="Include a downsampled date/value series? Default false (stats only).")
 ]
