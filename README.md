@@ -367,10 +367,12 @@ memory rows. A block that is served replaces its `/summary` copy, so one allergy
 reported twice at two cache ages; `included` names the blocks that answered, so a block
 nobody asked for never looks like an empty one. Each block says `available: true` with
 `state: present` or `none`, or `available: false` with a `reason`: `unfilled` (never
-recorded), `disabled` (switched off on `/settings`), `unconfigured` (health-info is not set
-up on `/sources`) or `unavailable` with the error. `get_medication_adherence` reports the
-numbers that service computes rather than re-deriving a second schedule grid. An empty
-window is reported with its source and period, never as a zero.
+recorded), `disabled` (switched off on `/settings`, or health-info switched off on
+`/sources`), `unconfigured` (health-info is not set up on `/sources`) or `unavailable`
+with the error. Free text is cut at 400 characters per field, so one long note cannot
+become the whole answer. `get_medication_adherence` reports the numbers that service
+computes rather than re-deriving a second schedule grid. An empty window is reported with
+its source and period, never as a zero.
 
 `get_overview` and `get_daily_checkin` draw on both sources; without one they
 return the partial answer plus `"missing": [...]`, while
@@ -503,7 +505,8 @@ date, then newest — filtered by subject, text, kind or pinned, capped at 25 ro
 `get_labs` returns analytes with the report's own reference bounds,
 never interpreted. `get_health_timeline` merges events, notes, symptoms, doses,
 appointments and vaccinations by local day, and `get_daily_checkin` and `get_readiness`
-carry the owner's own 1-5 ratings beside the measured numbers.
+carry the owner's own 1-5 ratings for that local day beside the measured numbers, the
+newest check-in winning a day that holds more than one.
 
 Because the API is force-English, response keys and metric codes are the stable
 identifiers; `error.message` and `warnings[]` are display text. Windows default to

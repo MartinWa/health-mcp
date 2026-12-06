@@ -14,6 +14,7 @@ from health_mcp.analysis import memory_head, memory_order
 from health_mcp.config import CONTEXT_BLOCKS, load_settings
 from health_mcp.server import (
     CONSTRAINT_BLOCKS,
+    PROFILE_TEXT_LIMIT,
     compose_checkin,
     compose_profile,
     compose_readiness,
@@ -224,18 +225,23 @@ def test_a_switched_off_block_says_disabled_and_reads_nothing(tmp_path, monkeypa
     assert "memory" not in calls
 
 
-def test_health_info_switched_off_on_the_sources_page_reads_no_block(tmp_path, monkeypatch):
-    calls: list[str] = []
+def test_health_info_switched_off_on_the_sources_page_says_disabled_and_reads_nothing(
+    tmp_path, monkeypatch
+):
+    """A source the document switches off is not built, so its absence must not read as unset."""
     settings = document(
         tmp_path,
         monkeypatch,
         {"sources": {"records": {"url": "https://records.test", "enabled": False}}},
     )
 
-    out = run(compose_profile({"records": profile_source(tmp_path, calls)}, settings))
+    out = run(compose_profile({}, settings))
+    daily = run(compose_checkin({}, "2026-01-05", settings))
 
+    assert out["context"]["reason"] == "disabled"
     assert out["environment"] == {"available": False, "reason": "disabled"}
-    assert calls == ["summary"]
+    assert out["allergies"] == {"available": False, "reason": "disabled"}
+    assert daily["subjective"] == {"available": False, "reason": "disabled"}
 
 
 def test_an_unconfigured_source_says_so_on_every_block(tmp_path):
@@ -387,6 +393,36 @@ def test_a_switched_off_checkin_block_reads_nothing(tmp_path, monkeypatch):
     assert calls == []
 
 
+def test_a_checkin_after_midnight_utc_is_asked_for_on_the_local_day(tmp_path):
+    """23:30 UTC on the 5th is the 6th in Berlin, so the daily tool's `date` follows the zone."""
+    calls: list[str] = []
+    rows = [{"at": "2026-01-05T23:30:00Z", "energy": 4}]
+    settings = make_settings(tmp_path)
+    source = records_source(tmp_path, {"checkins": watched(calls, "checkins", rows)})
+
+    before = run(compose_checkin({"records": source}, "2026-01-05", settings))
+    after = run(compose_checkin({"records": source}, "2026-01-06", settings))
+
+    assert before["subjective"]["state"] == "none"
+    assert before["subjective"]["energy"] is None
+    assert after["subjective"]["state"] == "present"
+    assert after["subjective"]["energy"] == 4
+
+
+def test_two_checkins_on_one_day_keep_the_newest_not_the_first(tmp_path):
+    calls: list[str] = []
+    rows = [
+        {"at": "2026-01-05T07:00:00Z", "energy": 1},
+        {"at": "2026-01-05T20:00:00Z", "energy": 5},
+    ]
+    settings = make_settings(tmp_path)
+    source = records_source(tmp_path, {"checkins": watched(calls, "checkins", rows)})
+
+    out = run(compose_checkin({"records": source}, "2026-01-05", settings))
+
+    assert out["subjective"]["energy"] == 5
+
+
 def async_return(value: Any) -> Any:
     async def accessor(*args: Any, **kwargs: Any) -> Any:
         return value
@@ -487,6 +523,35 @@ def test_memory_order_is_pinned_then_due_then_newest_with_importance_inside(tmp_
     ]
 
     assert [row["id"] for row in memory_order(rows)] == [2, 3, 4, 5, 1]
+
+
+def test_memory_order_reads_a_stamp_as_the_instant_it_names_not_as_text():
+    """`Z` sorts after `.`, and an offset sorts by wall clock: text order gets both wrong."""
+    rows = [
+        {"id": 1, "observed_at": "2026-01-02T09:00:00.500Z"},
+        {"id": 2, "observed_at": "2026-01-02T09:00:00Z"},
+        {"id": 3, "observed_at": "2026-01-02T10:00:00+05:00"},
+    ]
+
+    assert [row["id"] for row in memory_order(rows)] == [1, 2, 3]
+
+
+def test_the_head_keeps_the_order_it_reserved_its_slots_from(tmp_path):
+    rows = [
+        {"id": 1, "observed_at": "2026-01-01", "pinned": True},
+        {"id": 2, "observed_at": "2026-03-01", "pinned": True},
+        {
+            "id": 3,
+            "observed_at": "2026-02-01",
+            "kind": "follow_up",
+            "due_at": "2026-04-01",
+            "status": "active",
+        },
+    ]
+
+    head = memory_head(rows, 3)
+
+    assert [row["id"] for row in head] == [row["id"] for row in memory_order(rows)]
 
 
 def test_the_profile_block_reserves_a_slot_for_the_pinned_row_and_the_follow_up(tmp_path):
@@ -596,6 +661,31 @@ def test_a_lookup_that_matches_nothing_is_an_answer_not_an_error(tmp_path):
     assert "no memory rows" in out["note"]
 
 
+def test_get_memory_refuses_a_window_that_ends_before_it_starts(tmp_path):
+    """A caller's own argument error is not the source being down, so it never leaves here."""
+    calls: list[str] = []
+    source = records_source(tmp_path, {"memory": watched(calls, "memory", [])})
+
+    out = run(source.get_memory(start_date="2026-02-01", end_date="2026-01-01"))
+
+    assert "after end_date" in out["error"]
+    assert calls == []
+
+
+def test_get_memory_with_a_subject_that_slugs_to_nothing_matches_no_row(tmp_path):
+    calls: list[str] = []
+    rows = [
+        {**MEMORY, "id": 1, "subject": None},
+        {**MEMORY, "id": 2, "subject": "left-knee"},
+    ]
+    source = records_source(tmp_path, {"memory": watched(calls, "memory", rows)})
+
+    out = run(source.get_memory(subject="---"))
+
+    assert out["count"] == 0
+    assert out["window_count"] == 2
+
+
 def test_get_memory_with_the_block_off_reads_nothing(tmp_path, monkeypatch):
     calls: list[str] = []
     settings = document(
@@ -614,6 +704,32 @@ def test_get_memory_with_the_block_off_reads_nothing(tmp_path, monkeypatch):
 
     assert out["reason"] == "disabled"
     assert calls == []
+
+
+def test_get_memory_answers_through_the_server_including_a_refused_window(tmp_path):
+    """The tool a caller actually reaches: one lookup and one argument error, both readable."""
+    from fastmcp import Client
+
+    calls: list[str] = []
+    mcp = create_server(
+        make_settings(tmp_path, records_api_url="https://records.test", records_api_token="t"),
+        sources={
+            "records": records_source(tmp_path, {"memory": watched(calls, "memory", [MEMORY])})
+        },
+    )
+
+    async def go() -> tuple[Any, Any]:
+        async with Client(mcp) as client:
+            found = await client.call_tool("get_memory", {"subject": "left-knee"})
+            refused = await client.call_tool(
+                "get_memory", {"start_date": "2026-02-01", "end_date": "2026-01-01"}
+            )
+            return found, refused
+
+    found, refused = run(go())
+
+    assert found.data["count"] == 1
+    assert "after end_date" in refused.data["error"]
 
 
 def test_the_memory_tool_is_registered_for_both_roles(tmp_path):
@@ -647,6 +763,29 @@ def test_a_checkin_stamp_resolves_to_the_local_day_not_the_utc_one(tmp_path):
     by_day = {day["date"]: day for day in out["days"]}
     assert by_day["2026-01-05"]["subjective"] is None
     assert by_day["2026-01-06"]["subjective"]["energy"] == 4
+
+
+def test_readiness_says_none_when_every_checkin_it_read_lands_outside_the_window(tmp_path):
+    """The read is widened a day either side, so rows in the answer are not rows in the window."""
+    calls: list[str] = []
+    rows = [{"at": "2026-01-06T07:00:00Z", "energy": 4}]
+    settings = make_settings(
+        tmp_path, ow_api_key="ow-key", ow_user_id="user-1", ow_base_url="https://ow.test"
+    )
+    records = records_source(tmp_path, {"checkins": watched(calls, "checkins", rows)})
+    openwearables = registry_source(tmp_path, settings)
+
+    out = run(
+        compose_readiness(
+            {"records": records, "openwearables": openwearables},
+            "2026-01-07",
+            "2026-01-07",
+            settings,
+        )
+    )
+
+    assert out["checkins"]["state"] == "none"
+    assert out["days"][0]["subjective"] is None
 
 
 def test_the_environment_block_carries_what_the_owner_owns_and_nothing_else(tmp_path):
@@ -759,3 +898,20 @@ def test_a_full_profile_stays_under_the_twelve_kilobyte_budget(tmp_path):
     assert len(out["memory"]["rows"]) == 6
     assert size > 8 * 1024, size
     assert size < 12 * 1024, size
+
+
+def test_a_long_free_text_field_cannot_take_the_whole_profile_budget(tmp_path):
+    """The row caps count rows; a note health-info does not bound is the other axis."""
+    calls: list[str] = []
+    settings = make_settings(tmp_path)
+    source = profile_source(
+        tmp_path,
+        calls,
+        environment={**ENVIRONMENT, "notes": "n" * 20000},
+        injuries=[{"id": 1, "area": "knee", "limits": [{"kind": "avoid", "pattern": "p" * 20000}]}],
+    )
+
+    out = run(compose_profile({"records": source}, settings))
+
+    assert len(out["environment"]["notes"]) == PROFILE_TEXT_LIMIT
+    assert len(out["injuries"]["rows"][0]["limits"][0]["pattern"]) == PROFILE_TEXT_LIMIT

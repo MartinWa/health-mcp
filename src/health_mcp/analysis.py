@@ -1618,17 +1618,26 @@ def _memory_tier(row: Mapping[str, Any]) -> int:
 
 
 def memory_order(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """Pinned first, then open follow-ups by `due_at`, then newest, `importance` inside a tier."""
-    tiers: dict[int, list[dict[str, Any]]] = {0: [], 1: [], 2: []}
-    for row in rows:
-        tiers[_memory_tier(row)].append(memory_row(row))
+    """Pinned first, then open follow-ups by `due_at`, then newest, `importance` breaking a tie."""
+    instants: Any = pd.to_datetime(
+        pd.Series([str(row.get("observed_at") or "") for row in rows], dtype="string"),
+        format="ISO8601",
+        utc=True,
+        errors="coerce",
+    )
+    tiers: dict[int, list[tuple[float, dict[str, Any]]]] = {0: [], 1: [], 2: []}
+    for row, instant in zip(rows, instants, strict=True):
+        # A stamp sorts as the moment it names, not as the text it is written with: `Z`,
+        # `+02:00` and a fraction must not outrank a real difference in time.
+        observed = float("-inf") if pd.isna(instant) else instant.timestamp()
+        tiers[_memory_tier(row)].append((observed, memory_row(row)))
     for tier in (0, 2):
-        # Newest first, with `importance` breaking ties: the owner's own ranking orders rows
-        # of one day, and never pushes an old claim above a recent one.
-        tiers[tier].sort(key=_importance)
-        tiers[tier].sort(key=lambda row: str(row.get("observed_at") or ""), reverse=True)
-    tiers[1].sort(key=lambda row: (str(row.get("due_at") or "9999-12-31"), _importance(row)))
-    return [*tiers[0], *tiers[1], *tiers[2]]
+        tiers[tier].sort(key=lambda item: _importance(item[1]))
+        tiers[tier].sort(key=lambda item: item[0], reverse=True)
+    tiers[1].sort(
+        key=lambda item: (str(item[1].get("due_at") or "9999-12-31"), _importance(item[1]))
+    )
+    return [row for tier in (0, 1, 2) for _observed, row in tiers[tier]]
 
 
 def memory_head(rows: Sequence[Mapping[str, Any]], cap: int) -> list[dict[str, Any]]:
@@ -1651,15 +1660,14 @@ def memory_head(rows: Sequence[Mapping[str, Any]], cap: int) -> list[dict[str, A
             break
         if not any(row is item for item in kept):
             kept.append(row)
-    return kept[:cap]
+    return [row for row in ordered if any(row is item for item in kept)][:cap]
 
 
-def checkin_subjective(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+def checkin_subjective(row: Mapping[str, Any]) -> dict[str, Any]:
     """A day's own 1-5 ratings, null where the owner left one empty, and its scale.
 
     Symptom severity in the same service is 0-10, so the scale travels with the numbers.
     """
-    row = dict(rows[0]) if rows else {}
     out: dict[str, Any] = {
         key: row.get(key)
         for key in ("energy", "mood", "soreness", "stress", "sleep_quality", "hunger")
@@ -1667,3 +1675,27 @@ def checkin_subjective(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     out["note"] = row.get("note")
     out["scale"] = "1-5"
     return out
+
+
+def checkin_day(rows: Sequence[Mapping[str, Any]], tz: str) -> dict[str, dict[str, Any]]:
+    """Each local day's ratings: a day with more than one check-in keeps the newest.
+
+    The stamp decides the day, not the UTC date: a check-in at 23:30 UTC is the next day in
+    the installation zone. A row whose day cannot be read is dropped rather than guessed at.
+    """
+    stamps = pd.Series(
+        [str(row.get("at") or row.get("date") or "") for row in rows], dtype="string"
+    )
+    days = [local_day_str(day) for day in to_local_dates(stamps, tz)]
+    instants: Any = pd.to_datetime(stamps, format="ISO8601", utc=True, errors="coerce")
+    chosen: dict[str, tuple[Any, dict[str, Any]]] = {}
+    for row, day, instant in zip(rows, days, instants, strict=True):
+        if not day:
+            continue
+        current = chosen.get(day)
+        newer = current is None or (
+            pd.notna(instant) and (pd.isna(current[0]) or instant > current[0])
+        )
+        if newer:
+            chosen[day] = (instant, checkin_subjective(row))
+    return {day: block for day, (_instant, block) in chosen.items()}

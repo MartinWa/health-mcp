@@ -16,6 +16,7 @@ import hashlib
 import json
 import re
 import time
+from datetime import timedelta
 from typing import Any, ClassVar
 
 import pandas as pd
@@ -175,6 +176,8 @@ class RecordsSource:
 
         `get_profile` asks for these blocks on every turn, so an uncached read would be five
         requests a minute for an answer that has not changed. A create drops the namespace.
+        A read cut short is not cached: one composite's tight deadline must not become the
+        next caller's five-minute answer.
         """
         key = self._key(path, params)
         cached = self.cache.read_json(self.cache_namespace, key)
@@ -186,16 +189,17 @@ class RecordsSource:
         rows, truncated = await self._client.pages(
             path, params, page_size=MAX_PAGE_SIZE, deadline=deadline
         )
-        self.cache.write_json(
-            self.cache_namespace,
-            key,
-            {
-                "fetched_at": time.time(),
-                "contract_version": self._client.contract_version,
-                "registry_version": self._client.registry_version,
-                "payload": {"items": rows, "truncated": truncated},
-            },
-        )
+        if not truncated:
+            self.cache.write_json(
+                self.cache_namespace,
+                key,
+                {
+                    "fetched_at": time.time(),
+                    "contract_version": self._client.contract_version,
+                    "registry_version": self._client.registry_version,
+                    "payload": {"items": rows, "truncated": truncated},
+                },
+            )
         return rows, truncated
 
     async def status(self) -> dict[str, Any]:
@@ -311,8 +315,17 @@ class RecordsSource:
     async def checkins(
         self, start: str, end: str, *, deadline: float | None = None
     ) -> tuple[list[dict[str, Any]], bool]:
-        """How each day felt, 1-5 per field, plus the note: `/summary` carries none of it."""
-        return await self._collection("checkins", {"start": start, "end": end}, deadline=deadline)
+        """How each day felt, 1-5 per field, plus the note: `/summary` carries none of it.
+
+        A local day either side is read too, because upstream filters this window on its own
+        clock: a check-in at 23:30 UTC belongs to the next day east of it, and one at 02:00
+        to the day before west of it. Callers keep their own local day and drop the rest.
+        """
+        window = {
+            "start": (parse_date(start) - timedelta(days=1)).isoformat(),
+            "end": (parse_date(end) + timedelta(days=1)).isoformat(),
+        }
+        return await self._collection("checkins", window, deadline=deadline)
 
     async def notes(self, start: str, end: str) -> tuple[list[dict[str, Any]], bool]:
         return await self._collect("notes", start, end)
@@ -718,17 +731,16 @@ class RecordsSource:
                 "reason": "disabled",
                 "note": "the memory block is switched off on the settings page",
             }
-        for value in (start_date, end_date):
-            if value is None:
-                continue
-            try:
-                parse_date(value)
-            except ValueError as exc:
-                return {"error": str(exc)}
-        cap = MEMORY_LIMIT if limit is None else max(1, min(int(limit), MEMORY_LIMIT))
-        end = end_date or today_local(self.tz)
         try:
-            rows, more = await self.memory(start_date, end)
+            start = parse_date(start_date) if start_date is not None else None
+            end = parse_date(end_date) if end_date is not None else parse_date(today_local(self.tz))
+        except ValueError as exc:
+            return {"error": str(exc)}
+        if start is not None and start > end:
+            return {"error": f"start_date {start_date} is after end_date {end.isoformat()}"}
+        cap = MEMORY_LIMIT if limit is None else max(1, min(int(limit), MEMORY_LIMIT))
+        try:
+            rows, more = await self.memory(start_date, end.isoformat())
         except Exception as exc:
             return {**self._error(exc), "available": False, "reason": "unavailable"}
         matched = [row for row in rows if _memory_matches(row, subject, contains, kind, pinned)]
@@ -741,7 +753,7 @@ class RecordsSource:
             "window_count": len(rows),
             "truncated": len(matched) > cap,
             "fetch_truncated": more,
-            "window": {"start": start_date, "end": end},
+            "window": {"start": start_date, "end": end.isoformat()},
             "order": (
                 "pinned first, then open follow_ups by due_at, then newest; "
                 "importance ranks inside each group"
@@ -776,8 +788,11 @@ def _memory_matches(
     pinned: bool | None,
 ) -> bool:
     """Whether one row answers the lookup: equality on subject, kind and pinned, text by search."""
-    if subject is not None and _slug(str(row.get("subject") or "")) != _slug(subject):
-        return False
+    if subject is not None:
+        wanted = _slug(subject)
+        # A subject with nothing to slug names no row, rather than every row with no subject.
+        if not wanted or _slug(str(row.get("subject") or "")) != wanted:
+            return False
     if kind is not None and str(row.get("kind") or "").casefold() != kind.strip().casefold():
         return False
     if pinned is not None and bool(row.get("pinned")) is not pinned:

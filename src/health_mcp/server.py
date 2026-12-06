@@ -28,7 +28,7 @@ from .config import WRITE_COLLECTIONS, Settings, load_settings, read_setting
 from .log import configure_logging
 from .sources.base import AGENTS_ALL, DateStr, Source
 from .sources.openwearables import OpenWearablesSource
-from .sources.records import RecordsSource, local_days
+from .sources.records import RecordsSource
 from .sources.strong import StrongSource
 from .store import CACHE_TTL_MINUTES, CacheStore
 from .utils import (
@@ -120,6 +120,9 @@ PROFILE_BLOCKS: tuple[str, ...] = ("context", "environment", "memory", "constrai
 CONSTRAINT_BLOCKS: tuple[str, ...] = ("allergies", "injuries", "conditions")
 # 7 items x 3 lists at the 286-byte injury row keeps a full profile under the 12 KB budget.
 PROFILE_ITEM_CAP = 7
+# The budget above counts rows, and a row's free text is the one part of it health-info
+# does not bound: one long note in a profile answer would be the whole profile.
+PROFILE_TEXT_LIMIT = 400
 ENVIRONMENT_FIELDS: tuple[str, ...] = (
     "gym_access",
     "equipment",
@@ -197,10 +200,32 @@ def _unavailable(reason: str, error: str | None = None) -> dict[str, Any]:
     return block
 
 
+def _records_missing(settings: Settings | None) -> dict[str, Any]:
+    """Why health-info is not in `sources`: switched off on /sources, or never configured.
+
+    A source the document switches off is not built, so its absence alone cannot tell the
+    owner which of the two it is, and only the settings document knows.
+    """
+    if settings is not None and not settings.source_enabled("records"):
+        return _unavailable("disabled")
+    return _unavailable("unconfigured")
+
+
 def _summary_block(payload: dict[str, Any]) -> dict[str, Any]:
     """`/summary` returns its bundle under `summary`; tolerate a flat body too."""
     inner = payload.get("summary")
     return inner if isinstance(inner, dict) else dict(payload)
+
+
+def _clip(value: Any) -> Any:
+    """Cut every free-text field of a profile answer at `PROFILE_TEXT_LIMIT` characters."""
+    if isinstance(value, str):
+        return value[:PROFILE_TEXT_LIMIT]
+    if isinstance(value, dict):
+        return {key: _clip(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_clip(item) for item in value]
+    return value
 
 
 async def _call(source: Source, method: str, *args: Any) -> dict[str, Any]:
@@ -726,7 +751,7 @@ async def compose_checkin(
             out["strong_error"] = block["error"]
     records = sources.get("records")
     if not isinstance(records, RecordsSource):
-        out["subjective"] = _unavailable("unconfigured")
+        out["subjective"] = _records_missing(settings)
     elif settings is not None and not settings.context_enabled("checkins"):
         out["subjective"] = _unavailable("disabled")
     else:
@@ -736,10 +761,11 @@ async def compose_checkin(
             out["subjective"] = _unavailable("unavailable", str(exc) or type(exc).__name__)
             out["missing"].append("records.checkins")
         else:
+            own = A.checkin_day(rows, settings.tz if settings else "UTC").get(date)
             out["subjective"] = {
-                **A.checkin_subjective(rows),
+                **(own or A.checkin_subjective({})),
                 "available": True,
-                "state": "present" if rows else "none",
+                "state": "present" if own else "none",
             }
             if more:
                 out["subjective"]["fetch_truncated"] = True
@@ -798,11 +824,15 @@ async def compose_profile(
     failure: str | None = None
     unfilled: set[str] = set()
     if not isinstance(records, RecordsSource):
+        why = _records_missing(settings)
         context: dict[str, Any] = {
-            **_unavailable("unconfigured"),
+            **why,
             "note": (
-                "health-info is not configured; enter its URL and token on the sources page "
-                "(/sources). Goals, constraints and regimen live in health-info."
+                "health-info is switched off on the sources page (/sources); switch it on to "
+                "serve context."
+                if why["reason"] == "disabled"
+                else "health-info is not configured; enter its URL and token on the sources "
+                "page (/sources). Goals, constraints and regimen live in health-info."
             ),
         }
     elif (remaining := stop - loop.time()) <= 0:
@@ -828,7 +858,7 @@ async def compose_profile(
     def missed(block: str) -> dict[str, Any] | None:
         """Why a block costs no request, or None when it is due one."""
         if not isinstance(records, RecordsSource):
-            return _unavailable("unconfigured")
+            return _records_missing(settings)
         if settings is not None and not settings.context_enabled(block):
             return _unavailable("disabled")
         if block in unfilled:
@@ -966,14 +996,16 @@ async def compose_profile(
                     **_unavailable("unavailable", person["error"]),
                     "source": "openwearables",
                 }
-    return {
-        "person": person,
-        "context": context,
-        "included": included,
-        "disabled": settings.disabled_categories() if settings else [],
-        **versions,
-        **out,
-    }
+    return _clip(
+        {
+            "person": person,
+            "context": context,
+            "included": included,
+            "disabled": settings.disabled_categories() if settings else [],
+            **versions,
+            **out,
+        }
+    )
 
 
 async def compose_medication_adherence(
@@ -1265,7 +1297,7 @@ async def compose_readiness(
     subjective: dict[str, dict[str, Any]] = {}
     records = sources.get("records")
     if not isinstance(records, RecordsSource):
-        checkins: dict[str, Any] = _unavailable("unconfigured")
+        checkins: dict[str, Any] = _records_missing(settings)
     elif settings is not None and not settings.context_enabled("checkins"):
         checkins = _unavailable("disabled")
     else:
@@ -1274,17 +1306,16 @@ async def compose_readiness(
         except Exception as exc:
             checkins = _unavailable("unavailable", str(exc) or type(exc).__name__)
         else:
+            shared = A.checkin_day(rows, settings.tz if settings else "UTC")
+            subjective = {
+                day: block for day, block in shared.items() if start_date <= day <= end_date
+            }
             checkins = {
                 "available": True,
-                "state": "present" if rows else "none",
+                "state": "present" if subjective else "none",
                 "scale": "1-5",
                 **({"fetch_truncated": True} if more else {}),
             }
-            for row, stamp in zip(
-                rows, local_days(rows, settings.tz if settings else "UTC"), strict=True
-            ):
-                if stamp:
-                    subjective[stamp] = A.checkin_subjective([row])
     start, end = parse_date(start_date), parse_date(end_date)
     days: list[dict[str, Any]] = []
     day = start
