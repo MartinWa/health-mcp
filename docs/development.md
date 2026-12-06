@@ -13,7 +13,7 @@ uv sync
 export HEALTH_MCP_SECRET_KEY="$(uv run python -c 'import secrets; print(secrets.token_urlsafe(48))')"
 export HEALTH_MCP_ENCRYPTION_KEYS="$(uv run python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')"
 uv run python -m health_mcp.server        # stdio
-MCP_TRANSPORT=http uv run python -m health_mcp.server   # HTTP on 127.0.0.1:8000
+MCP_TRANSPORT=http uv run python -m health_mcp.server   # HTTP on 0.0.0.0:8000; set MCP_HOST=127.0.0.1 for loopback
 ```
 
 Both keys are needed in either transport, and for every `manage.py` command that touches
@@ -138,9 +138,11 @@ Nothing updates or deletes.
 
 ## Settings precedence
 
-Configuration has three layers, highest first: the environment variable, its `_FILE`
-companion, then the settings document stored in the `SettingsRow` database row. A blank
-value counts as unset. Source fields are the one exception: the environment does not
+A plain setting takes the first of its environment variable, the same name in the
+gitignored `.env`, then a `<NAME>_FILE` companion; a blank value counts as unset. The
+switches — categories, priority, writes and context — come from the settings document
+stored in the `SettingsRow` database row, which no environment variable reaches. Source
+fields are the one exception: the environment does not
 reach them at all, so a source's url and ids come from the document, its token from the
 encrypted `SourceConfig` row, and `/sources` is the only place either is entered.
 

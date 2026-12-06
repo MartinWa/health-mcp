@@ -47,13 +47,15 @@ client persona should be given and auto-approve, and the command above prints ex
 that list. The server registers every tool of every configured source; narrowing a
 client to its set is done in the client's tool selection, not by a server-side filter.
 
-Both sets share the composites and the per-day reads. The health-coach set adds the
-coaching layer — adherence, goal progress, readiness, workload, medicine impact, the
-deeper Open Wearables reads, and the write tool.
+Both sets share the general composites and the per-day reads. The health-coach set adds
+the coaching composites — adherence, goal progress, readiness, workload, medicine
+impact — the deeper Open Wearables reads, medicine logs and labs, and the write tool.
+It is not a superset: `get_exercise_detail`, `get_lifting_records`, `get_lifting_sets`
+and `get_yearly_progress` are `health` only.
 
 ## Tool catalogue
 
-Composites, registered whenever their sources are:
+Composites, always registered and answering `missing` for whatever is not configured:
 
 | Tool | Set | Purpose |
 | --- | --- | --- |
@@ -117,12 +119,13 @@ Every tool answer is one JSON object.
 "weight on 2025-03-04" question is answered against that calendar day where the
 installation runs, not against UTC.
 
-**Caps are reported, never silent.** A series kept short says so with `capped`
-naming what was cut, and `fetch_truncated` means upstream had more rows than were
-read. The two are different on purpose: `capped` is this server's answer-size budget,
-`fetch_truncated` is a page ceiling upstream. In `get_memory` the pair appears as
-`truncated` (this read kept fewer rows than it matched) and `fetch_truncated`
-(upstream had more pages), because one is a filter and the other a ceiling.
+**Caps are reported, never silent.** A series kept short says so with `truncated`,
+`capped` names a block cut to a row count in `get_profile`, and `fetch_truncated` means
+upstream had more rows than were read. `truncated` and `capped` are this server's
+answer-size budget, `fetch_truncated` is a page ceiling upstream. In `get_memory` the
+pair appears as `truncated` (this read kept fewer rows than it matched) and
+`fetch_truncated` (upstream had more pages), because one is a filter and the other a
+ceiling.
 
 **Errors are `{"error": ..., "reason": ...}`, not exceptions.** A switched-off
 category, context block or goal metric answers:
@@ -142,8 +145,8 @@ carries `suppressed_categories`: the disabled category codes whose answer keys w
 dropped from this payload, so a missing field reads as a setting rather than a
 defect.
 
-**Resolver provenance.** Answers built from the per-day resolver (weight, body fat,
-blood pressure, and the composites that read them) carry:
+**Resolver provenance.** `get_weight_trend`, and the `weight` block of `get_overview`,
+carry the full set:
 
 | Field | Meaning |
 | --- | --- |
@@ -155,9 +158,13 @@ blood pressure, and the composites that read them) carry:
 | `failed_sources` | Sources in the order that raised, with the reason |
 | `unavailable_sources` | Sources in the order that do not hold the metric at all |
 
-`days_by_source` (blood pressure) and `window_clamped` plus a `warning` (a source
-stopped its window at the upstream cap) appear where they apply. The distinction the
-table exists for: `unavailable_sources` is a mis-set setting, `failed_sources` is a
+The other merged answers carry a subset: `get_blood_pressure` has `order`,
+`rows_by_source` and `days_by_source`; each block of `get_body_composition` has
+`sources_used`, `order`, `rows_by_source`, `failed_sources` and `unavailable_sources`;
+`get_daily_checkin` has `weight_sources`. `seams` and `switches` are the weight series'
+own — do not branch on them for the per-day tools. `window_clamped` plus a `warning` (a
+source stopped its window at the upstream cap) appear where they apply. The distinction
+the table exists for: `unavailable_sources` is a mis-set setting, `failed_sources` is a
 source that broke, and an empty `sources_used` with neither is a real gap.
 
 **Range arguments are strict.** Dates must be `YYYY-MM-DD`; an invalid or reversed
@@ -228,7 +235,8 @@ into one health-info collection; it never updates and never deletes.
 Every source's responses are cached for `CACHE_TTL_MINUTES` = 5 minutes, fixed —
 not a setting. Namespaces are per source, under the data directory's `cache/`; a
 cache key embeds the query window, so one fresh entry says nothing about another
-range, and an empty result is never cached.
+range. A frame source does not cache an empty result; health-info stores a page as
+fetched, an empty one included, unless the read hit the page ceiling.
 
 `get_data_quality` reports, per source, the entry count and the newest entry's age
 against that TTL; `refresh_cache(source)` clears a namespace and the next query

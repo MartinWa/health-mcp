@@ -36,9 +36,10 @@ docker build -t health-mcp:dev .
 ```
 
 The image is built from pinned `python:3.13-slim` and `uv:0.13.7` digests, applies the
-Debian point-release fixes of the base image at build time, and runs two stages: a
-`development` stage that bind-mounts your working copy, and a `runtime` stage that
-installs the project non-editable and drops `pip` and the ensurepip wheels, because the
+Debian point-release fixes of the base image at build time, and defines two application
+stages, `development` and `runtime`, over a `uv` and a `python-base` helper. The compose
+file mounts the working copy into `development`; `runtime` installs the project
+non-editable and drops `pip` and the ensurepip wheels, because the
 server installs and runs through `uv` alone. It runs as `1000:100`, exposes port 8000,
 disables FastMCP's update check and banner, and carries a `HEALTHCHECK` that calls
 `GET /healthz` every 30 seconds. No secret is baked into the image.
@@ -49,6 +50,11 @@ Every setting is an environment variable, read in this order: the variable itsel
 the same name in the gitignored `.env` next to the working copy, then a `<NAME>_FILE`
 companion whose file contents are the value. A blank value counts as unset.
 [`.env.example`](../.env.example) is the copyable list.
+
+Three of them are read from the process environment alone: no `.env` line and no
+`_FILE` companion reaches `HEALTH_MCP_ALLOWED_HOSTS`,
+`HEALTH_MCP_CSRF_TRUSTED_ORIGINS` or `HEALTH_MCP_SECURE_COOKIES`, and a blank
+`HEALTH_MCP_ALLOWED_HOSTS` is an empty allow list, not `*`.
 
 Two variables have no usable default, and both transports refuse to start without them —
 including stdio, because the one boot path sets Django up and migrates the database
@@ -75,12 +81,12 @@ Optional variables:
 | `MCP_BEARER_TOKEN` | empty | Single-consumer alias, hashed to the name `default`. HTTP mode fails closed when both token variables are empty |
 | `HEALTH_MCP_DATA_DIR` | `data/` | Where the state lives: `db.sqlite3`, `registry.json` and the cache. Inside the container the default is `/app/data` |
 | `HEALTH_MCP_DB` | `db.sqlite3` in the data directory | The database file itself; wins over the data directory |
-| `HEALTH_MCP_TRUSTED_PROXY` | empty | The address of the reverse proxy whose `X-Forwarded-Proto` is believed. `*` is accepted but buys no trust here: it is treated as unset, so name the address. See [Connecting a reverse proxy](#connecting-a-reverse-proxy) |
+| `HEALTH_MCP_TRUSTED_PROXY` | empty | Set to any non-empty value, other than `*`, to believe the `X-Forwarded-Proto` header. The value is not checked against the sender, so it is not an access control: keep the port reachable only through the proxy. `*` is treated as unset. See [Connecting a reverse proxy](#connecting-a-reverse-proxy) |
 | `TZ` | `UTC` | IANA zone name. Every date crossing the tool boundary is an installation-local calendar date in this zone; set it to the zone the sources record in |
 | `LOG_LEVEL` | `INFO` | Log level. Logs go to stderr in stdio mode — stdout stays the JSON-RPC stream — and to stdout in HTTP mode |
 | `CACHE_DIR` | `data/cache` | The response cache. Disposable; see [Backup and recovery](backup-and-recovery.md) |
 | `HEALTH_MCP_ALLOWED_HOSTS` | `*` | Comma-separated hostnames for Django's Host check. This is not authorization — the bearer token gates `/mcp` and the session gates the pages |
-| `HEALTH_MCP_CSRF_TRUSTED_ORIGINS` | empty | Comma-separated `https://` origins, needed only when the proxy rewrites the `Host` header |
+| `HEALTH_MCP_CSRF_TRUSTED_ORIGINS` | empty | Comma-separated `https://` origins. Needed whenever the app sees `http` while the browser is on `https` and `X-Forwarded-Proto` is not believed: a proxy on the host, or one that rewrites the `Host` header. Without it an HTTPS `POST` — the login form first — is a `403` |
 | `HEALTH_MCP_SECURE_COOKIES` | empty | Set to `1` to mark the session and CSRF cookies `Secure` without a trusted proxy. Behind a proxy that is named in `HEALTH_MCP_TRUSTED_PROXY` they are `Secure` anyway |
 | `DEFAULT_MAX_POINTS`, `DEFAULT_PAGE_LIMIT`, `SIBLING_DEADLINE` | `200`, `50`, `25` | Tool output caps and the per-read deadline in seconds; the defaults are right for almost every installation |
 
@@ -169,8 +175,8 @@ docker network create health-mcp
 docker network connect health-mcp caddy
 ```
 
-Name the server container's address in `HEALTH_MCP_TRUSTED_PROXY` — the address it has
-on that network, which `docker inspect` shows.
+Set `HEALTH_MCP_TRUSTED_PROXY` to any non-empty value, other than `*`, so the proxy's
+`X-Forwarded-Proto` is believed. The value is not compared with the sender.
 
 ### A proxy on the host
 
@@ -181,19 +187,22 @@ docker run -d --name health-mcp -p 127.0.0.1:8000:8000 ...
 ```
 
 Point the proxy at `http://127.0.0.1:8000`. A host proxy reaches the published port as
-the Docker bridge gateway rather than its own address, so this setup has no single
-address to name; since `*` buys no trust here, leave `HEALTH_MCP_TRUSTED_PROXY` empty,
-set `HEALTH_MCP_SECURE_COOKIES=1` so the cookies are still `Secure`, and keep the port
-on loopback.
+the Docker bridge gateway rather than its own address, so leave `HEALTH_MCP_TRUSTED_PROXY`
+empty, set `HEALTH_MCP_SECURE_COOKIES=1` so the cookies are still `Secure`, set
+`HEALTH_MCP_CSRF_TRUSTED_ORIGINS=https://<the host>` so an HTTPS login passes the origin
+check, and keep the port on loopback.
 
 ### Proxy headers and TLS
 
-Only `X-Forwarded-Proto` is read, and only from the peer named in
-`HEALTH_MCP_TRUSTED_PROXY`; when it says `https`, the session and CSRF cookies are
-marked `Secure` and browser `POST`s pass the CSRF origin check. Without a trusted proxy
-the forwarded scheme is ignored, an HTTPS login fails the origin check, and the cookie
-is not `Secure` — which is why the variable exists. `HEALTH_MCP_TRUSTED_PROXY=*` is
-accepted but treated as unset, so a proxy must be named by address. Writes are
+Only `X-Forwarded-Proto` is read, and only when `HEALTH_MCP_TRUSTED_PROXY` is non-empty.
+Django then believes the header from whichever client sent it — the value is never
+compared with the sender — so this is not an access control, and the port has to be
+reachable only through the proxy. Setting it also marks the session and CSRF cookies
+`Secure` on every response, and lets an HTTPS `POST` pass the CSRF origin check. Without
+it the forwarded scheme is ignored, an HTTPS login fails the origin check, and the cookie
+is not `Secure` — which is why the variable exists; when the scheme cannot be believed,
+list the origin in `HEALTH_MCP_CSRF_TRUSTED_ORIGINS` instead.
+`HEALTH_MCP_TRUSTED_PROXY=*` is accepted but treated as unset. Writes are
 additionally checked against `Origin`, and a cross-origin `POST` is `403`.
 
 TLS terminates at the proxy; the container serves plain HTTP on its private port and

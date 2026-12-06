@@ -80,9 +80,9 @@ tools.* A source switched off is skipped, and the reason it is skipped shows up 
 ## Settings
 
 `/settings` edits the settings document: validated JSON stored in one database row,
-written by this page and read by everything else. The page is one form with four
-sections — Categories, Context, Priority, Writes — and a single *Save changes* button;
-*Saving applies the change to the running server.*
+written by this page and by `/sources`, and read by everything else. The page is one
+form with four sections — Categories, Context, Priority, Writes — and a single *Save
+changes* button; *Saving applies the change to the running server.*
 
 ### Categories
 
@@ -127,10 +127,11 @@ has a value for that day wins the whole day. Two devices' readings on one day ne
 merge into one figure, and a change of winning source mid-window is reported rather
 than smoothed — a multi-day change of source surfaces as a `seam` with the step
 between the two sides, and a single-day fallback (a missed sync, say) is counted in
-`switches`. Every answer from the merged tools carries `order`, `rows_by_source`,
-`seams` and `switches` so a jump in the series can be traced to its source; [API](api.md#answer-conventions)
-lists the fields. `seams` and `switches` are information, not errors: the scale
-measures, the other source stores, and the series says which did what.
+`switches`. The weight trend, and the `weight` block of `get_overview`, carry the full
+set of provenance fields — `order`, `rows_by_source`, `seams` and `switches`; the other
+merged answers carry a subset, which [API](api.md#answer-conventions) lists. `seams` and
+`switches` are information, not errors: the scale measures, the other source stores, and
+the series says which did what.
 
 A source the order names but that cannot supply the metric is reported in
 `unavailable_sources` or `failed_sources` rather than read as a gap, so a mis-set
