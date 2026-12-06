@@ -298,6 +298,18 @@ STYLES = """
     gap: 0.35rem;
   }
 
+  .jump {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    margin-block-start: 0.25rem;
+  }
+
+  /* A jump link must not land its heading under the sticky bar. */
+  [id] {
+    scroll-margin-block-start: 4rem;
+  }
+
   .grid {
     display: grid;
     gap: 0.75rem 1rem;

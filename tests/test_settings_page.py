@@ -24,6 +24,7 @@ from helpers import FakeSource, make_settings
 from health_mcp import priority
 from health_mcp.asgi import create_app
 from health_mcp.config import (
+    CONTEXT_BLOCKS,
     SETTINGS_ROW,
     SOURCE_DISPLAY,
     SOURCE_FIELDS,
@@ -170,13 +171,22 @@ def sources_form(
 
 
 def categories_form(**values: object) -> dict[str, object]:
-    """A complete settings form: the browser posts every ticked category, rank and box."""
+    """A complete settings form: the browser posts every ticked category, rank and box.
+
+    Every context block is ticked too, since a form that posts none is a form that switches
+    them all off; `**values` still overrides, so "all off" stays expressible.
+    """
     ranks: dict[str, object] = {
         f"priority.{code}.{rank}": source
         for code, order in priority.ORDER.items()
         for rank, source in enumerate(order, start=1)
     }
-    return {"category": CATEGORIES, **ranks, **values}
+    return {
+        "category": CATEGORIES,
+        **ranks,
+        "context.block": list(CONTEXT_BLOCKS),
+        **values,
+    }
 
 
 def category_box(page: str, code: str) -> str:
@@ -260,6 +270,90 @@ def test_a_writes_save_reaches_the_document(tmp_path, monkeypatch):
     assert post.status_code == 303
     assert read_settings().writes.collections == ["checkins", "notes", "memory"]
     assert load_settings().writes_enabled() is True
+
+
+def test_the_context_card_renders_every_block_ticked(tmp_path, monkeypatch):
+    """A read cannot lose data, so an install that never touched the card serves everything."""
+    app, _ = build(tmp_path, monkeypatch)
+
+    page = request(app, "GET", SETTINGS_PATH, headers=session_headers()).text
+
+    assert page.count('name="context.block"') == len(CONTEXT_BLOCKS)
+    for name in CONTEXT_BLOCKS:
+        box = page.split(f'id="context-{name}"', 1)[1].split(">", 1)[0]
+        assert "checked" in box
+
+
+def test_a_stored_switch_shows_clear_on_the_page(tmp_path, monkeypatch):
+    """The card reads the document, so a block switched off comes back unticked."""
+    store(tmp_path, {"context": {"disabled": ["memory"]}})
+    app, _ = build(tmp_path, monkeypatch)
+
+    page = request(app, "GET", SETTINGS_PATH, headers=session_headers()).text
+
+    assert "checked" not in page.split('id="context-memory"', 1)[1].split(">", 1)[0]
+    assert "checked" in page.split('id="context-checkins"', 1)[1].split(">", 1)[0]
+
+
+def test_a_context_save_reaches_the_document(tmp_path, monkeypatch):
+    app, _ = build(tmp_path, monkeypatch)
+    ticked = [name for name in CONTEXT_BLOCKS if name != "memory"]
+
+    post, _ = post_and_follow(app, SETTINGS_PATH, categories_form(**{"context.block": ticked}))
+
+    assert post.status_code == 303
+    assert read_settings().context.disabled == ["memory"]
+
+
+def test_a_block_both_ticked_for_writing_and_unticked_for_reading_is_refused(tmp_path, monkeypatch):
+    """Writing what cannot be read back is the one combination the document refuses."""
+    app, _ = build(tmp_path, monkeypatch)
+    form = categories_form(
+        **{
+            "context.block": [name for name in CONTEXT_BLOCKS if name != "memory"],
+            "writes.collection": ["memory"],
+        }
+    )
+
+    post = request(
+        app,
+        "POST",
+        SETTINGS_PATH,
+        headers={**session_headers(), "origin": BASE},
+        data=form,
+    )
+
+    assert post.status_code == 400
+    assert "context.disabled" in post.text
+    assert "writes.collections" in post.text
+    # The notice sits above the one form, and no card lost its inputs.
+    assert post.text.index('role="alert"') < post.text.index('class="stack"')
+    assert post.text.count('name="context.block"') == len(CONTEXT_BLOCKS)
+
+
+def test_the_four_sections_render_in_order_and_every_jump_link_lands(tmp_path, monkeypatch):
+    app, _ = build(tmp_path, monkeypatch)
+
+    page = request(app, "GET", SETTINGS_PATH, headers=session_headers()).text
+
+    headings = ("categories-h", "context-h", "priority-h", "writes-h")
+    positions = [page.index(f'id="{name}"') for name in headings]
+    assert positions == sorted(positions)
+    # Every jump link lands on one of those four headings.
+    assert re.findall(r'href="#([^"]+)"', page) == list(headings)
+
+
+def test_one_save_still_submits_every_card(tmp_path, monkeypatch):
+    app, _ = build(tmp_path, monkeypatch)
+
+    page = request(app, "GET", SETTINGS_PATH, headers=session_headers()).text
+    form = page.split('<form class="stack"', 1)[1].split("</form>", 1)[0]
+
+    assert page.count('<form class="stack"') == 1
+    assert 'name="category"' in form
+    assert 'name="context.block"' in form
+    assert 'name="writes.collection"' in form
+    assert 'name="priority.body_weight.1"' in form
 
 
 def test_clearing_every_box_turns_writes_off(tmp_path, monkeypatch):

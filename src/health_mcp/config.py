@@ -98,6 +98,16 @@ WRITE_COLLECTIONS: tuple[str, ...] = (
     "appointments",
     "memory",
 )
+# The health-info context blocks the settings page can switch off. A read cannot lose data,
+# so this is a deny list: a document with no `context` key serves every block.
+CONTEXT_BLOCKS: tuple[str, ...] = (
+    "allergies",
+    "conditions",
+    "injuries",
+    "checkins",
+    "environment",
+    "memory",
+)
 # What a document that said `enabled: true` and listed nothing allowed, back when the
 # switch was a switch: the set that build defaulted to. Read only by the migration below.
 LEGACY_WRITE_COLLECTIONS: tuple[str, ...] = (
@@ -367,6 +377,23 @@ class WritesBlock(BaseModel):
         return list(dict.fromkeys(value))
 
 
+class ContextBlock(BaseModel):
+    """The health-info blocks this installation does not serve: the list is the deny list."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    disabled: list[str] = Field(default_factory=list)
+
+    @field_validator("disabled")
+    @classmethod
+    def _known_blocks(cls, value: list[str]) -> list[str]:
+        unknown = [name for name in value if name not in CONTEXT_BLOCKS]
+        if unknown:
+            valid = ", ".join(CONTEXT_BLOCKS)
+            raise ValueError(f"Unknown context block(s) {unknown}; valid blocks: {valid}")
+        return list(dict.fromkeys(value))
+
+
 _retired_ttl_logged = False
 
 
@@ -410,6 +437,7 @@ class SettingsDocument(BaseModel):
     )
     priority: dict[str, list[str]] = Field(default_factory=dict)
     writes: WritesBlock = Field(default_factory=WritesBlock)
+    context: ContextBlock = Field(default_factory=ContextBlock)
 
     @field_validator("version")
     @classmethod
@@ -483,6 +511,17 @@ class SettingsDocument(BaseModel):
                     )
             resolved[code] = list(dict.fromkeys(order))
         self.priority = resolved
+        return self
+
+    @model_validator(mode="after")
+    def _writes_blind(self) -> SettingsDocument:
+        """A block the agent may write but never read back is refused, naming both keys."""
+        blind = [name for name in self.context.disabled if name in self.writes.collections]
+        if blind:
+            raise ValueError(
+                f"context.disabled switches off {', '.join(blind)}, which writes.collections "
+                "still allows: the agent could write what it cannot read back"
+            )
         return self
 
 
@@ -586,6 +625,13 @@ class Settings(BaseSettings):
 
     def write_collections(self) -> tuple[str, ...]:
         return tuple(self._document.writes.collections)
+
+    def disabled_blocks(self) -> list[str]:
+        return list(self._document.context.disabled)
+
+    def context_enabled(self, block: str) -> bool:
+        """Whether a context block is served: health-info switched on, and the block on."""
+        return self.source_enabled("records") and block not in self._document.context.disabled
 
     def bearer_digests(self) -> dict[str, str]:
         """Map consumer name -> sha256(token) hex. Empty means fail closed in HTTP mode."""

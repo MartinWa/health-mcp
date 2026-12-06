@@ -25,9 +25,12 @@ Instructions for automated agents working in this repository.
   `sources/records.py`, and `tests/test_sources_readonly.py` fails the build if that
   changes. The one write verb is `post`, reached only from
   `health_info_create` via `sources/records.py`; it creates a row in a collection
-  the settings document enables, and nothing updates or deletes. `health-info` accepts
-  writes from the same token we use, so do not add a second write path, and do not
-  add a source whose client can write. Authoring stays in that service's own UI.
+  the settings document enables, and nothing updates or deletes. One carve-out: a memory
+  row carrying `corrects_id` makes health-info itself supersede the row it names, in that
+  service's transaction from the same token — this code still posts one row and never
+  patches one. `health-info` accepts writes from the same token we use, so do not add a
+  second write path, and do not add a source whose client can write. Authoring stays in
+  that service's own UI.
 - Accounts, sessions, the login lockout and the user admin are Django's — `contrib.auth`,
   `django-axes` and `django.contrib.admin`, as in the three sibling services. Do not
   hand-roll a password hash, a session cookie, a lockout or a user page beside them.

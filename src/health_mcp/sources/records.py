@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import time
 from typing import Any, ClassVar
 
@@ -24,8 +25,8 @@ from .. import priority
 from ..config import Settings
 from ..sibling import MAX_PAGE_SIZE, SiblingClient, SiblingError, SiblingNotFound, page_count
 from ..store import CacheStore
-from ..utils import local_day_str, to_local_dates, validate_range
-from .base import AGENTS_ALL, DateStr, PageLimit
+from ..utils import local_day_str, parse_date, to_local_dates, today_local, validate_range
+from .base import AGENTS_ALL, DateOrNone, DateStr, PageLimit
 
 NAME = "records"
 CACHE_NAMESPACE = "records"
@@ -34,11 +35,15 @@ EXPOSURE: dict[str, frozenset[str]] = {
     "get_medicine_logs": frozenset({"health-coach"}),
     "get_labs": frozenset({"health-coach"}),
     "get_health_timeline": AGENTS_ALL,
+    "get_memory": AGENTS_ALL,
 }
 
 # Logged measurements, which is what the composites resolve against omron-data: a blood
 # pressure row carries its components, so this source can own a day's reading outright.
 SERIES: frozenset[str] = frozenset({"blood_pressure", "body_fat_pct", "body_weight"})
+
+# Not `MAX_TOOL_ROWS`: 25 rows at the 280-character statement ceiling is already ~13 KB.
+MEMORY_LIMIT = A.MEMORY_ROWS
 
 
 def configured(settings: Settings) -> bool:
@@ -125,7 +130,13 @@ class RecordsSource:
         slug = path.replace("/", "-")[:48] or "payload"
         return f"{slug}-{digest}"
 
-    async def _get(self, path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    async def _get(
+        self,
+        path: str,
+        params: dict[str, Any] | None = None,
+        *,
+        deadline: float | None = None,
+    ) -> dict[str, Any]:
         params = params or {}
         key = self._key(path, params)
         cached = self.cache.read_json(self.cache_namespace, key)
@@ -136,7 +147,7 @@ class RecordsSource:
                 pass
             else:
                 return cached["payload"]
-        payload = await self._client.get(path, params)
+        payload = await self._client.get(path, params, deadline=deadline)
         self.cache.write_json(
             self.cache_namespace,
             key,
@@ -149,9 +160,43 @@ class RecordsSource:
         )
         return payload
 
-    async def _collect(self, path: str, start: str, end: str) -> tuple[list[dict[str, Any]], bool]:
+    async def _collect(
+        self, path: str, start: str, end: str, *, deadline: float | None = None
+    ) -> tuple[list[dict[str, Any]], bool]:
         """Every row in a window, read at the upstream maximum page size."""
-        return await self._client.pages(path, {"start": start, "end": end}, page_size=MAX_PAGE_SIZE)
+        return await self._client.pages(
+            path, {"start": start, "end": end}, page_size=MAX_PAGE_SIZE, deadline=deadline
+        )
+
+    async def _collection(
+        self, path: str, params: dict[str, Any], *, deadline: float | None = None
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """A collection read through the same five-minute cache every other read uses.
+
+        `get_profile` asks for these blocks on every turn, so an uncached read would be five
+        requests a minute for an answer that has not changed. A create drops the namespace.
+        """
+        key = self._key(path, params)
+        cached = self.cache.read_json(self.cache_namespace, key)
+        if cached is not None and isinstance(cached.get("payload"), dict):
+            stored = cached["payload"]
+            items, more = stored.get("items"), stored.get("truncated")
+            if isinstance(items, list) and isinstance(more, bool):
+                return [row for row in items if isinstance(row, dict)], more
+        rows, truncated = await self._client.pages(
+            path, params, page_size=MAX_PAGE_SIZE, deadline=deadline
+        )
+        self.cache.write_json(
+            self.cache_namespace,
+            key,
+            {
+                "fetched_at": time.time(),
+                "contract_version": self._client.contract_version,
+                "registry_version": self._client.registry_version,
+                "payload": {"items": rows, "truncated": truncated},
+            },
+        )
+        return rows, truncated
 
     async def status(self) -> dict[str, Any]:
         started = time.perf_counter()
@@ -198,9 +243,41 @@ class RecordsSource:
         return out
 
     # -- context ----------------------------------------------------------
-    async def summary(self) -> dict[str, Any]:
+    async def summary(self, *, deadline: float | None = None) -> dict[str, Any]:
         """The one-call context bundle: person, goals, programme, constraints, gaps."""
-        return await self._get("summary")
+        return await self._get("summary", deadline=deadline)
+
+    async def environment(self, *, deadline: float | None = None) -> dict[str, Any]:
+        """The one environment page: gym access, equipment, work and cooking facilities.
+
+        `/summary` carries two of its fields, and the state arrives only here, so the call
+        is made whenever the domain is not already known to be unasked.
+        """
+        return await self._get("environment", deadline=deadline)
+
+    async def allergies(
+        self, *, deadline: float | None = None
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """The full allergy rows: `/summary` keeps four fields of them and drops `reaction`."""
+        return await self._collection("allergies", {}, deadline=deadline)
+
+    async def injuries(self, *, deadline: float | None = None) -> tuple[list[dict[str, Any]], bool]:
+        """The full injury rows: their `limits[]` is the one machine-actionable prohibition."""
+        return await self._collection("injuries", {}, deadline=deadline)
+
+    async def conditions(
+        self, *, deadline: float | None = None
+    ) -> tuple[list[dict[str, Any]], bool]:
+        return await self._collection("conditions", {}, deadline=deadline)
+
+    async def memory(
+        self, start: str | None, end: str | None, *, deadline: float | None = None
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """What the owner already concluded, windowed on `observed_at` upstream.
+
+        No `start` is what keeps a pinned row observed years ago inside the answer.
+        """
+        return await self._collection("memory", {"start": start, "end": end}, deadline=deadline)
 
     async def goals(self) -> tuple[list[dict[str, Any]], bool]:
         """Every goal, inactive ones included: upstream pages this list and sorts by id."""
@@ -230,6 +307,12 @@ class RecordsSource:
 
     async def symptoms(self, start: str, end: str) -> tuple[list[dict[str, Any]], bool]:
         return await self._collect("symptoms", start, end)
+
+    async def checkins(
+        self, start: str, end: str, *, deadline: float | None = None
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """How each day felt, 1-5 per field, plus the note: `/summary` carries none of it."""
+        return await self._collection("checkins", {"start": start, "end": end}, deadline=deadline)
 
     async def notes(self, start: str, end: str) -> tuple[list[dict[str, Any]], bool]:
         return await self._collect("notes", start, end)
@@ -390,7 +473,7 @@ class RecordsSource:
         """Taken doses as one row per local day: the shape the impact analysis reads.
 
         A dose event is a point in time, so each taken dose becomes its own day row.
-        The stamps resolve through `_local_days`, the same rule the timeline groups on,
+        The stamps resolve through `local_days`, the same rule the timeline groups on,
         so a dose late in the UTC evening is the next local day in both tools.
         """
         doses, truncated = await self.doses(start, end)
@@ -404,7 +487,7 @@ class RecordsSource:
         names_truncated = False
         if taken:
             names, names_truncated = await self.medications()
-        days = _local_days([{"at": stamp} for _dose, stamp in taken], self.tz)
+        days = local_days([{"at": stamp} for _dose, stamp in taken], self.tz)
         rows: list[dict[str, Any]] = [
             {
                 "substance": _substance(dose, names),
@@ -570,7 +653,7 @@ class RecordsSource:
             fetched["vaccinations"] = (
                 [
                     shot
-                    for shot, day in zip(shots, _local_days(shots, self.tz), strict=True)
+                    for shot, day in zip(shots, local_days(shots, self.tz), strict=True)
                     if start_date <= day <= end_date
                 ],
                 shots_more,
@@ -596,7 +679,7 @@ class RecordsSource:
         truncated = len(rows) > cap
         shown = rows[:cap]
         days: dict[str, list[dict[str, Any]]] = {}
-        for row, day in zip(shown, _local_days(shown, self.tz), strict=True):
+        for row, day in zip(shown, local_days(shown, self.tz), strict=True):
             if day:
                 days.setdefault(day, []).append(row)
         return {
@@ -609,8 +692,101 @@ class RecordsSource:
             or None,
         }
 
+    async def get_memory(
+        self,
+        subject: str | None = None,
+        contains: str | None = None,
+        kind: str | None = None,
+        pinned: bool | None = None,
+        start_date: DateOrNone = None,
+        end_date: DateOrNone = None,
+        limit: int | None = None,
+    ) -> dict[str, Any]:
+        """What was already concluded here: pinned first, then open follow-ups, then newest.
+
+        The lookup, not a search index: `/memory` has no field filters upstream, so
+        `subject`, `contains`, `kind` and `pinned` filter the rows this read fetched.
+        `subject` matches health-info's normalised slug, `contains` is a case-insensitive
+        substring of the subject or the statement. `window_count` is what the window held
+        before filtering, so "no rows at all" and "nothing matched" never look alike.
+        `fetch_truncated` means upstream had more pages; `truncated` means this read kept
+        fewer rows than it matched.
+        """
+        if settings_disabled(self.settings):
+            return {
+                "available": False,
+                "reason": "disabled",
+                "note": "the memory block is switched off on the settings page",
+            }
+        for value in (start_date, end_date):
+            if value is None:
+                continue
+            try:
+                parse_date(value)
+            except ValueError as exc:
+                return {"error": str(exc)}
+        cap = MEMORY_LIMIT if limit is None else max(1, min(int(limit), MEMORY_LIMIT))
+        end = end_date or today_local(self.tz)
+        try:
+            rows, more = await self.memory(start_date, end)
+        except Exception as exc:
+            return {**self._error(exc), "available": False, "reason": "unavailable"}
+        matched = [row for row in rows if _memory_matches(row, subject, contains, kind, pinned)]
+        shown = A.memory_order(matched)[:cap]
+        answer: dict[str, Any] = {
+            "available": True,
+            "source": self.NAME,
+            "rows": shown,
+            "count": len(shown),
+            "window_count": len(rows),
+            "truncated": len(matched) > cap,
+            "fetch_truncated": more,
+            "window": {"start": start_date, "end": end},
+            "order": (
+                "pinned first, then open follow_ups by due_at, then newest; "
+                "importance ranks inside each group"
+            ),
+        }
+        if not shown:
+            answer["note"] = (
+                "this account has no memory rows in the window"
+                if not rows
+                else "none of the rows in the window match these filters"
+            )
+        return answer
+
     def tools(self) -> list[Any]:
-        return [self.get_medicine_logs, self.get_labs, self.get_health_timeline]
+        return [self.get_medicine_logs, self.get_labs, self.get_health_timeline, self.get_memory]
+
+
+def settings_disabled(settings: Settings) -> bool:
+    """Whether the settings page switches the memory block off, so a memory read is refused."""
+    return not settings.context_enabled("memory")
+
+
+def _slug(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", value.strip().casefold()).strip("-")
+
+
+def _memory_matches(
+    row: dict[str, Any],
+    subject: str | None,
+    contains: str | None,
+    kind: str | None,
+    pinned: bool | None,
+) -> bool:
+    """Whether one row answers the lookup: equality on subject, kind and pinned, text by search."""
+    if subject is not None and _slug(str(row.get("subject") or "")) != _slug(subject):
+        return False
+    if kind is not None and str(row.get("kind") or "").casefold() != kind.strip().casefold():
+        return False
+    if pinned is not None and bool(row.get("pinned")) is not pinned:
+        return False
+    if contains is not None:
+        wanted = contains.strip().casefold()
+        text = f"{row.get('subject') or ''} {row.get('statement') or ''}".casefold()
+        return wanted in text
+    return True
 
 
 def _substance(row: dict[str, Any], names: dict[int, str]) -> str | None:
@@ -631,7 +807,7 @@ def _newest_first(rows: list[dict[str, Any]], tz: str) -> list[dict[str, Any]]:
     of UTC an event dated tomorrow loses to a dose taken late tonight. A row
     whose day or stamp cannot be parsed keeps its place at the end.
     """
-    days = _local_days(rows, tz)
+    days = local_days(rows, tz)
     stamps = pd.to_datetime(
         pd.Series([str(row.get("at") or row.get("date") or "") for row in rows], dtype="string"),
         format="ISO8601",
@@ -649,7 +825,7 @@ def _newest_first(rows: list[dict[str, Any]], tz: str) -> list[dict[str, Any]]:
     return [row for _day, _stamp, _index, row in dated] + undated
 
 
-def _local_days(rows: list[dict[str, Any]], tz: str) -> list[str]:
+def local_days(rows: list[dict[str, Any]], tz: str) -> list[str]:
     """The installation-local calendar day each row happened on.
 
     A date-only value is already a local date; a timestamp is converted to `tz`

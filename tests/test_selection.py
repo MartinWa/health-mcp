@@ -288,5 +288,6 @@ def test_single_metric_source_tools_are_refused_when_their_metric_is_disabled(
 
     stub.__name__ = tool_name
     out = run(_selection(stub, settings)())
-    assert set(out) == {"error"}
+    assert set(out) == {"error", "reason"}
+    assert out["reason"] == "disabled"
     assert code in out["error"]

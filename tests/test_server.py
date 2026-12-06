@@ -58,6 +58,23 @@ def test_both_sources_registers_exactly_the_documented_surface(tmp_path):
     assert registered(mcp) == tools_module.names(settings)
 
 
+def test_a_read_only_install_with_every_source_registers_thirty_seven_tools(tmp_path):
+    """Four source modules expose 24 tools, `get_memory` makes 25, and 12 composites register."""
+    from helpers import all_settings
+
+    settings = all_settings(
+        tmp_path, omron_api_url="https://omron.example.com", omron_api_token="omron-token"
+    )
+
+    names = registered(create_server(settings))
+
+    assert len(names) == 37
+    assert "get_memory" in names
+    assert "health_info_create" not in names
+    # The generator still counts the write tool unconditionally: the one known gap.
+    assert len(tools_module.names(None, all_sources=True)) == 38
+
+
 def test_strong_only_install_registers_no_openwearables_tools(tmp_path):
     mcp = create_server(strong_settings(tmp_path))
     names = registered(mcp)

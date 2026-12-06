@@ -312,7 +312,8 @@ def disabled_tool_error(tool_name: str, disabled: Iterable[str]) -> dict[str, st
             return {
                 "error": (
                     f"{code} is intentionally not recorded: it is switched off on the settings page"
-                )
+                ),
+                "reason": "disabled",
             }
     return None
 

@@ -1576,3 +1576,94 @@ def body_composition(
         "recorded upstream and are never averaged."
     )
     return out
+
+
+MEMORY_FIELDS: tuple[str, ...] = (
+    "id",
+    "kind",
+    "subject",
+    "statement",
+    "observed_at",
+    "due_at",
+    "valid_until",
+    "pinned",
+    "importance",
+    "status",
+    "corrects_id",
+)
+# 25 rows of a 280-character statement is already 13 KB, so the lookup stops there.
+MEMORY_ROWS = 25
+MEMORY_PROFILE_ROWS = 6
+
+
+def memory_row(row: Mapping[str, Any]) -> dict[str, Any]:
+    """One memory row with the fields a reader needs, and none of the free text it cannot filter."""
+    return {key: row.get(key) for key in MEMORY_FIELDS}
+
+
+def _importance(row: Mapping[str, Any]) -> int:
+    value = row.get("importance")
+    return value if isinstance(value, int) and not isinstance(value, bool) else 99
+
+
+def _memory_tier(row: Mapping[str, Any]) -> int:
+    """0 pinned, 1 an open follow-up, 2 the rest: the owner's emphasis, then the owed answer."""
+    if row.get("pinned"):
+        return 0
+    if str(row.get("kind") or "") == "follow_up" and str(row.get("status") or "active") == (
+        "active"
+    ):
+        return 1
+    return 2
+
+
+def memory_order(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Pinned first, then open follow-ups by `due_at`, then newest, `importance` inside a tier."""
+    tiers: dict[int, list[dict[str, Any]]] = {0: [], 1: [], 2: []}
+    for row in rows:
+        tiers[_memory_tier(row)].append(memory_row(row))
+    for tier in (0, 2):
+        # Newest first, with `importance` breaking ties: the owner's own ranking orders rows
+        # of one day, and never pushes an old claim above a recent one.
+        tiers[tier].sort(key=_importance)
+        tiers[tier].sort(key=lambda row: str(row.get("observed_at") or ""), reverse=True)
+    tiers[1].sort(key=lambda row: (str(row.get("due_at") or "9999-12-31"), _importance(row)))
+    return [*tiers[0], *tiers[1], *tiers[2]]
+
+
+def memory_head(rows: Sequence[Mapping[str, Any]], cap: int) -> list[dict[str, Any]]:
+    """The rows a profile block shows, one pinned and one follow-up slot reserved.
+
+    A reserved slot is what keeps the block from contradicting the counts beside it: a
+    summary saying one follow-up is open can never sit next to a block showing none.
+    """
+    ordered = memory_order(rows)
+    reserved = [
+        candidates[:1]
+        for candidates in (
+            [row for row in ordered if _memory_tier(row) == 0],
+            [row for row in ordered if _memory_tier(row) == 1],
+        )
+    ]
+    kept = [row for group in reserved for row in group]
+    for row in ordered:
+        if len(kept) >= cap:
+            break
+        if not any(row is item for item in kept):
+            kept.append(row)
+    return kept[:cap]
+
+
+def checkin_subjective(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """A day's own 1-5 ratings, null where the owner left one empty, and its scale.
+
+    Symptom severity in the same service is 0-10, so the scale travels with the numbers.
+    """
+    row = dict(rows[0]) if rows else {}
+    out: dict[str, Any] = {
+        key: row.get(key)
+        for key in ("energy", "mood", "soreness", "stress", "sleep_quality", "hunger")
+    }
+    out["note"] = row.get("note")
+    out["scale"] = "1-5"
+    return out

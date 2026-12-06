@@ -312,18 +312,20 @@ class SiblingClient:
         *,
         page_size: int = 200,
         max_pages: int = 20,
+        deadline: float | None = None,
     ) -> tuple[list[dict[str, Any]], bool]:
         """Read a collection to exhaustion or to the cap.
 
         Returns `(items, truncated)`. A page that fails raises, so a caller sees the
         error rather than a short list; `truncated` is true when the cap, the total
-        deadline or an unusable `has_more` left the read unfinished.
+        deadline or an unusable `has_more` left the read unfinished. `deadline` is a
+        composite's remaining budget for this one read, so several reads share one clock.
         """
         items: list[dict[str, Any]] = []
         offset = 0
         size = max(1, min(page_size, MAX_PAGE_SIZE))
         loop = asyncio.get_running_loop()
-        stop = loop.time() + self.deadline
+        stop = loop.time() + (self.deadline if deadline is None else deadline)
         for _ in range(max_pages):
             remaining = stop - loop.time()
             if remaining <= 0:

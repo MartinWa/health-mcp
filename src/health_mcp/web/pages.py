@@ -18,6 +18,7 @@ from fastmcp import FastMCP
 
 from health_mcp import priority, runtime
 from health_mcp.config import (
+    CONTEXT_BLOCKS,
     SOURCE_DISPLAY,
     SOURCE_FIELDS,
     WRITE_COLLECTIONS,
@@ -391,6 +392,33 @@ def _priority(document: SettingsDocument) -> str:
     return "".join(parts)
 
 
+def _context(document: SettingsDocument) -> str:
+    """The health-info blocks the agent is served: a ticked box is one, and none is off.
+
+    Polarity is the opposite of the writes card on purpose: a read cannot lose data, so an
+    install that upgrades with no `context` key serves every block.
+    """
+    off = set(document.context.disabled)
+    parts: list[str] = [
+        '<section class="group" aria-labelledby="context-h">'
+        '<h2 id="context-h">Context</h2>'
+        '<p class="lede">What get_profile and the per-day tools read from health-info. '
+        "Unticked means switched off: the block says so with a reason instead of making "
+        "the request.</p>"
+        '<div class="checks" role="group" aria-labelledby="context-h">',
+    ]
+    for name in CONTEXT_BLOCKS:
+        ident = f"context-{name}"
+        checked = "" if name in off else " checked"
+        parts.append(
+            f'<label class="check" for="{ident}">'
+            f'<input id="{ident}" type="checkbox" name="context.block" value="{name}"{checked}>'
+            f"<span>{html.escape(name)}</span></label>"
+        )
+    parts.append("</div></section>")
+    return "".join(parts)
+
+
 def _writes(document: SettingsDocument) -> str:
     """The collections the write tool may fill: a ticked box is one, and none is off."""
     chosen = set(document.writes.collections)
@@ -425,8 +453,15 @@ def settings_form(
         f'<input type="hidden" name="csrfmiddlewaretoken" value="{html.escape(csrf)}">',
         '<div class="page-head"><h1>Settings</h1>'
         '<p class="lede">What this installation serves, and which source wins a day. '
-        "Saving applies the change to the running server.</p></div>",
+        "Saving applies the change to the running server.</p>"
+        '<nav class="jump" aria-label="Sections">'
+        '<a class="action" href="#categories-h">Categories</a>'
+        '<a class="action" href="#context-h">Context</a>'
+        '<a class="action" href="#priority-h">Priority</a>'
+        '<a class="action" href="#writes-h">Writes</a>'
+        "</nav></div>",
         _categories(document, availability),
+        _context(document),
         _priority(document),
         _writes(document),
         '<div class="actions"><button class="primary" type="submit">Save changes</button>'
@@ -579,8 +614,8 @@ def settings_from_form(form: Any, current: SettingsDocument) -> SettingsDocument
     Every metric a source can win is ranked in full: a rank left empty, a source ranked
     twice or one the document switches off is refused, so a save cannot leave a day
     without its order and the stored block never names a source that will not run. The
-    writes block is the page's too, so a collection the box did not tick is dropped here
-    and the document validator is what names an unknown one.
+    writes block and the context blocks are the page's too, so a box the form did not tick
+    is dropped here and the document validator is what names an unknown one.
     """
     raw = current.model_dump(mode="json")
     raw["categories"] = {
@@ -596,6 +631,8 @@ def settings_from_form(form: Any, current: SettingsDocument) -> SettingsDocument
     raw["priority"] = chosen_order
     ticked = form.getlist("writes.collection")
     raw["writes"] = {"collections": [name for name in WRITE_COLLECTIONS if name in ticked]}
+    ticked_blocks = form.getlist("context.block")
+    raw["context"] = {"disabled": [name for name in CONTEXT_BLOCKS if name not in ticked_blocks]}
     return SettingsDocument.model_validate(raw)
 
 
