@@ -82,16 +82,6 @@ def revoke(token: Token) -> Token:
     return token
 
 
-def token_identity(digest: str) -> str | None:
-    """`username:token-name` for the one live token with this digest, or None.
-
-    `digest` is unique, so an unknown bearer token costs one indexed probe instead of
-    a scan of every token in the table.
-    """
-    token = _live_token(digest)
-    return None if token is None else f"{token.user.username}:{token.name}"
-
-
 def token_identity_for(digest: str, account_pk: int) -> str | None:
     """`username:token-name` for this one account's live token with this digest, or None.
 

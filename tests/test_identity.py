@@ -314,11 +314,13 @@ def test_a_page_reads_the_signed_in_accounts_own_server(tmp_path, monkeypatch):
 
 
 def test_a_page_still_answers_for_an_account_with_no_app_yet(tmp_path, monkeypatch):
+    """With no gateway at all there is nothing to ask, and the page must still render."""
     settings = prepared(tmp_path, monkeypatch)
     configured(A)
     monkeypatch.setattr("health_mcp.sources.build_sources", fake_sources)
     build(settings)
     late = configured(B)
+    runtime.reset()
 
     assert run(pages.availability(late)) == {}
 
@@ -409,6 +411,7 @@ def test_a_page_builds_a_late_accounts_server(tmp_path, monkeypatch):
     late = configured(B)
     assert runtime.mcp_for(late) is None
 
-    run(pages.availability(late))
+    checklist = run(pages.availability(late))
 
     assert runtime.mcp_for(late) is not None
+    assert checklist["omron"] == pages.REACHABLE

@@ -23,7 +23,7 @@ from asgiref.sync import sync_to_async
 from . import runtime
 from .config import Settings, hash_token, load_settings, process_settings
 from .log import configure_logging
-from .mcp_auth import DatabaseTokenVerifier, stored_account
+from .mcp_auth import DatabaseTokenVerifier, account_is_active, stored_account
 from .server import create_server
 from .sources.base import Source
 from .store import CacheStore
@@ -144,6 +144,7 @@ class Gateway:
         self.hosts: list[asyncio.Task[None]] = []
         self.stopping = asyncio.Event()
         self.build_lock = asyncio.Lock()
+        self.serving = False
 
     def _build(self, user: Any) -> Any:
         """One app, over that account's own settings, its own cache and its own verifier."""
@@ -200,8 +201,10 @@ class Gateway:
                 {"type": "lifespan.startup.failed", "message": f"{type(exc).__name__}: {exc}"}
             )
             return
+        self.serving = True
         await send({"type": "lifespan.startup.complete"})
         await receive()
+        self.serving = False
         await self.exit_stack.aclose()
         self.stopping.set()
         await asyncio.gather(*self.hosts, return_exceptions=True)
@@ -257,7 +260,11 @@ class Gateway:
             app = self.apps.get(account.pk)
             if app is None:
                 app = await sync_to_async(self._build, thread_sensitive=True)(account)
-                await self._host(app)
+                # Hosting it means holding its lifespan open until the shutdown, which
+                # only makes sense while this process is serving: outside one, the loop
+                # that would hold it is torn down as soon as the caller returns.
+                if self.serving:
+                    await self._host(app)
                 self.apps[account.pk] = app
             return app
 
@@ -270,19 +277,12 @@ class Gateway:
         if bound is not None:
             # The binding holds the account this process started with, so a deactivation in
             # the admin has to be re-read rather than trusted from that object.
-            if await sync_to_async(_still_active, thread_sensitive=True)(bound.pk):
+            if await sync_to_async(account_is_active, thread_sensitive=True)(bound.pk):
                 return bound
             return None
         if digest in self.bindings:
             return None
         return await sync_to_async(stored_account, thread_sensitive=True)(digest)
-
-
-def _still_active(pk: int) -> bool:
-    """Whether this account is still an active one, read fresh from the table."""
-    from django.contrib.auth.models import User
-
-    return User.objects.filter(pk=pk, is_active=True).exists()
 
 
 def _bearer_digest(scope: Mapping[str, Any]) -> str | None:

@@ -41,6 +41,10 @@ class DatabaseTokenVerifier(TokenVerifier):
         digest = hash_token(token)
         for candidate, expected in self.digests.items():
             if secrets.compare_digest(digest, expected):
+                if self.account is not None and not await sync_to_async(
+                    account_is_active, thread_sensitive=True
+                )(self.account.pk):
+                    return None
                 return AccessToken(token=token, client_id=candidate, scopes=[])
         if self.account is None:
             return None
@@ -52,11 +56,11 @@ class DatabaseTokenVerifier(TokenVerifier):
         return AccessToken(token=token, client_id=identity, scopes=[])
 
 
-def stored_identity(digest: str) -> str | None:
-    """`username:token-name` for the live stored token with this digest, or None."""
-    from health_mcp.web.models import token_identity
+def account_is_active(pk: int) -> bool:
+    """Whether this account is still an active one, read fresh from the table."""
+    from django.contrib.auth.models import User
 
-    return _read(token_identity, digest)
+    return User.objects.filter(pk=pk, is_active=True).exists()
 
 
 def stored_identity_for(digest: str, account_pk: int) -> str | None:

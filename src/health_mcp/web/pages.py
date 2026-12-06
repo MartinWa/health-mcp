@@ -654,10 +654,12 @@ async def availability(user: Any) -> dict[str, str]:
     mcp = runtime.mcp_for(user)
     if mcp is None and runtime.gateway is not None:
         try:
-            mcp = await runtime.gateway.ensure(user)
+            # `ensure` answers the ASGI app it wraps; the checklist asks the server itself.
+            await runtime.gateway.ensure(user)
         except Exception as exc:
             log.warning("no server for %s yet: %s", getattr(user, "username", "?"), exc)
             return {}
+        mcp = runtime.mcp_for(user)
     if mcp is None:
         return {}
     return await _availability(mcp)

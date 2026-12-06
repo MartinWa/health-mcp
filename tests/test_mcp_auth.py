@@ -12,7 +12,7 @@ from django.utils import timezone
 
 from health_mcp.config import hash_token
 from health_mcp.mcp_auth import DatabaseTokenVerifier
-from health_mcp.web.models import issue, revoke, token_identity
+from health_mcp.web.models import issue, revoke, token_identity_for
 
 # The token check reads the table from a worker thread, so each test commits.
 pytestmark = pytest.mark.django_db(transaction=True)
@@ -126,7 +126,7 @@ def test_a_database_error_is_refused_not_raised(
     assert "token table unavailable" in caplog.text
 
 
-def test_an_environment_token_asks_the_database_nothing(
+def test_an_environment_token_asks_the_token_table_nothing(
     django_assert_num_queries, verifier: DatabaseTokenVerifier
 ) -> None:
     with django_assert_num_queries(0):
@@ -144,14 +144,16 @@ def test_the_lookup_is_one_indexed_probe_rather_than_a_scan(
     digest = hash_token(secret)
 
     with django_assert_num_queries(1) as captured:
-        assert token_identity(digest) == f"{USER}:synthetic-laptop"
+        assert token_identity_for(digest, member.pk) == f"{USER}:synthetic-laptop"
 
     assert "digest" in captured.captured_queries[0]["sql"]
 
 
-def test_the_lookup_of_an_unknown_digest_is_one_probe(django_assert_num_queries) -> None:
+def test_the_lookup_of_an_unknown_digest_is_one_probe(
+    django_assert_num_queries, member: User
+) -> None:
     with django_assert_num_queries(1):
-        assert token_identity(hash_token(WRONG)) is None
+        assert token_identity_for(hash_token(WRONG), member.pk) is None
 
 
 def test_the_verifier_asks_the_table_once_per_token_and_never_scans_it(
