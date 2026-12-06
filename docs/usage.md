@@ -1,0 +1,305 @@
+# Usage
+
+Health MCP is a FastMCP server over Django that unifies personal health data from four
+optional upstream APIs — Open Wearables, strong-data, health-info and omron-data —
+behind about forty read-only analysis tools and one write tool. It runs over stdio for
+an MCP client on the same machine, or as a container behind a reverse proxy taking
+bearer tokens. The browser side is small on purpose: three pages that configure the
+server, and nothing that renders the health data itself — the MCP client is the reader.
+
+This page follows the order a new installation meets them: an account, the sources
+page, the settings page, a token, a connected client, and then the tools themselves.
+[API](api.md) is the contract behind every tool name this page mentions.
+
+## Accounts
+
+Every account is created by an administrator. The first one is made from the machine
+that runs the server, with both key environment variables set:
+
+```sh
+uv run python manage.py migrate
+uv run python manage.py createsuperuser
+```
+
+Log in at `/accounts/login/`. Sessions are Django's own, stored in the database; there
+is no self-service registration and no password reset by e-mail.
+
+Five wrong passwords for one username, or from one address, pause sign-in for 15
+minutes, and the right password is refused until the pause ends
+([django-axes](https://github.com/jazzband/django-axes), DB-backed). `/admin/` is for
+staff only and holds the accounts and the lockout records — nothing else; the server's
+own configuration lives on `/sources` and `/settings`, not in the admin.
+
+The site root `/` redirects: to `/settings` when you are signed in, to the login page
+when you are not. `/healthz`, `/static/app.css`, the admin's static files and the
+login and logout views are the only anonymous paths.
+
+## What the server is
+
+One process serves both halves. In HTTP mode a single ASGI app routes `/mcp` to
+FastMCP and everything else to Django; in stdio mode the same boot path migrates the
+database and then hands the transport to the client. Both transports refuse to start
+without `HEALTH_MCP_SECRET_KEY` and `HEALTH_MCP_ENCRYPTION_KEYS`
+([quick start](../README.md#quick-start)); the boot migrates the database first, so
+even stdio needs them.
+
+Accounts, sessions, bearer tokens, source tokens and the settings document all live in
+one SQLite file under the data directory. No environment variable configures a source:
+a source is entered on `/sources` and nowhere else, so a rotated credential cannot hide
+in a `.env` the page does not show.
+
+## Configuring sources
+
+`/sources` holds one card per upstream: `omron` (omron-data), `openwearables`
+(Open Wearables), `strong` (strong-data) and `records` (health-info). Each card is
+collapsed until you follow its *Edit* link, which opens the form for that one source.
+
+A card carries:
+
+- **URL** — the upstream API's base URL. Every source needs one.
+- **User ID** (Open Wearables) or **Owner ID** (strong-data) — the identity to read
+  as, where the upstream requires one.
+- **Token** — the API token, typed into a password field. It is written to its own
+  database row, encrypted at rest with Fernet under the first key of
+  `HEALTH_MCP_ENCRYPTION_KEYS`; the settings document itself never holds a token. An
+  empty box keeps the token already stored; *Clear the stored token* removes it.
+- **Enabled** — the switch. Saving an enabled source without its required fields is
+  refused and names what is missing.
+
+The card head shows one badge: `reachable` or `unreachable` from the running server's
+own status check, `not configured` when the source cannot run, `off` when the switch
+is off, and `unknown` when the check did not answer in time. A stored token the
+current key ring cannot decrypt reads as `unreadable with this key`, not `set`: this
+happens after the key list was rotated, and the remedy is to enter the token again.
+
+A save reloads the sources live — the running server rebuilds its tool list without a
+restart, and the page answers *Applied. Reconnect the client if it still shows the old
+tools.* A source switched off is skipped, and the reason it is skipped shows up in
+`get_status` under `skipped`.
+
+## Settings
+
+`/settings` edits the settings document: validated JSON stored in one database row,
+written by this page and read by everything else. The page is one form with four
+sections — Categories, Context, Priority, Writes — and a single *Save changes* button;
+*Saving applies the change to the running server.*
+
+### Categories
+
+Categories are the kinds of data this installation serves. Sixteen codes exist; the
+page groups them as Body, Activity and sleep, Training, and Records. A ticked box is
+served; unticked means intentionally not recorded.
+
+A switched-off category costs more than its own tools: the tools whose whole payload
+is that category refuse with `reason: "disabled"`, and its answer keys are dropped
+from every other answer, with `suppressed_categories` naming what was lost. The point
+is that the agent stops asking: an answer with the field missing reads as a setting,
+not as a defect.
+
+The document stores this as `categories.disabled`, a deny list of category codes.
+The spelling `metrics` is accepted as the older name for the same block.
+
+### Context
+
+Context is the health-info half of the same idea: six blocks — `allergies`,
+`conditions`, `injuries`, `checkins`, `environment`, `memory` — each with its own
+tick. Polarity is the opposite of the categories card: here the document stores
+`context.disabled`, and an installation that lists nothing serves every block,
+because a read cannot lose data.
+
+A disabled block makes no request at all: tools that would read it answer
+`available: false` with `reason: "disabled"`, and `get_status` names the switched-off
+blocks in top-level `disabled_blocks`.
+
+One conflict is refused at validation: a block in both `context.disabled` and
+`writes.collections` fails the save with *the agent could write what it cannot read
+back*. Allow a write only to a block the agent can also read.
+
+### Priority and resolver
+
+Three categories can be filled by more than one source: `body_weight` (omron,
+openwearables, records), `body_fat_pct` (omron, records) and `blood_pressure`
+(omron, records). The Priority section holds one rank per source for each of them,
+best first.
+
+The resolver is per local day, never an average: the first source in the order that
+has a value for that day wins the whole day. Two devices' readings on one day never
+merge into one figure, and a change of winning source mid-window is reported rather
+than smoothed — a multi-day change of source surfaces as a `seam` with the step
+between the two sides, and a single-day fallback (a missed sync, say) is counted in
+`switches`. Every answer from the merged tools carries `order`, `rows_by_source`,
+`seams` and `switches` so a jump in the series can be traced to its source; [API](api.md#answer-conventions)
+lists the fields. `seams` and `switches` are information, not errors: the scale
+measures, the other source stores, and the series says which did what.
+
+A source the order names but that cannot supply the metric is reported in
+`unavailable_sources` or `failed_sources` rather than read as a gap, so a mis-set
+setting never looks like missing data. A switched-off source drops out of the ranks
+the page offers; a rank left empty or a source ranked twice is refused at save.
+
+### Writes
+
+`writes.collections` is the allow list of health-info collections the write tool may
+fill: goals, programs, events, conditions, injuries, doses, measurements, symptoms,
+checkins, notes, appointments, memory — twelve in all. The list is the switch: an
+empty list means writes are off, and the write tool is not registered at all. There
+is no separate on/off key; a legacy `writes.enabled` in an old document is dropped,
+and an install that had it off keeps zero collections.
+
+The write/read conflict rule from the Context section applies here: name a collection
+in both lists and the save is refused.
+
+### Saving
+
+A save writes the document and, when the page is `/sources`, the token, in one
+transaction; the running server then reloads the sources and reconciles the
+registered tool list — tools of sources that went away are disabled, tools of new
+ones appear. Clients are told the list changed; reconnect to pick it up.
+A refusal re-renders the page with the reason and changes nothing.
+
+## Tokens
+
+`/tokens` issues per-user bearer tokens for `/mcp`. Give a token a name you will
+recognise (unique per account, at most 64 characters) and an optional expiry of 1 to
+3650 days; leave the expiry empty for one that does not expire on its own.
+
+Only a SHA-256 digest of the secret and its first 8 characters are stored, so the
+secret exists only in the response that created it: it is shown once, through the
+session, and cannot be recovered afterwards. Replace a lost secret with a new token.
+
+Revoke stops a token on its next request; the row stays as history. There is no
+delete, because the row is the record that the token existed.
+
+## Connecting an MCP client
+
+Two transports:
+
+```sh
+# stdio: the client on the same machine spawns the server
+uv run python -m health_mcp.server
+
+# streamable HTTP: the container behind a proxy, bearer auth on /mcp
+# http://127.0.0.1:8000/mcp  with  Authorization: Bearer <secret>
+```
+
+`/mcp` takes the `Authorization: Bearer` header only. The token is verified against
+the environment digests first (`MCP_BEARER_TOKENS` as `name:sha256hex` pairs, or a
+single `MCP_BEARER_TOKEN` hashed to the name `default`), then against the Token table
+behind `/tokens`; the client id a server log sees is the configured name or
+`username:token-name`. Anonymous access is limited to `/healthz` and the static and
+login paths. `MCP_PATH` defaults to `/mcp` and may not shadow the Django pages.
+
+Which tools a client should see is decided per client, not per connection: the server
+registers every tool of every configured source, and the two exposure sets — `health`
+and `health-coach` — say which subset each client persona gets. The health-coach set
+adds adherence, goals, readiness, workload, medicine impact, the deeper Open
+Wearables reads and the write tool; [API](api.md#exposure-sets) lists both sets and
+the command that prints them.
+
+## Composite tools
+
+Start with the composites; they answer the questions the per-source tools would need
+several calls for, and they say what is missing instead of answering with a quiet
+subset:
+
+- `get_overview` — one window, one answer: weight, sleep, activity, recovery,
+  workouts, lifting. `missing` names the sources that are not configured; a block
+  that failed is reported, not dropped.
+- `get_daily_checkin` — one day: sleep hours, workout minutes, recovery score,
+  weight, lifting volume, and the day's own check-in answers under `subjective`.
+- `get_readiness` — per day: recovery, sleep, prior-day lifting volume, and how the
+  day felt on the owner's own 1-5 scale, so a hard session against soreness 5 is
+  visible as the trade it is.
+- `get_profile` — the authored context, below.
+- `get_sleep_training_correlation` — lifting volume against sleep, with the lag in
+  days (0-7, default 1).
+
+When data looks stale, call `refresh_cache`. Cached responses are fresh for 5
+minutes — a fixed policy, not a setting — and `refresh_cache` clears one source's
+namespace (`source: "all"` clears every one); the next query re-fetches. It is the
+one destructive tool, and its annotations say so. `get_data_quality` reports, per
+source, how old the newest cached entry is against that 5-minute window, which is a
+hint about freshness and not a promise about the entry a particular query will read.
+
+Two fields tell you what a setting removed rather than what failed:
+
+- `suppressed_categories` — the switched-off categories whose answer keys were
+  dropped from this answer. The rest of the payload is intact; the named categories
+  are the gap.
+- `disabled_blocks` (on `get_status`, top level) — the context blocks switched off on
+  the settings page. Tools that would read one answer `available: false`,
+  `reason: "disabled"`, and make no request.
+
+## Authored context
+
+`get_profile` reads what health-info holds about the person rather than the body:
+goals, the current programme, regimen, the constraint state, the memory counts, and
+what is not recorded yet. `include` selects blocks — `context`, `environment`,
+`memory`, `constraints` — and defaults to all four; `context` is always fetched,
+because the memory counts, the gap list and the person block come from that one call.
+
+Each block answers with a discriminator: `available: true` and `state: "present"` or
+`"none"` when it was read, or `available: false` with a `reason` — `unfilled` (the
+owner never recorded it), `disabled` (switched off on the settings page),
+`unconfigured` (health-info is not set up on `/sources`) or `unavailable` (with the
+error). An omitted block and an empty one therefore never look alike, and `included`
+names the blocks that answered. Rows are capped, and `capped` names a block this
+server cut; `fetch_truncated` means upstream had more rows than were read. The whole
+composite runs under one 25-second deadline. The environment block serves gym access,
+equipment, work pattern and load, cooking facilities and notes; the substance and
+region fields of the upstream page are deliberately never read.
+
+`get_memory` is the lookup into what was concluded before: pinned rows first, then
+open follow-ups by due date, then newest, filtered by `subject`, `contains`, `kind`
+or `pinned`. It keeps at most 25 rows; `truncated` means this read kept fewer rows
+than it matched and `fetch_truncated` means upstream had more pages, and the two are
+kept apart because one is a filter and the other is a page ceiling.
+
+## Writing with health_info_create
+
+`health_info_create(fields, collection)` is the one write tool, and it exists only
+when `writes.collections` is non-empty and health-info is configured. It POSTs one
+row into one collection; nothing in this server updates or deletes.
+
+What belongs where: `memory` holds the agent's own conclusions, `symptoms` and
+`checkins` hold events, `measurements` holds numbers, and the rest follow health-info's
+own documentation. Three refusals are worth knowing before the first write:
+
+- A collection the settings document does not allow is refused with an error that
+  names the settings page. This is the allow list at work, not a bug.
+- A `memory` row carrying `pinned` is refused: pinning is the owner's own gesture,
+  and the agent does not make it. Write the row without the field.
+- A `measurements` row is validated locally before anything is sent: a metric code
+  health-info does not list, or a shape the registry does not allow for that code,
+  comes back as a refusal naming the field, not as an upstream traceback. An upstream
+  `422` names the field too.
+
+One carve-out lets stored data change: a row carrying `corrects_id` names an existing
+row, and health-info supersedes that row. This is the only way data already written
+is ever replaced, and it is still a POST — the server appends a correcting row and
+lets health-info do the superseding.
+
+## From a token
+
+```sh
+# list the tools this deployment registers, for one exposure set
+uv run python -m health_mcp.tools --names --agent health-coach
+
+# the authoritative full surface, whatever is configured right now
+uv run python -m health_mcp.tools --names --all-sources
+```
+
+A minimal client conversation over streamable HTTP:
+
+```sh
+curl -fsS -H "Authorization: Bearer <secret>" \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  https://health-mcp.example.com/mcp \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+```
+
+Every tool answer is JSON; the conventions it follows — dates, caps, the resolver
+provenance fields, the error shape — are in [API](api.md#answer-conventions). The
+settings page this document describes writes the document the tools read; when an
+answer says `disabled`, the fix is a tick on `/settings` or `/sources`, not a retry.
