@@ -57,28 +57,33 @@ class DatabaseTokenVerifier(TokenVerifier):
 
 
 def account_is_active(pk: int) -> bool:
-    """Whether this account is still an active one, read fresh from the table."""
+    """Whether this account is still an active one, read fresh from the table.
+
+    A read that fails answers not-active: this is an authorization question, so it
+    fails closed and costs a 401 rather than a 500.
+    """
     from django.contrib.auth.models import User
 
-    return User.objects.filter(pk=pk, is_active=True).exists()
+    active = _guarded(lambda value: User.objects.filter(pk=value, is_active=True).exists(), pk)
+    return active is True
 
 
 def stored_identity_for(digest: str, account_pk: int) -> str | None:
     """`username:token-name` for that account's live stored token, or None."""
     from health_mcp.web.models import token_identity_for
 
-    return _read(token_identity_for, digest, account_pk)
+    return _guarded(token_identity_for, digest, account_pk)
 
 
 def stored_account(digest: str) -> Any | None:
     """The account the live stored token with this digest belongs to, or None."""
     from health_mcp.web.models import token_account
 
-    return _read(token_account, digest)
+    return _guarded(token_account, digest)
 
 
-def _read(read: Callable[..., Any], digest: str, *args: Any) -> Any:
-    """Read the token table in a worker thread and refuse it rather than raise.
+def _guarded(read: Callable[..., Any], *args: Any) -> Any:
+    """Run an authorization read in a worker thread and refuse it rather than raise.
 
     The connection is that thread's own, so it can be stale after a database restart
     and stay broken for the rest of the process without this.
@@ -87,7 +92,7 @@ def _read(read: Callable[..., Any], digest: str, *args: Any) -> Any:
 
     try:
         close_old_connections()
-        return read(digest, *args)
+        return read(*args)
     except Error:
-        log.warning("token table unavailable; refusing the tokens stored there")
+        log.warning("the database was unavailable while authorizing this request")
         return None

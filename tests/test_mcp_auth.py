@@ -123,7 +123,25 @@ def test_a_database_error_is_refused_not_raised(
     with caplog.at_level(logging.WARNING):
         assert verify(verifier, WRONG) is None
 
-    assert "token table unavailable" in caplog.text
+    assert "was unavailable while authorizing" in caplog.text
+
+
+def test_a_failed_account_read_answers_not_active(monkeypatch) -> None:
+    """A liveness check that cannot read the table refuses, not raises.
+
+    A raise here would be a 500 on an environment token whose account cannot be read.
+    """
+    from django.contrib.auth.models import User
+    from django.db import OperationalError
+
+    from health_mcp.mcp_auth import account_is_active
+
+    def unreadable(*args, **kwargs):
+        raise OperationalError("unable to open database file")
+
+    monkeypatch.setattr(User.objects, "filter", unreadable)
+
+    assert account_is_active(1) is False
 
 
 def test_an_environment_token_asks_the_token_table_nothing(
