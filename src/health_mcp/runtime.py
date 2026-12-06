@@ -19,6 +19,7 @@ if TYPE_CHECKING:
 
 apps: dict[int, FastMCP] = {}
 settings: Settings | None = None
+gateway: Any = None
 
 
 def register(user: Any, app: FastMCP) -> None:
@@ -32,6 +33,7 @@ def mcp_for(user: Any) -> FastMCP | None:
 
 
 def reset() -> None:
-    global settings
+    global settings, gateway
     apps.clear()
     settings = None
+    gateway = None

@@ -35,10 +35,10 @@ from health_mcp.web.source_config import set_source_config
 # The token check and the account lookup read the table from a worker thread.
 pytestmark = pytest.mark.django_db(transaction=True)
 
-SECRET = "synthetic-identity-key-0123456789abcdef"
+SECRET = "synthetic-" * 4
 A = "synthetic-identity-a"
 B = "synthetic-identity-b"
-ENV_TOKEN = "synthetic-environment-token"
+ENV_TOKEN = "synth-env"
 
 
 def run(coro):
@@ -58,19 +58,25 @@ def build(settings: Settings) -> Gateway:
     return app
 
 
+OMRON_URLS = {A: "https://omron-a.test", B: "https://omron-b.test"}
+OW_URLS = {A: "https://ow-a.test", B: "https://ow-b.test"}
+TOKENS = {A: "synth-a", B: "synth-b"}
+OW_TOKENS = {A: "synth-ow-a", B: "synth-ow-b"}
+
+
 def configured(username: str, *, openwearables: bool = False, off: str = "sleep") -> Any:
     """One account with its own omron, its own switches and, when asked, its own ow."""
     account = owner(username)
-    sources: dict[str, Any] = {"omron": {"url": f"https://omron-{username}.test"}}
+    sources: dict[str, Any] = {"omron": {"url": OMRON_URLS[username]}}
     if openwearables:
-        sources["openwearables"] = {"url": f"https://ow-{username}.test", "user_id": "user-1"}
+        sources["openwearables"] = {"url": OW_URLS[username], "user_id": "user-1"}
     save_settings(
         account,
         SettingsDocument.model_validate({"sources": sources, "categories": {"disabled": [off]}}),
     )
-    set_source_config(account, "omron", token=f"synthetic-omron-{username}")
+    set_source_config(account, "omron", token=TOKENS[username])
     if openwearables:
-        set_source_config(account, "openwearables", token=f"synthetic-ow-{username}")
+        set_source_config(account, "openwearables", token=OW_TOKENS[username])
     return account
 
 
@@ -173,10 +179,10 @@ def test_a_token_reads_only_its_own_accounts_sources(tmp_path, monkeypatch):
     status_b = call(app, token_b, "get_status")
 
     assert list(status_a["sources"]) == ["omron"]
-    assert status_a["sources"]["omron"]["url"] == f"https://omron-{A}.test"
+    assert status_a["sources"]["omron"]["url"] == OMRON_URLS[A]
     assert status_a["disabled_categories"] == ["sleep"]
     assert list(status_b["sources"]) == ["omron", "openwearables"]
-    assert status_b["sources"]["omron"]["url"] == f"https://omron-{B}.test"
+    assert status_b["sources"]["omron"]["url"] == OMRON_URLS[B]
     assert status_b["disabled_categories"] == ["workout_sessions"]
 
 
@@ -209,7 +215,7 @@ def test_a_token_for_an_account_created_after_the_apps_were_built_is_served(tmp_
     status = call(app, token, "get_status")
 
     assert status["disabled_categories"] == ["workout_sessions"]
-    assert status["sources"]["omron"]["url"] == f"https://omron-{B}.test"
+    assert status["sources"]["omron"]["url"] == OMRON_URLS[B]
     assert runtime.mcp_for(late) is not None
 
 
@@ -275,7 +281,7 @@ def test_an_environment_token_naming_its_account_reaches_that_account(tmp_path, 
     status = call(app, ENV_TOKEN, "get_status")
 
     assert status["disabled_categories"] == ["sleep"]
-    assert status["sources"]["omron"]["url"] == f"https://omron-{A}.test"
+    assert status["sources"]["omron"]["url"] == OMRON_URLS[A]
 
 
 def test_an_environment_token_binds_the_only_account(tmp_path, monkeypatch):
@@ -288,7 +294,7 @@ def test_an_environment_token_binds_the_only_account(tmp_path, monkeypatch):
     status = call(app, ENV_TOKEN, "get_status")
 
     assert status["disabled_categories"] == ["sleep"]
-    assert status["sources"]["omron"]["url"] == f"https://omron-{A}.test"
+    assert status["sources"]["omron"]["url"] == OMRON_URLS[A]
 
 
 def test_a_page_reads_the_signed_in_accounts_own_server(tmp_path, monkeypatch):
@@ -345,3 +351,64 @@ def test_process_settings_never_carry_an_accounts_source(tmp_path, monkeypatch):
 
     assert settings.omron_api_url is None
     assert settings.omron_api_token is None
+
+
+def test_a_tokens_server_refuses_another_accounts_token(tmp_path, monkeypatch):
+    """Server A must reject B's token, even if a request is routed to it by mistake."""
+    settings = prepared(tmp_path, monkeypatch)
+    a = configured(A)
+    b = configured(B, openwearables=True)
+    monkeypatch.setattr("health_mcp.sources.build_sources", fake_sources)
+    app = build(settings)
+    _, token_b = issue(b, "laptop")
+
+    response = request(app.apps[a.pk], "POST", "/mcp", token_b, initialize())
+
+    assert response.status_code == 401
+
+
+def test_the_anonymous_server_accepts_no_account_token(tmp_path, monkeypatch):
+    """The default server is never an account's: a valid token there is still 401.
+
+    This is the fail-open path: a request the gateway cannot attribute used to reach the
+    first account's live server, where that account's verifier accepted any live token.
+    """
+    settings = prepared(tmp_path, monkeypatch)
+    a = configured(A)
+    configured(B, openwearables=True)
+    monkeypatch.setattr("health_mcp.sources.build_sources", fake_sources)
+    app = build(settings)
+    _, token_a = issue(a, "laptop")
+
+    assert request(app.default, "POST", "/mcp", token_a, initialize()).status_code == 401
+
+
+def test_a_deactivated_accounts_environment_token_is_refused(tmp_path, monkeypatch):
+    """An environment token bound to an account stops working when the account is disabled."""
+    digest = hash_token(ENV_TOKEN)
+    settings = prepared(tmp_path, monkeypatch, mcp_bearer_tokens=f"agent:{digest}:{A}")
+    a = configured(A)
+    monkeypatch.setattr("health_mcp.sources.build_sources", fake_sources)
+    app = build(settings)
+
+    assert request(app, "POST", "/mcp", ENV_TOKEN, initialize()).status_code == 200
+
+    from django.contrib.auth.models import User
+
+    User.objects.filter(pk=a.pk).update(is_active=False)
+
+    assert request(app, "POST", "/mcp", ENV_TOKEN, initialize()).status_code == 401
+
+
+def test_a_page_builds_a_late_accounts_server(tmp_path, monkeypatch):
+    """The sources page builds an account's server, so its badges are not all "unknown"."""
+    settings = prepared(tmp_path, monkeypatch)
+    configured(A)
+    monkeypatch.setattr("health_mcp.sources.build_sources", fake_sources)
+    build(settings)
+    late = configured(B)
+    assert runtime.mcp_for(late) is None
+
+    run(pages.availability(late))
+
+    assert runtime.mcp_for(late) is not None

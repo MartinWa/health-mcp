@@ -65,14 +65,17 @@ def create_app(
         )
     runtime.reset()
     runtime.settings = settings
-    return Gateway(
+    gateway = Gateway(
         get_asgi_application(),
         path=settings.mcp_path,
         settings=settings,
         accounts=accounts,
+        tokens=tokens,
         bindings=_bound_accounts(tokens, accounts),
         sources=sources,
     )
+    runtime.gateway = gateway
+    return gateway
 
 
 def _bound_accounts(
@@ -115,6 +118,7 @@ class Gateway:
         path: str,
         settings: Settings,
         accounts: list[Any],
+        tokens: Mapping[str, tuple[str, str | None]],
         bindings: Mapping[str, Any],
         sources: Mapping[str, Source] | None = None,
     ) -> None:
@@ -123,20 +127,19 @@ class Gateway:
         self.settings = settings
         self.sources = sources
         self.bindings = bindings
-        self.apps: dict[Any, Any] = {}
-        for user in accounts or [None]:
-            if user is None:
-                self.apps[None] = self._build(None)
-                continue
+        self.tokens = tokens
+        # The anonymous server is what a request that cannot be attributed reaches, and it
+        # is never an account's server: it accepts no stored token and only the environment
+        # digests bound to no account, so such a request can only be answered with 401.
+        self.apps: dict[Any, Any] = {None: self._build(None)}
+        for user in accounts:
             try:
                 self.apps[user.pk] = self._build(user)
             except Exception as exc:
                 # A row that no longer loads must not take every other account down: its
                 # own pages say what is wrong, and its `/mcp` requests fail on the same read.
                 log.error("no MCP app for %s: %s", user.username, exc)
-        if not self.apps:
-            self.apps[None] = self._build(None)
-        self.default: Any = next(iter(self.apps.values()))
+        self.default: Any = self.apps[None]
         self.exit_stack = AsyncExitStack()
         self.hosts: list[asyncio.Task[None]] = []
         self.stopping = asyncio.Event()
@@ -146,17 +149,30 @@ class Gateway:
         """One app, over that account's own settings, its own cache and its own verifier."""
         account = self.settings if user is None else load_settings(user)
         cache_dir = self.settings.cache_dir
+        sources = self.sources
         if user is not None:
             cache_dir = str(Path(cache_dir) / str(user.pk))
+        else:
+            # Sources are per-account configuration, so the anonymous server has none: it
+            # exists to answer an unattributable request with 401, never with data.
+            sources = {}
         server = create_server(
             account,
-            sources=self.sources,
+            sources=sources,
             cache=CacheStore(cache_dir),
-            auth=DatabaseTokenVerifier(self.settings.bearer_digests()),
+            auth=DatabaseTokenVerifier(self._bound_digests(user), account=user),
         )
         if user is not None:
             runtime.register(user, server)
         return server.http_app(path=self.settings.mcp_path, stateless_http=True)
+
+    def _bound_digests(self, user: Any) -> dict[str, str]:
+        """The environment digests that belong to this account, and to no other."""
+        return {
+            name: digest
+            for name, (digest, _username) in self.tokens.items()
+            if getattr(self.bindings.get(digest), "pk", None) == getattr(user, "pk", None)
+        }
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope.get("type") == "lifespan":
@@ -224,14 +240,22 @@ class Gateway:
         account = await self._account(scope)
         if account is None:
             return self.default
-        app = self.apps.get(account.pk)
+        return await self.ensure(account)
+
+    async def ensure(self, account: Any) -> Any:
+        """That account's server, built and hosted on first use.
+
+        An account created after the server started has no server yet, and its own pages
+        need one as much as its `/mcp` requests do, so both arrive here. The lifespan is
+        hosted in a task of its own until the shutdown: a lifespan must be entered and
+        exited by the same task.
+        """
+        app = self.apps.get(getattr(account, "pk", None))
         if app is not None:
             return app
         async with self.build_lock:
             app = self.apps.get(account.pk)
             if app is None:
-                # An account created after the server started: build its app now, and
-                # host its lifespan until this server's own lifespan ends.
                 app = await sync_to_async(self._build, thread_sensitive=True)(account)
                 await self._host(app)
                 self.apps[account.pk] = app
@@ -242,9 +266,23 @@ class Gateway:
         digest = _bearer_digest(scope)
         if digest is None:
             return None
+        bound = self.bindings.get(digest)
+        if bound is not None:
+            # The binding holds the account this process started with, so a deactivation in
+            # the admin has to be re-read rather than trusted from that object.
+            if await sync_to_async(_still_active, thread_sensitive=True)(bound.pk):
+                return bound
+            return None
         if digest in self.bindings:
-            return self.bindings[digest]
+            return None
         return await sync_to_async(stored_account, thread_sensitive=True)(digest)
+
+
+def _still_active(pk: int) -> bool:
+    """Whether this account is still an active one, read fresh from the table."""
+    from django.contrib.auth.models import User
+
+    return User.objects.filter(pk=pk, is_active=True).exists()
 
 
 def _bearer_digest(scope: Mapping[str, Any]) -> str | None:

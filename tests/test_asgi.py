@@ -252,7 +252,7 @@ def test_the_entrypoint_boots_without_reading_an_accounts_settings(tmp_path, mon
             }
         ),
     )
-    set_source_config(first, "strong", token="synthetic-stored-token")
+    set_source_config(first, "strong", token="synth-strong")
     save_settings(second, SettingsDocument())
 
     captured: list[Any] = []

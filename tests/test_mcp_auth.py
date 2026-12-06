@@ -30,8 +30,9 @@ def member() -> User:
 
 
 @pytest.fixture
-def verifier() -> DatabaseTokenVerifier:
-    return DatabaseTokenVerifier({ENV_NAME: hash_token(ENV_TOKEN)})
+def verifier(member: User) -> DatabaseTokenVerifier:
+    """One account's verifier: its environment digest, and the rows the table holds for it."""
+    return DatabaseTokenVerifier({ENV_NAME: hash_token(ENV_TOKEN)}, account=member)
 
 
 def verify(verifier: DatabaseTokenVerifier, token: str):
@@ -89,6 +90,23 @@ def test_a_disabled_account_is_refused(verifier: DatabaseTokenVerifier, member: 
     assert verify(verifier, secret) is None
 
 
+def test_another_accounts_token_is_refused(member: User) -> None:
+    """A verifier serves one account: another account's live token is not a pass."""
+    other = User.objects.create_user("synthetic-other", password=PASSWORD)
+    _token, secret = issue(other, "synthetic-laptop")
+    verifier = DatabaseTokenVerifier({}, account=member)
+
+    assert verify(verifier, secret) is None
+
+
+def test_a_verifier_without_an_account_refuses_every_stored_token(member: User) -> None:
+    """The anonymous server's verifier: no account, so no stored token is ever a pass."""
+    _token, secret = issue(member, "synthetic-laptop")
+    verifier = DatabaseTokenVerifier({})
+
+    assert verify(verifier, secret) is None
+
+
 def test_a_database_error_is_refused_not_raised(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
@@ -97,10 +115,10 @@ def test_a_database_error_is_refused_not_raised(
     """`InterfaceError` is a sibling of `DatabaseError`, and both have to end as a 401."""
     from django.db import InterfaceError
 
-    def unusable(digest: str) -> str | None:
+    def unusable(digest: str, account_pk: int) -> str | None:
         raise InterfaceError("connection already closed")
 
-    monkeypatch.setattr("health_mcp.web.models.token_identity", unusable)
+    monkeypatch.setattr("health_mcp.web.models.token_identity_for", unusable)
 
     with caplog.at_level(logging.WARNING):
         assert verify(verifier, WRONG) is None
@@ -144,14 +162,14 @@ def test_the_verifier_asks_the_table_once_per_token_and_never_scans_it(
     from health_mcp.web import models
 
     seen: list[str] = []
-    lookup = models.token_identity
+    lookup = models.token_identity_for
 
-    def counted(digest: str) -> str | None:
+    def counted(digest: str, account_pk: int) -> str | None:
         seen.append(digest)
-        return lookup(digest)
+        return lookup(digest, account_pk)
 
-    monkeypatch.setattr("health_mcp.web.models.token_identity", counted)
-    verifier = DatabaseTokenVerifier({})
+    monkeypatch.setattr("health_mcp.web.models.token_identity_for", counted)
+    verifier = DatabaseTokenVerifier({}, account=member)
     _token, secret = issue(member, "synthetic-laptop")
 
     assert verify(verifier, secret) is not None

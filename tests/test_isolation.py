@@ -54,22 +54,22 @@ def test_a_save_leaves_the_other_accounts_row_byte_identical():
 def test_a_token_written_for_one_account_is_not_read_for_the_other():
     a, b = accounts()
 
-    set_source_config(a, "omron", token="synthetic-a-token")
+    set_source_config(a, "omron", token="synth-a")
 
     row = get_source_config(a, "omron")
     assert row is not None
-    assert row.token == "synthetic-a-token"
+    assert row.token == "synth-a"
     assert get_source_config(b, "omron") is None
 
 
 def test_the_same_source_name_may_exist_for_both_accounts():
     a, b = accounts()
 
-    set_source_config(a, "omron", token="synthetic-a-token")
-    set_source_config(b, "omron", token="synthetic-b-token")
+    set_source_config(a, "omron", token="synth-a")
+    set_source_config(b, "omron", token="synth-b")
 
-    assert get_source_config(a, "omron").token == "synthetic-a-token"
-    assert get_source_config(b, "omron").token == "synthetic-b-token"
+    assert get_source_config(a, "omron").token == "synth-a"
+    assert get_source_config(b, "omron").token == "synth-b"
     assert SourceConfig.objects.filter(name="omron").count() == 2
     assert (
         SourceConfig.objects.get(user=a, name="omron")._encrypted_token
@@ -79,13 +79,13 @@ def test_the_same_source_name_may_exist_for_both_accounts():
 
 def test_clearing_one_accounts_token_leaves_the_other_stored():
     a, b = accounts()
-    set_source_config(a, "omron", token="synthetic-a-token")
-    set_source_config(b, "omron", token="synthetic-b-token")
+    set_source_config(a, "omron", token="synth-a")
+    set_source_config(b, "omron", token="synth-b")
 
     set_source_config(a, "omron", token=None)
 
     assert get_source_config(a, "omron").has_token is False
-    assert get_source_config(b, "omron").token == "synthetic-b-token"
+    assert get_source_config(b, "omron").token == "synth-b"
 
 
 def test_default_user_refuses_when_no_account_exists():

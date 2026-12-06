@@ -25,24 +25,31 @@ log = logging.getLogger(__name__)
 
 
 class DatabaseTokenVerifier(TokenVerifier):
-    """An account token issued on `/tokens`, or one of the configured digests."""
+    """The tokens one server accepts: one account's own, and its configured digests.
 
-    def __init__(self, digests: Mapping[str, str]) -> None:
+    A verifier is bound to the account whose server it guards, and refuses every other
+    account's token. That is what keeps a misrouted request from reading another account's
+    data: `account=None` is the anonymous server, which accepts no stored token at all.
+    """
+
+    def __init__(self, digests: Mapping[str, str], account: Any | None = None) -> None:
         super().__init__()
         self.digests = {name: digest.lower() for name, digest in digests.items()}
+        self.account = account
 
     async def verify_token(self, token: str) -> AccessToken | None:
         digest = hash_token(token)
-        name: str | None = None
         for candidate, expected in self.digests.items():
             if secrets.compare_digest(digest, expected):
-                name = candidate
-        if name is not None:
-            return AccessToken(token=token, client_id=name, scopes=[])
-        stored = await sync_to_async(stored_identity, thread_sensitive=True)(digest)
-        if stored is None:
+                return AccessToken(token=token, client_id=candidate, scopes=[])
+        if self.account is None:
             return None
-        return AccessToken(token=token, client_id=stored, scopes=[])
+        identity = await sync_to_async(stored_identity_for, thread_sensitive=True)(
+            digest, self.account.pk
+        )
+        if identity is None:
+            return None
+        return AccessToken(token=token, client_id=identity, scopes=[])
 
 
 def stored_identity(digest: str) -> str | None:
@@ -52,6 +59,13 @@ def stored_identity(digest: str) -> str | None:
     return _read(token_identity, digest)
 
 
+def stored_identity_for(digest: str, account_pk: int) -> str | None:
+    """`username:token-name` for that account's live stored token, or None."""
+    from health_mcp.web.models import token_identity_for
+
+    return _read(token_identity_for, digest, account_pk)
+
+
 def stored_account(digest: str) -> Any | None:
     """The account the live stored token with this digest belongs to, or None."""
     from health_mcp.web.models import token_account
@@ -59,7 +73,7 @@ def stored_account(digest: str) -> Any | None:
     return _read(token_account, digest)
 
 
-def _read(read: Callable[[str], Any], digest: str) -> Any:
+def _read(read: Callable[..., Any], digest: str, *args: Any) -> Any:
     """Read the token table in a worker thread and refuse it rather than raise.
 
     The connection is that thread's own, so it can be stale after a database restart
@@ -69,7 +83,7 @@ def _read(read: Callable[[str], Any], digest: str) -> Any:
 
     try:
         close_old_connections()
-        return read(digest)
+        return read(digest, *args)
     except Error:
         log.warning("token table unavailable; refusing the tokens stored there")
         return None

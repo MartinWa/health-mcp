@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import html
+import logging
 from collections.abc import Mapping
 from typing import Any
 
@@ -31,6 +32,8 @@ from health_mcp.web.source_config import (
     get_source_config,
     set_source_config,
 )
+
+log = logging.getLogger(__name__)
 
 UNKNOWN = "unknown"
 UNREACHABLE = "unreachable"
@@ -643,8 +646,18 @@ def _text(value: Any) -> str:
 
 
 async def availability(user: Any) -> dict[str, str]:
-    """Per source availability for the checklist, from that account's own `get_status`."""
+    """Per source availability for the checklist, from that account's own `get_status`.
+
+    An account created after the server started has no server until its first `/mcp`
+    request, so the page builds it here instead of reading every source as unknown.
+    """
     mcp = runtime.mcp_for(user)
+    if mcp is None and runtime.gateway is not None:
+        try:
+            mcp = await runtime.gateway.ensure(user)
+        except Exception as exc:
+            log.warning("no server for %s yet: %s", getattr(user, "username", "?"), exc)
+            return {}
     if mcp is None:
         return {}
     return await _availability(mcp)

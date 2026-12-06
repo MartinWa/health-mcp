@@ -120,16 +120,18 @@ def test_a_bad_expiry_is_reported_on_the_page(member: User) -> None:
     assert "1-3650 days" in response.content.decode()
 
 
-def test_an_environment_token_survives_an_unreadable_table(monkeypatch, caplog) -> None:
+def test_an_environment_token_survives_an_unreadable_table(monkeypatch, caplog, member) -> None:
     from django.db import OperationalError
 
     from health_mcp.mcp_auth import DatabaseTokenVerifier
 
-    def unreadable(digest):
+    def unreadable(digest, account_pk):
         raise OperationalError("unable to open database file")
 
-    monkeypatch.setattr("health_mcp.web.models.token_identity", unreadable)
-    verifier = DatabaseTokenVerifier({"ci": hashlib.sha256(b"synthetic-token").hexdigest()})
+    monkeypatch.setattr("health_mcp.web.models.token_identity_for", unreadable)
+    verifier = DatabaseTokenVerifier(
+        {"ci": hashlib.sha256(b"synthetic-token").hexdigest()}, account=member
+    )
 
     assert asyncio.run(verifier.verify_token("synthetic-token")) is not None
     with caplog.at_level(logging.WARNING):

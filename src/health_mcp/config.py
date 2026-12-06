@@ -687,6 +687,11 @@ def read_settings(user: Any) -> SettingsDocument:
     legacy = _legacy_path()
     if legacy is None:
         return SettingsDocument()
+    if not _single_account():
+        # The file belonged to a single-owner installation. Importing it into whichever
+        # account read first would give one account another one's configuration, so a
+        # multi-account install ignores it and every account starts from its own default.
+        return SettingsDocument()
     return _import_legacy(legacy, user)
 
 
@@ -703,6 +708,13 @@ def _row(user: Any) -> SettingsRow | None:
     from health_mcp.web.models import SettingsRow
 
     return SettingsRow.objects.filter(user=user).first()
+
+
+def _single_account() -> bool:
+    """Whether this installation has exactly one active account, the legacy file's owner."""
+    from django.contrib.auth import get_user_model
+
+    return get_user_model().objects.filter(is_active=True).count() == 1
 
 
 def _legacy_path() -> Path | None:

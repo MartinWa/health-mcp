@@ -92,6 +92,18 @@ def token_identity(digest: str) -> str | None:
     return None if token is None else f"{token.user.username}:{token.name}"
 
 
+def token_identity_for(digest: str, account_pk: int) -> str | None:
+    """`username:token-name` for this one account's live token with this digest, or None.
+
+    A server verifies only the tokens of the account it serves, so one account's token can
+    never authenticate against another account's server even if a request is misrouted.
+    """
+    token = _live_token(digest)
+    if token is None or token.user.pk != account_pk:
+        return None
+    return f"{token.user.username}:{token.name}"
+
+
 def token_account(digest: str) -> User | None:
     """The active account the one live token with this digest belongs to, or None.
 
