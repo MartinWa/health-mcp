@@ -565,6 +565,7 @@ def test_a_switched_off_workout_metric_is_refused_by_goal_progress(tmp_path, mon
     settings = load_settings()
     out = run(compose_goal_progress({}, "2026-11-01", "2026-11-30", "workouts", 10.0, settings))
     assert "workout_sessions is intentionally not recorded" in out["error"]
+    assert out["reason"] == "disabled"
 
 
 def test_overview_flags_a_weight_fetch_that_hit_the_ceiling(tmp_path):

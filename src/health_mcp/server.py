@@ -1089,14 +1089,16 @@ async def compose_goal_progress(
             "error": (
                 "body_weight is intentionally not recorded: it is switched off on the "
                 "settings page, so there is no weight progress to report"
-            )
+            ),
+            "reason": "disabled",
         }
     if metric != "weight" and settings and "workout_sessions" in settings.disabled_categories():
         return {
             "error": (
                 "workout_sessions is intentionally not recorded: it is switched off on the "
                 "settings page, so there is no workout progress to report"
-            )
+            ),
+            "reason": "disabled",
         }
     openwearables = sources.get("openwearables")
     if not isinstance(openwearables, OpenWearablesSource):
@@ -1661,9 +1663,10 @@ def create_server(
         `available: false` with a `reason`: unfilled (the owner never recorded it),
         disabled (switched off on the settings page), unconfigured (health-info is not set
         up on /sources) or unavailable (with the error). `included` lists the blocks that
-        answered, so an omitted block and an empty one never look alike. `environment` and
-        `memory` are capped, and `capped` names a block this server cut; `fetch_truncated`
-        means health-info had more rows than were read. The substance fields of the
+        answered, so an omitted block and an empty one never look alike. The constraint
+        blocks and `memory` are capped at a row count, and every string at 400 characters;
+        `capped` names a block this server cut, `fetch_truncated` means health-info had more
+        rows than were read. The substance fields of the
         environment page (tobacco, alcohol, region) are never read.
         """
         return await compose_profile(built, settings, include)
