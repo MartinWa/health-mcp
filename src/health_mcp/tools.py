@@ -13,7 +13,7 @@ import sys
 from collections.abc import Sequence
 
 from . import sources as registry
-from .config import Settings, load_settings
+from .config import Settings, default_user, load_settings
 from .server import COMPOSITE_EXPOSURE
 
 
@@ -81,7 +81,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         prepare()
         try:
-            settings = load_settings()
+            settings = load_settings(default_user())
         except DatabaseError:
             print(
                 "health_mcp.tools: the database is not migrated; run: python manage.py migrate",

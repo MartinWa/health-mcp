@@ -6,6 +6,7 @@ from helpers import (
     make_settings,
     omron_settings,
     ow_settings,
+    owner,
     records_settings,
     strong_settings,
     write_settings,
@@ -68,7 +69,7 @@ def test_a_source_switched_off_in_the_file_is_not_built(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     document = {"sources": {"strong": {"url": "https://strong.test", "enabled": False}}}
     write_settings(document)
-    settings = load_settings()
+    settings = load_settings(owner())
     assert settings.strong_api_url == "https://strong.test"
     assert registry.configured_modules(settings) == []
     plan = registry.plan_sources(settings)

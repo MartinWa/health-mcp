@@ -87,10 +87,28 @@ def test_bearer_token_map_parses_one_entry_per_consumer(tmp_path):
 
 
 def test_bearer_token_map_rejects_malformed_entries(tmp_path):
-    for raw in ("pi:nothex", "pisecret", ":" + hash_token("x"), "pi:" + "a" * 63):
+    digest = hash_token("x")
+    for raw in (
+        "pi:nothex",
+        "pisecret",
+        ":" + digest,
+        "pi:" + "a" * 63,
+        f"pi:{digest}:",
+        f"pi:{digest}:one:two",
+    ):
         settings = Settings(_env_file=None, mcp_bearer_tokens=raw, cache_dir=str(tmp_path))
         with pytest.raises(ValueError):
             settings.bearer_digests()
+
+
+def test_a_bearer_entry_can_name_the_account_it_serves(tmp_path):
+    digest = hash_token("pi-token")
+    settings = Settings(
+        _env_file=None, mcp_bearer_tokens=f"pi:{digest}:synthetic-account", cache_dir=str(tmp_path)
+    )
+
+    assert settings.bearer_tokens() == {"pi": (digest, "synthetic-account")}
+    assert settings.bearer_digests() == {"pi": digest}
 
 
 def test_token_map_takes_precedence_over_single_token(tmp_path):

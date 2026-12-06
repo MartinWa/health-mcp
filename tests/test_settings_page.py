@@ -19,13 +19,12 @@ import httpx
 import pytest
 from django.contrib.auth.models import User
 from django.db import DatabaseError
-from helpers import FakeSource, make_settings
+from helpers import FakeSource, make_settings, owner
 
 from health_mcp import priority
 from health_mcp.asgi import create_app
 from health_mcp.config import (
     CONTEXT_BLOCKS,
-    SETTINGS_ROW,
     SOURCE_DISPLAY,
     SOURCE_FIELDS,
     WRITE_COLLECTIONS,
@@ -65,14 +64,19 @@ def run(coro):
     return asyncio.run(coro)
 
 
+def account() -> User:
+    """The one account these page tests log in as; every row written here is its own."""
+    return owner(USER)
+
+
 def prepared(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HEALTH_MCP_SECRET_KEY", SECRET)
-    User.objects.get_or_create(username=USER)
-    User.objects.filter(username=USER).update(is_superuser=True, is_staff=True)
-    account = User.objects.get(username=USER)
-    account.set_password(PASSWORD)
-    account.save()
+    user = account()
+    user.is_superuser = True
+    user.is_staff = True
+    user.set_password(PASSWORD)
+    user.save()
     return make_settings(tmp_path, mcp_bearer_tokens=f"test:{hash_token(TOKEN)}")
 
 
@@ -83,17 +87,17 @@ def build(tmp_path, monkeypatch, *, sources=None, base_url=BASE):
 
 
 def store(tmp_path, document: dict[str, object]) -> None:
-    """The document the pages read, written where they read it: the row."""
-    save_settings(SettingsDocument.model_validate(document))
+    """The document the pages read, written where they read it: the account's row."""
+    save_settings(account(), SettingsDocument.model_validate(document))
 
 
 def store_token(source: str = "strong", token: str = "synthetic-stored-token") -> None:
     """The only place a source token can come from: the database."""
-    set_source_config(source, token=token)
+    set_source_config(account(), source, token=token)
 
 
 def saved(tmp_path) -> dict[str, object]:
-    return SettingsRow.objects.get(pk=SETTINGS_ROW).document
+    return SettingsRow.objects.get(user=account()).document
 
 
 def card_of(page: str, name: str) -> str:
@@ -235,7 +239,7 @@ def test_an_absent_row_renders_every_category_and_the_writes_block(tmp_path, mon
     for code in CATEGORIES:
         assert f'id="category-{code}"' in response.text
     # Only strong runs here, so the categories the other three would fill cannot be ticked
-    # and read clear: a tick would say this installation serves what nothing fills.
+    # and read clear: a tick would say this account serves what nothing fills.
     assert "disabled" not in category_box(response.text, "lifting")
     assert "checked" in category_box(response.text, "lifting")
     assert "disabled" in category_box(response.text, "body_weight")
@@ -268,8 +272,8 @@ def test_a_writes_save_reaches_the_document(tmp_path, monkeypatch):
     )
 
     assert post.status_code == 303
-    assert read_settings().writes.collections == ["checkins", "notes", "memory"]
-    assert load_settings().writes_enabled() is True
+    assert read_settings(account()).writes.collections == ["checkins", "notes", "memory"]
+    assert load_settings(account()).writes_enabled() is True
 
 
 def test_the_context_card_renders_every_block_ticked(tmp_path, monkeypatch):
@@ -302,7 +306,7 @@ def test_a_context_save_reaches_the_document(tmp_path, monkeypatch):
     post, _ = post_and_follow(app, SETTINGS_PATH, categories_form(**{"context.block": ticked}))
 
     assert post.status_code == 303
-    assert read_settings().context.disabled == ["memory"]
+    assert read_settings(account()).context.disabled == ["memory"]
 
 
 def test_a_block_both_ticked_for_writing_and_unticked_for_reading_is_refused(tmp_path, monkeypatch):
@@ -363,8 +367,8 @@ def test_clearing_every_box_turns_writes_off(tmp_path, monkeypatch):
     post, _ = post_and_follow(app, SETTINGS_PATH, categories_form())
 
     assert post.status_code == 303
-    assert read_settings().writes.collections == []
-    assert load_settings().writes_enabled() is False
+    assert read_settings(account()).writes.collections == []
+    assert load_settings(account()).writes_enabled() is False
 
 
 @pytest.mark.parametrize("path", [SETTINGS_PATH, SOURCES_PATH])
@@ -477,7 +481,7 @@ def test_a_save_is_atomic_and_applied(tmp_path, monkeypatch):
     )
 
     assert post.status_code == 303
-    stored = read_settings()
+    stored = read_settings(account())
     assert stored.sources["strong"].url == "https://strong.test"
     assert list(tmp_path.glob(".settings-*")) == []
 
@@ -496,7 +500,7 @@ def test_a_blank_token_field_keeps_the_stored_token_and_clear_removes_it(tmp_pat
         data=sources_form(**{"sources.strong.token": ""}),
     )
     assert kept.status_code == 303
-    assert SourceConfig.objects.get(name="strong").token == "synthetic-stored-token"
+    assert SourceConfig.objects.get(user=account(), name="strong").token == "synthetic-stored-token"
 
     refused = request(
         app,
@@ -511,7 +515,7 @@ def test_a_blank_token_field_keeps_the_stored_token_and_clear_removes_it(tmp_pat
     )
     assert refused.status_code == 400
     assert "strong needs Token before it can be enabled" in refused.text
-    assert SourceConfig.objects.get(name="strong").has_token is True
+    assert SourceConfig.objects.get(user=account(), name="strong").has_token is True
 
     request(
         app,
@@ -528,7 +532,7 @@ def test_a_blank_token_field_keeps_the_stored_token_and_clear_removes_it(tmp_pat
         data={"source": "strong", "field": "token", "sources.strong.token.clear": "on"},
     )
     assert cleared.status_code == 303
-    assert SourceConfig.objects.get(name="strong").has_token is False
+    assert SourceConfig.objects.get(user=account(), name="strong").has_token is False
     assert saved(tmp_path)["sources"]["strong"]["enabled"] is False
 
 
@@ -551,10 +555,10 @@ def test_one_field_saves_alone(tmp_path, monkeypatch):
     )
 
     assert post.status_code == 303
-    stored = read_settings().sources["strong"]
+    stored = read_settings(account()).sources["strong"]
     assert stored.url == "https://moved.test"
     assert stored.enabled is True
-    assert SourceConfig.objects.get(name="strong").token == "synthetic-token"
+    assert SourceConfig.objects.get(user=account(), name="strong").token == "synthetic-token"
 
 
 def test_unticking_a_source_still_saves(tmp_path, monkeypatch):
@@ -585,7 +589,7 @@ def test_unticking_a_source_still_saves(tmp_path, monkeypatch):
     )
 
     assert response.status_code == 303
-    stored = read_settings()
+    stored = read_settings(account())
     assert stored.sources["omron"].enabled is False
     assert stored.sources["omron"].url == "https://omron.test"
     assert stored.sources["openwearables"].url == "https://ow.test"
@@ -605,7 +609,7 @@ def test_enabling_a_source_without_its_token_is_refused(tmp_path, monkeypatch):
 
     assert response.status_code == 400
     assert "omron needs Token before it can be enabled" in response.text
-    assert read_settings().sources["omron"].enabled is False
+    assert read_settings(account()).sources["omron"].enabled is False
 
 
 def test_a_save_that_names_no_source_is_refused(tmp_path, monkeypatch):
@@ -720,7 +724,7 @@ def test_a_source_configured_only_by_the_environment_is_not_configured(tmp_path,
     page = request(app, "GET", SOURCES_PATH, headers=session_headers()).text
     assert ">not configured<" in card_of(page, "strong")
     assert "source-fields" not in page
-    assert "strong" not in plan_sources(load_settings()).names
+    assert "strong" not in plan_sources(load_settings(account())).names
 
     opened = request(app, "GET", f"{SOURCES_PATH}?edit=strong", headers=session_headers()).text
     box = re.search(r'<input id="src-strong-enabled"[^>]*>', card_of(opened, "strong"))
@@ -743,10 +747,10 @@ def test_re_entering_a_token_keeps_the_switch_the_document_already_holds(tmp_pat
     )
     assert post.status_code == 303
     assert "Applied." in landed.text
-    stored = read_settings()
+    stored = read_settings(account())
     assert stored.sources["strong"].enabled is True
     assert stored.priority == SettingsDocument().priority
-    assert get_source_config("strong").token == "synthetic-typed-token"
+    assert get_source_config(account(), "strong").token == "synthetic-typed-token"
 
 
 def test_a_source_entered_on_the_page_runs_with_no_environment(tmp_path, monkeypatch):
@@ -756,7 +760,7 @@ def test_a_source_entered_on_the_page_runs_with_no_environment(tmp_path, monkeyp
     store_token()
     app, _ = build(tmp_path, monkeypatch)
 
-    assert "strong" in plan_sources(load_settings()).names
+    assert "strong" in plan_sources(load_settings(account())).names
     page = request(app, "GET", f"{SOURCES_PATH}?edit=strong", headers=session_headers()).text
     card = card_of(page, "strong")
     box = re.search(r'<input id="src-strong-enabled"[^>]*>', card)
@@ -780,12 +784,12 @@ def test_an_empty_card_is_ticked_filled_and_enabled_in_one_save(tmp_path, monkey
     )
 
     assert post.status_code == 303
-    entry = read_settings().sources["strong"]
+    entry = read_settings(account()).sources["strong"]
     assert entry.enabled is True
     assert entry.url == "https://strong.test"
-    row = get_source_config("strong")
+    row = get_source_config(account(), "strong")
     assert row is not None and row.has_token
-    assert "strong" in plan_sources(load_settings()).names
+    assert "strong" in plan_sources(load_settings(account())).names
 
 
 @pytest.mark.parametrize(
@@ -818,13 +822,15 @@ def test_an_omron_shaped_and_a_strong_shaped_status_read_the_same():
 def test_the_card_badge_shows_the_reading_it_was_given(tmp_path, monkeypatch):
     store(tmp_path, {"sources": {"strong": {"url": "https://strong.test"}}})
     store_token()
-    document = read_settings()
+    document = read_settings(account())
 
-    unreachable = pages.sources_form(document, {"strong": "unreachable"}, "synthetic-csrf")
+    unreachable = pages.sources_form(
+        document, {"strong": "unreachable"}, "synthetic-csrf", account()
+    )
     card = card_of(unreachable, "strong")
     assert ">unreachable<" in card
 
-    silent = pages.sources_form(document, {}, "synthetic-csrf")
+    silent = pages.sources_form(document, {}, "synthetic-csrf", account())
     card = card_of(silent, "strong")
     assert ">unknown<" in card
 
@@ -852,15 +858,15 @@ def test_a_save_from_the_expanded_card_comes_back_collapsed(tmp_path, monkeypatc
     assert "<form" not in card
     assert "source-fields" not in card
     assert '<a class="action" href="/sources?edit=strong">Edit</a>' in card
-    assert read_settings().sources["strong"].url == "https://strong.test"
-    assert "strong" in plan_sources(load_settings()).names
+    assert read_settings(account()).sources["strong"].url == "https://strong.test"
+    assert "strong" in plan_sources(load_settings(account())).names
 
 
 def test_switching_a_source_off_through_the_expanded_form_works(tmp_path, monkeypatch):
     store(tmp_path, {"sources": {"strong": {"url": "https://strong.test"}}})
     store_token("strong", "synthetic-token")
     app, _ = build(tmp_path, monkeypatch)
-    assert "strong" in plan_sources(load_settings()).names
+    assert "strong" in plan_sources(load_settings(account())).names
 
     post, response = post_and_follow(
         app,
@@ -870,8 +876,8 @@ def test_switching_a_source_off_through_the_expanded_form_works(tmp_path, monkey
 
     assert post.status_code == 303
     assert "Applied." in response.text
-    assert read_settings().sources["strong"].enabled is False
-    assert "strong" not in plan_sources(load_settings()).names
+    assert read_settings(account()).sources["strong"].enabled is False
+    assert "strong" not in plan_sources(load_settings(account())).names
     assert 'class="badge off">off<' in card_of(response.text, "strong")
 
 
@@ -914,9 +920,9 @@ def test_clearing_a_stored_token_from_the_expanded_card(tmp_path, monkeypatch):
     )
 
     assert post.status_code == 303
-    row = get_source_config("strong")
+    row = get_source_config(account(), "strong")
     assert row is not None and row.has_token is False
-    assert read_settings().sources["strong"].url == "https://strong.test"
+    assert read_settings(account()).sources["strong"].url == "https://strong.test"
 
 
 @pytest.mark.parametrize("name", list(SOURCE_FIELDS))
@@ -1005,15 +1011,15 @@ def test_refreshing_the_confirmation_get_changes_nothing(tmp_path, monkeypatch):
         {"source": "strong", "field": "all", "sources.strong.url": "https://strong.test"},
     )
     assert post.status_code == 303
-    before = read_settings()
+    before = read_settings(account())
 
     again = request(
         app, "GET", landed.request.url.path + "?saved=strong", headers=session_headers()
     )
 
     assert again.status_code == 200
-    assert read_settings() == before
-    assert SettingsRow.objects.get(pk=SETTINGS_ROW).document == before.model_dump(mode="json")
+    assert read_settings(account()) == before
+    assert SettingsRow.objects.get(user=account()).document == before.model_dump(mode="json")
 
 
 def test_an_unknown_saved_marker_renders_no_notice(tmp_path, monkeypatch):
@@ -1094,7 +1100,7 @@ def test_a_source_needs_the_fields_its_own_module_needs(tmp_path):
 def test_a_save_that_cannot_write_reports_it_on_the_page(tmp_path, monkeypatch):
     app, _ = build(tmp_path, monkeypatch)
 
-    def refuse(document):
+    def refuse(user, document):
         raise DatabaseError("database is locked")
 
     monkeypatch.setattr("health_mcp.web.views.save_settings", refuse)
@@ -1114,7 +1120,9 @@ def test_a_row_that_no_longer_validates_renders_the_error_instead_of_raising(
     tmp_path, monkeypatch, path
 ):
     """A hand-edited row is the one way the document can arrive unvalidated."""
-    SettingsRow.objects.create(document={"sources": {"hevy": {"url": "https://hevy.test"}}})
+    SettingsRow.objects.create(
+        user=account(), document={"sources": {"hevy": {"url": "https://hevy.test"}}}
+    )
     app, _ = build(tmp_path, monkeypatch)
 
     response = request(app, "GET", path, headers=session_headers())
@@ -1164,7 +1172,7 @@ def test_reload_adds_a_source_that_was_never_registered(tmp_path, monkeypatch):
 
     store(tmp_path, {"sources": {"strong": {"url": "https://strong.test"}}})
     store_token("strong", "synthetic-token")
-    out = run(mcp.reload_sources())  # type: ignore[attr-defined]
+    out = run(mcp.reload_sources(account()))  # type: ignore[attr-defined]
 
     assert out["sources"] == ["strong"]
     assert "get_lifting_summary" in tool_names(mcp)
@@ -1176,14 +1184,14 @@ def test_reload_removes_a_source_the_file_switches_off(tmp_path, monkeypatch):
     monkeypatch.setenv("HEALTH_MCP_SETTINGS", str(tmp_path / "settings.json"))
     store(tmp_path, {"sources": {"strong": {"url": "https://strong.test"}}})
     store_token("strong", "synthetic-token")
-    mcp = create_server(load_settings())
+    mcp = create_server(load_settings(account()))
     assert "get_lifting_summary" in tool_names(mcp)
 
     store(
         tmp_path,
         {"sources": {"strong": {"url": "https://strong.test", "enabled": False}}},
     )
-    out = run(mcp.reload_sources())  # type: ignore[attr-defined]
+    out = run(mcp.reload_sources(account()))  # type: ignore[attr-defined]
 
     assert out["sources"] == []
     assert "get_lifting_summary" not in tool_names(mcp)
@@ -1195,7 +1203,7 @@ def test_reload_returns_a_switched_off_source_its_tools(tmp_path, monkeypatch):
     monkeypatch.setenv("HEALTH_MCP_SETTINGS", str(tmp_path / "settings.json"))
     store(tmp_path, {"sources": {"strong": {"url": "https://strong.test"}}})
     store_token("strong", "synthetic-token")
-    mcp = create_server(load_settings())
+    mcp = create_server(load_settings(account()))
     assert "get_lifting_summary" in tool_names(mcp)
 
     for enabled in (False, True):
@@ -1203,7 +1211,7 @@ def test_reload_returns_a_switched_off_source_its_tools(tmp_path, monkeypatch):
             tmp_path,
             {"sources": {"strong": {"url": "https://strong.test", "enabled": enabled}}},
         )
-        run(mcp.reload_sources())  # type: ignore[attr-defined]
+        run(mcp.reload_sources(account()))  # type: ignore[attr-defined]
 
     assert "get_lifting_summary" in tool_names(mcp)
 
@@ -1323,7 +1331,9 @@ def test_save_renders_post_reload_availability(tmp_path, monkeypatch):
     card = card_of(response.text, "omron")
     assert 'class="badge off">off<' in card
     assert 'class="hint"' not in card
-    assert plan_sources(load_settings()).skipped["omron"] == "turned off on the sources page"
+    assert (
+        plan_sources(load_settings(account())).skipped["omron"] == "turned off on the sources page"
+    )
 
     # The settings page greys the categories omron filled instead of naming them.
     page = request(app, "GET", SETTINGS_PATH, headers=session_headers()).text
@@ -1367,10 +1377,10 @@ def test_a_categories_save_leaves_the_sources_block_alone(tmp_path, monkeypatch)
     )
 
     assert post.status_code == 303
-    stored = read_settings()
+    stored = read_settings(account())
     assert stored.categories.disabled == ["sleep"]
     assert stored.sources["strong"].url == "https://strong.test"
-    assert SourceConfig.objects.get(name="strong").token == "synthetic-token"
+    assert SourceConfig.objects.get(user=account(), name="strong").token == "synthetic-token"
 
 
 def test_a_sources_save_leaves_the_categories_alone(tmp_path, monkeypatch):
@@ -1390,7 +1400,7 @@ def test_a_sources_save_leaves_the_categories_alone(tmp_path, monkeypatch):
     )
 
     assert post.status_code == 303
-    stored = read_settings()
+    stored = read_settings(account())
     assert stored.categories.disabled == ["sleep", "labs"]
     assert stored.sources["strong"].enabled is True
 
@@ -1406,7 +1416,7 @@ def test_an_unticked_category_is_written_under_its_own_key(tmp_path, monkeypatch
         data=categories_form(**{"category": [code for code in CATEGORIES if code != "lifting"]}),
     )
 
-    stored = SettingsRow.objects.get(pk=SETTINGS_ROW).document
+    stored = SettingsRow.objects.get(user=account()).document
     assert stored["categories"] == {"disabled": ["lifting"]}
     assert "metrics" not in stored
 
@@ -1428,7 +1438,7 @@ def test_a_priority_order_saves_with_no_sources_block_in_the_file(tmp_path, monk
     )
 
     assert post.status_code == 303
-    stored = read_settings()
+    stored = read_settings(account())
     assert stored.priority["body_weight"] == ["records", "openwearables", "omron"]
 
 
@@ -1536,7 +1546,7 @@ def test_a_custom_order_among_offered_sources_survives_a_save(tmp_path, monkeypa
     )
 
     assert post.status_code == 303
-    stored = read_settings()
+    stored = read_settings(account())
     assert stored.priority["body_fat_pct"] == ["records", "omron"]
     assert stored.priority["body_weight"] == ["records", "omron", "openwearables"]
 
@@ -1557,7 +1567,7 @@ def test_a_category_no_source_fills_reads_clear_and_keeps_the_state_the_row_hold
     )
 
     assert post.status_code == 303
-    assert read_settings().categories.disabled == []
+    assert read_settings(account()).categories.disabled == []
 
 
 def test_a_submitted_token_reaches_the_database_and_never_the_document(tmp_path, monkeypatch):
@@ -1573,7 +1583,7 @@ def test_a_submitted_token_reaches_the_database_and_never_the_document(tmp_path,
     assert post.status_code == 303
     assert "synthetic-typed-token" not in json.dumps(saved(tmp_path))
     assert "token" not in saved(tmp_path)["sources"]["strong"]
-    row = SourceConfig.objects.get(name="strong")
+    row = SourceConfig.objects.get(user=account(), name="strong")
     assert row._encrypted_token != "synthetic-typed-token"
     assert "synthetic-typed-token" not in row._encrypted_token
     assert row.token == "synthetic-typed-token"
@@ -1607,7 +1617,7 @@ def test_a_source_with_no_stored_token_cannot_be_enabled(tmp_path, monkeypatch):
     assert granted.status_code == 303
     landed = request(app, "GET", granted.headers["location"], headers=session_headers())
     assert "Applied." in landed.text
-    stored = read_settings().sources["strong"]
+    stored = read_settings(account()).sources["strong"]
     assert stored.enabled is True
 
 
@@ -1633,7 +1643,7 @@ def test_an_unreadable_stored_token_does_not_pass_the_enable_gate(tmp_path, monk
     assert "strong needs Token before it can be enabled" in refused.text
     assert "Applied." not in refused.text
     assert saved(tmp_path) == before
-    assert "strong" not in plan_sources(load_settings()).names
+    assert "strong" not in plan_sources(load_settings(account())).names
 
 
 def test_a_new_token_replaces_an_unreadable_one_and_the_source_then_runs(tmp_path, monkeypatch):
@@ -1643,7 +1653,7 @@ def test_a_new_token_replaces_an_unreadable_one_and_the_source_then_runs(tmp_pat
     store_token("strong", "synthetic-stored-token")
     monkeypatch.setenv("HEALTH_MCP_ENCRYPTION_KEYS", suite_key)
     app, _ = build(tmp_path, monkeypatch)
-    assert "strong" not in plan_sources(load_settings()).names
+    assert "strong" not in plan_sources(load_settings(account())).names
 
     post, landed = post_and_follow(
         app, SOURCES_PATH, sources_form(**{"sources.strong.token": "synthetic-typed-token"})
@@ -1651,10 +1661,10 @@ def test_a_new_token_replaces_an_unreadable_one_and_the_source_then_runs(tmp_pat
 
     assert post.status_code == 303
     assert "Applied." in landed.text
-    row = get_source_config("strong")
+    row = get_source_config(account(), "strong")
     assert row is not None and row.token_readable
     assert row.token == "synthetic-typed-token"
-    assert "strong" in plan_sources(load_settings()).names
+    assert "strong" in plan_sources(load_settings(account())).names
 
 
 def test_the_card_says_a_stored_token_cannot_be_read_with_this_key(tmp_path, monkeypatch):
@@ -1692,8 +1702,8 @@ def test_one_unreadable_token_does_not_hide_a_healthy_source_from_the_page(tmp_p
     page = request(app, "GET", SOURCES_PATH, headers=session_headers())
 
     assert page.status_code == 200
-    assert "strong" in pages.plan().names
-    assert "omron" not in pages.plan().names
+    assert "strong" in pages.plan(account()).names
+    assert "omron" not in pages.plan(account()).names
     assert "not configured" not in head(card_of(page.text, "strong"))
     assert "not configured" in head(card_of(page.text, "omron"))
 
@@ -1703,7 +1713,7 @@ def test_a_failed_save_leaves_neither_table_changed(tmp_path, monkeypatch):
     store(tmp_path, {"sources": {"strong": {"url": "https://strong.test"}}})
     app, _ = build(tmp_path, monkeypatch)
 
-    def refuse(document):
+    def refuse(user, document):
         raise DatabaseError("database is locked")
 
     monkeypatch.setattr("health_mcp.web.views.save_settings", refuse)
@@ -1720,15 +1730,15 @@ def test_a_failed_save_leaves_neither_table_changed(tmp_path, monkeypatch):
     assert "database is locked" in refused.text
     assert "Nothing was applied." in refused.text
     assert "was stored" not in refused.text
-    assert get_source_config("strong") is None
-    assert read_settings().sources["strong"].enabled is True
+    assert get_source_config(account(), "strong") is None
+    assert read_settings(account()).sources["strong"].enabled is True
 
 
 def test_a_token_write_that_fails_leaves_the_document_alone(tmp_path, monkeypatch):
     store(tmp_path, {"sources": {"strong": {"url": "https://strong.test"}}})
     app, _ = build(tmp_path, monkeypatch)
 
-    def refuse(form):
+    def refuse(form, user):
         raise DatabaseError("database is locked")
 
     monkeypatch.setattr("health_mcp.web.views.pages.store_token", refuse)
@@ -1742,4 +1752,4 @@ def test_a_token_write_that_fails_leaves_the_document_alone(tmp_path, monkeypatc
 
     assert response.status_code == 500
     assert "database is locked" in response.text
-    assert read_settings().sources["strong"].url == "https://strong.test"
+    assert read_settings(account()).sources["strong"].url == "https://strong.test"

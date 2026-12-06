@@ -20,7 +20,7 @@ from django.db.models.signals import pre_delete, pre_save
 from django.dispatch import receiver
 from django.utils import timezone
 
-from health_mcp.config import SETTINGS_ROW, hash_token
+from health_mcp.config import hash_token
 from health_mcp.crypto import decrypt_secret, encrypt_secret
 
 TOKEN_PREFIX = 8
@@ -88,14 +88,27 @@ def token_identity(digest: str) -> str | None:
     `digest` is unique, so an unknown bearer token costs one indexed probe instead of
     a scan of every token in the table.
     """
+    token = _live_token(digest)
+    return None if token is None else f"{token.user.username}:{token.name}"
+
+
+def token_account(digest: str) -> User | None:
+    """The active account the one live token with this digest belongs to, or None.
+
+    The `/mcp` gateway routes by this: a token decides which account's sources answer,
+    so nothing else may stand in for it.
+    """
+    token = _live_token(digest)
+    return None if token is None else token.user
+
+
+def _live_token(digest: str) -> Token | None:
     token = (
         Token.objects.filter(digest=digest, user__is_active=True, revoked__isnull=True)
         .select_related("user")
         .first()
     )
-    if token is None or not token.is_active():
-        return None
-    return f"{token.user.username}:{token.name}"
+    return token if token is not None and token.is_active() else None
 
 
 def _other_admins(user: Any) -> int:
@@ -130,20 +143,27 @@ SOURCE_NAMES = ("omron", "openwearables", "strong", "records")
 
 
 class SourceConfig(models.Model):
-    """One source's stored configuration. Its token is `MultiFernet` ciphertext.
+    """One account's stored configuration for one source. Its token is `MultiFernet`
+    ciphertext.
 
     The column is the only place a token exists, and `token` is the only way to read
     it: `__str__` and the default `__repr__` name the row and nothing else. Everything
     else about a source — its url, its ids, whether it is switched on — belongs to the
-    settings document, and this table holds nothing that could disagree with it.
+    settings document, and this table holds nothing that could disagree with it. A row
+    belongs to one account, so two accounts can reach the same source name with their
+    own credentials and neither can read the other's.
     """
 
-    name = models.CharField(max_length=32, unique=True, choices=[(n, n) for n in SOURCE_NAMES])
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="source_configs"
+    )
+    name = models.CharField(max_length=32, choices=[(n, n) for n in SOURCE_NAMES])
     _encrypted_token = models.TextField(blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
+        unique_together = [("user", "name")]
         verbose_name = "Source Configuration"
         verbose_name_plural = "Source Configurations"
 
@@ -178,14 +198,16 @@ class SourceConfig(models.Model):
 
 
 class SettingsRow(models.Model):
-    """The whole settings document, as `config.SettingsDocument` validated JSON.
+    """The whole settings document, one row per account, as validated JSON.
 
-    One row, pinned to `SETTINGS_ROW` in `save`, so the table cannot hold a second
-    document that would be silently ignored. The pydantic document stays the only
-    reader and the only validator of this column.
+    One row per account, enforced by the one-to-one column, so the table cannot hold a
+    second document for the same account that would be silently ignored. The pydantic
+    document stays the only reader and the only validator of this column.
     """
 
-    id = models.PositiveSmallIntegerField(primary_key=True, default=SETTINGS_ROW, editable=False)
+    user = models.OneToOneField(
+        settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="settings_row"
+    )
     document = models.JSONField(default=dict)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -195,7 +217,3 @@ class SettingsRow(models.Model):
 
     def __str__(self) -> str:
         return "settings"
-
-    def save(self, *args: Any, **kwargs: Any) -> None:
-        self.pk = SETTINGS_ROW
-        super().save(*args, **kwargs)

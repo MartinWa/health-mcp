@@ -18,20 +18,26 @@ path and the cache.
 ## Authentication
 
 `/mcp` takes the `Authorization: Bearer` header only; there is no session or query
-parameter path in. A token is verified in two places, in order:
+parameter path in. A token resolves to an account, and its answers describe that
+account's sources and nothing else: one FastMCP server runs per active account, and the
+one whose account the token names is the one that answers. A token is verified in two
+places, in order:
 
-1. **Environment digests** — `MCP_BEARER_TOKENS` as `name:sha256hex` pairs (one entry
-   per consumer, no name or digest repeated), or a single `MCP_BEARER_TOKEN` hashed to
-   the name `default`. These install without a database and keep an installation with
-   no account working.
+1. **Environment digests** — `MCP_BEARER_TOKENS` entries of `name:sha256(token)` or
+   `name:sha256(token):username` (one per consumer, no name or digest repeated), or a
+   single `MCP_BEARER_TOKEN` hashed to the name `default`. These install without a
+   database and keep an installation with no account working; the entry's username is
+   the account its requests read, and an entry naming none binds to the only active
+   account. See [deployment](deployment.md#configuration).
 2. **The Token table** — a per-user token issued on `/tokens`, stored as its SHA-256
    digest and an 8-character prefix; see [usage](usage.md#tokens). The client id the
    server records is the configured consumer name, or `username:token-name` for an
    issued token.
 
-A missing, malformed, unknown, revoked or expired token is refused before any tool
-runs. An HTTP-mode boot fails outright when it holds no digest and no active account
-exists: the server does not start open.
+A missing, malformed, unknown, revoked or expired token is refused before any tool runs.
+The answer is `401` from a default server, never `404`, so a response never says whether
+a token exists. An HTTP-mode boot fails outright when it holds no digest and no active
+account exists: the server does not start open.
 
 `/healthz` answers without a token (`{"status": "ok", "version": ..., "today": ...}`);
 so do `/static/app.css`, the login and logout views and the admin's static files.
@@ -70,7 +76,7 @@ Composites, always registered and answering `missing` for whatever is not config
 | `get_medicine_impact` | health-coach | Dose days vs other days for sleep efficiency, recovery and resting HR |
 | `get_status` | both | Today, timezone, version, tool count, per-source status, `skipped`, disabled categories and blocks, cache info, context gaps |
 | `get_data_quality` | both | Per source: cache entries, newest entry age against the TTL, and why a skipped source is skipped |
-| `refresh_cache` | both | Clear one source's cache namespace (`"all"` clears everything); the one destructive tool |
+| `refresh_cache` | both | Clear one source's cache namespace (`"all"` clears all of the caller's account); the one destructive tool |
 
 Open Wearables tools (`openwearables` source):
 
@@ -233,13 +239,14 @@ into one health-info collection; it never updates and never deletes.
 ## Caching
 
 Every source's responses are cached for `CACHE_TTL_MINUTES` = 5 minutes, fixed —
-not a setting. Namespaces are per source, under the data directory's `cache/`; a
-cache key embeds the query window, so one fresh entry says nothing about another
-range. A frame source does not cache an empty result; health-info stores a page as
-fetched, an empty one included, unless the read hit the page ceiling.
+not a setting. The cache is per account, under `CACHE_DIR/<account id>/`, and namespaces
+are per source inside it; a cache key embeds the query window, so one fresh entry says
+nothing about another range. A frame source does not cache an empty result; health-info
+stores a page as fetched, an empty one included, unless the read hit the page ceiling.
 
 `get_data_quality` reports, per source, the entry count and the newest entry's age
 against that TTL; `refresh_cache(source)` clears a namespace and the next query
-re-fetches. A sweep on write keeps 30 days of entries and at most 500 files per
-namespace, oldest beyond the cap dropped. One process owns one cache: never point
-two servers at one data directory.
+re-fetches, and `"all"` clears every namespace of the caller's own account, never another
+account's files. A sweep on write keeps 30 days of entries and at most 500 files per
+namespace, oldest beyond the cap dropped. One process owns one cache: never point two
+servers at one data directory.

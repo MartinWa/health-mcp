@@ -72,9 +72,9 @@ def _page(
     return render(request, template, context, status=status)
 
 
-Build = Callable[[Any, SettingsDocument], SettingsDocument]
+Build = Callable[..., SettingsDocument]
 Render = Callable[..., str]
-Store = Callable[[Any], None]
+Store = Callable[..., None]
 
 
 def _see_other(target: str) -> HttpResponse:
@@ -104,12 +104,12 @@ def _refused(
     title: str = "settings",
     edit: str | None = None,
 ) -> HttpResponse:
-    availability = async_to_sync(pages.availability)()
+    availability = async_to_sync(pages.availability)(request.user)
     broken = f'<p role="alert" class="notice">{html.escape(str(error))}</p>'
     return _page(
         request,
         "settings.html",
-        {"body": broken + render(document, availability, csrf, edit=edit)},
+        {"body": broken + render(document, availability, csrf, request.user, edit=edit)},
         status=status,
         title=title,
     )
@@ -156,7 +156,7 @@ def _section(
     edit: str | None = None,
     saved: Callable[[HttpRequest], str] | None = None,
 ) -> HttpResponse:
-    """Read or write the settings row for one page's section of it.
+    """Read or write the signed-in account's settings row, for one page's section of it.
 
     `store` is the value that is not part of the document: a source token, which the
     sources page sends to its own table while the document stays token-free. Both writes
@@ -167,32 +167,36 @@ def _section(
     """
     csrf = get_token(request)
     try:
-        current = read_settings()
+        current = read_settings(request.user)
     except (OSError, ValueError) as exc:
         broken = f'<p role="alert" class="notice">{html.escape(str(exc))}</p>'
         return _page(request, "settings.html", {"body": broken}, status=500, title=title)
     if request.method == "GET":
-        availability = async_to_sync(pages.availability)()
-        body = render(current, availability, csrf, edit=edit, saved=request.GET.get("saved"))
+        availability = async_to_sync(pages.availability)(request.user)
+        body = render(
+            current, availability, csrf, request.user, edit=edit, saved=request.GET.get("saved")
+        )
         return _page(request, "settings.html", {"body": body}, title=title)
     try:
-        document = build(request.POST, current)
+        document = build(request.POST, current, request.user)
     except ValueError as exc:
         return _refused(request, current, render, csrf, exc, status=400, title=title, edit=edit)
     try:
         with transaction.atomic():
             if store is not None:
-                store(request.POST)
-            save_settings(document)
+                store(request.POST, request.user)
+            save_settings(request.user, document)
     except ValueError as exc:
         return _refused(request, current, render, csrf, exc, status=400, title=title, edit=edit)
     except (DatabaseError, OSError) as exc:
         error = f"Could not save the settings: {exc}. Nothing was applied."
         return _refused(request, current, render, csrf, error, status=500, title=title, edit=edit)
     try:
-        if runtime.mcp is None:
-            raise RuntimeError("the server is not running")
-        async_to_sync(runtime.mcp.reload_sources)()  # type: ignore[attr-defined]
+        mcp = runtime.mcp_for(request.user)
+        if mcp is not None:
+            # An account with no app yet has nothing to reload; the app built on its next
+            # `/mcp` request reads this row.
+            async_to_sync(mcp.reload_sources)(request.user)  # type: ignore[attr-defined]
     except Exception as exc:
         error = f"Saved, but it could not be applied: {exc}"
         return _refused(request, document, render, csrf, error, status=500, title=title, edit=edit)

@@ -11,6 +11,7 @@ from helpers import (
     all_settings,
     both_settings,
     ow_client,
+    owner,
     page,
     paged,
     records_settings,
@@ -31,6 +32,13 @@ from health_mcp.sources.openwearables import OpenWearablesSource
 from health_mcp.store import CacheStore
 
 pytestmark = pytest.mark.django_db
+
+
+@pytest.fixture(autouse=True)
+def one_account():
+    """A server built with no settings loads the one account's, so the table must hold one."""
+    owner()
+
 
 GOALS = [
     {

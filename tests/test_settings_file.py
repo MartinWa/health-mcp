@@ -7,7 +7,7 @@ import logging
 
 import pytest
 from django.db import DatabaseError, IntegrityError, transaction
-from helpers import write_settings
+from helpers import owner, write_settings
 
 from health_mcp import priority
 from health_mcp.config import (
@@ -35,10 +35,10 @@ def test_a_document_round_trips_through_the_row():
         }
     )
 
-    save_settings(document)
+    save_settings(owner(), document)
 
-    assert read_settings() == document
-    settings = load_settings()
+    assert read_settings(owner()) == document
+    settings = load_settings(owner())
     assert settings.omron_api_url == "https://omron.example.com"
     assert settings.disabled_categories() == ["waist_cm"]
     assert settings.priority_order("body_weight") == ("openwearables", "omron")
@@ -47,7 +47,7 @@ def test_a_document_round_trips_through_the_row():
 
 
 def test_a_missing_row_is_the_default_document():
-    assert read_settings() == SettingsDocument()
+    assert read_settings(owner()) == SettingsDocument()
 
 
 def test_a_missing_row_allows_no_write():
@@ -88,10 +88,10 @@ def test_a_retired_writes_switch_on_with_no_list_keeps_the_old_defaults():
 
 def test_a_missing_row_serves_the_default_priority_orders():
     """The old file carried all three orders explicitly: an absent row serves the same."""
-    document = read_settings()
+    document = read_settings(owner())
 
     assert document.priority == {code: list(order) for code, order in priority.ORDER.items()}
-    settings = load_settings()
+    settings = load_settings(owner())
     for code, order in priority.ORDER.items():
         assert settings.priority_order(code) == order
 
@@ -104,23 +104,24 @@ def test_a_document_that_switches_a_source_off_never_defaults_to_it():
     assert all("omron" not in order for order in document.priority.values())
 
 
-def test_a_save_replaces_the_row_and_the_table_holds_one_document():
-    save_settings(SettingsDocument.model_validate({"version": 1}))
+def test_a_save_replaces_that_accounts_row():
+    save_settings(owner(), SettingsDocument.model_validate({"version": 1}))
     save_settings(
+        owner(),
         SettingsDocument.model_validate(
             {"sources": {"omron": {"url": "https://omron.example.com"}}}
-        )
+        ),
     )
 
     assert SettingsRow.objects.count() == 1
-    assert read_settings().sources["omron"].url == "https://omron.example.com"
+    assert read_settings(owner()).sources["omron"].url == "https://omron.example.com"
 
 
-def test_the_table_cannot_hold_a_second_document():
-    SettingsRow.objects.create(document={"version": 1})
+def test_the_table_cannot_hold_a_second_document_for_one_account():
+    SettingsRow.objects.create(user=owner(), document={"version": 1})
 
     with pytest.raises(IntegrityError), transaction.atomic():
-        SettingsRow.objects.create(document={"version": 1, "writes": {"enabled": True}})
+        SettingsRow.objects.create(user=owner(), document={"version": 1, "writes": {}})
 
     assert SettingsRow.objects.count() == 1
 
@@ -129,9 +130,9 @@ def test_a_document_that_still_says_metrics_is_read_and_stored_as_categories():
     document = SettingsDocument.model_validate({"version": 1, "metrics": {"disabled": ["weight"]}})
     assert document.categories.disabled == ["body_weight"]
 
-    save_settings(document)
+    save_settings(owner(), document)
 
-    stored = SettingsRow.objects.get(pk=1).document
+    stored = SettingsRow.objects.get(user=owner()).document
     assert stored["categories"] == {"disabled": ["body_weight"]}
     assert "metrics" not in stored
 
@@ -141,7 +142,7 @@ def test_a_source_field_comes_from_the_document_and_never_the_environment(tmp_pa
     monkeypatch.setenv("OMRON_API_URL", "https://from-environment.example.com")
     write_settings({"sources": {"omron": {"url": "https://document.example.com"}}})
 
-    assert load_settings().omron_api_url == "https://document.example.com"
+    assert load_settings(owner()).omron_api_url == "https://document.example.com"
 
 
 def test_no_environment_variable_reaches_any_source_field(tmp_path, monkeypatch):
@@ -162,7 +163,7 @@ def test_no_environment_variable_reaches_any_source_field(tmp_path, monkeypatch)
     monkeypatch.setenv("OMRON_CACHE_TTL_HOURS", "99")
     monkeypatch.setenv("STRONG_CACHE_TTL_HOURS", "99")
 
-    settings = load_settings()
+    settings = load_settings(owner())
 
     assert settings.omron_api_url is None
     assert settings.omron_api_token is None
@@ -184,7 +185,7 @@ def test_a_token_file_companion_is_not_read_for_a_source(tmp_path, monkeypatch):
     secret.write_text("synthetic-token-from-file\n", encoding="utf-8")
     monkeypatch.setenv("OMRON_API_TOKEN_FILE", str(secret))
 
-    assert load_settings().omron_api_token is None
+    assert load_settings(owner()).omron_api_token is None
 
 
 def test_an_unknown_source_is_refused_by_name():
@@ -222,7 +223,7 @@ def test_a_document_value_is_stripped_and_blank_is_unset(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     write_settings({"sources": {"omron": {"url": "  https://omron.example.com  "}}})
 
-    assert load_settings().omron_api_url == "https://omron.example.com"
+    assert load_settings(owner()).omron_api_url == "https://omron.example.com"
 
 
 def test_an_unknown_key_in_a_source_entry_is_refused_by_name():
@@ -261,6 +262,7 @@ def test_a_document_still_carrying_a_cache_ttl_loads_with_the_key_dropped():
 def test_a_stored_row_still_carrying_a_cache_ttl_is_read_with_the_key_dropped():
     """The owner's live row: the key under three sources, all null. It must not brick a boot."""
     SettingsRow.objects.create(
+        user=owner(),
         document={
             "version": 1,
             "sources": {
@@ -269,17 +271,17 @@ def test_a_stored_row_still_carrying_a_cache_ttl_is_read_with_the_key_dropped():
                 "records": {"cache_ttl_hours": None},
             },
             "categories": {"disabled": ["waist"]},
-        }
+        },
     )
 
-    document = read_settings()
+    document = read_settings(owner())
 
     assert all(
         "cache_ttl_hours" not in entry for entry in document.model_dump()["sources"].values()
     )
     assert document.sources["strong"].url == "https://strong.test"
     assert document.categories.disabled == ["waist_cm"]
-    assert load_settings().omron_api_url is None
+    assert load_settings(owner()).omron_api_url is None
 
 
 def test_a_typo_in_a_top_level_key_is_refused_by_name():
@@ -306,7 +308,7 @@ def test_a_whitespace_value_in_the_document_is_unset(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     write_settings({"sources": {"openwearables": {"url": "  https://ow.test  ", "user_id": "   "}}})
 
-    settings = load_settings()
+    settings = load_settings(owner())
 
     assert settings.ow_base_url == "https://ow.test"
     assert settings.ow_user_id is None
@@ -327,9 +329,9 @@ def test_an_unknown_category_is_refused_by_name():
 
 def test_the_document_alone_supplies_a_source_url_even_when_a_token_row_exists():
     write_settings({"sources": {"omron": {"url": "https://omron.example.com"}}})
-    set_source_config("omron", token="synthetic-token")
+    set_source_config(owner(), "omron", token="synthetic-token")
 
-    settings = load_settings()
+    settings = load_settings(owner())
 
     assert settings.omron_api_url == "https://omron.example.com"
     assert settings.omron_api_token.get_secret_value() == "synthetic-token"
@@ -339,8 +341,8 @@ def test_the_document_alone_supplies_a_source_url_even_when_a_token_row_exists()
 def test_a_field_the_row_does_not_own_is_refused_rather_than_ignored(field):
     """The url, the ids and the switch have one home: the document."""
     with pytest.raises(ValueError, match=field):
-        set_source_config("omron", **{field: "synthetic" if field != "enabled" else False})
-    assert get_source_config("omron") is None
+        set_source_config(owner(), "omron", **{field: "synthetic" if field != "enabled" else False})
+    assert get_source_config(owner(), "omron") is None
 
 
 def legacy_file(tmp_path, monkeypatch, document: object) -> object:
@@ -367,13 +369,13 @@ def test_the_old_file_is_imported_intact_and_then_deleted(tmp_path, monkeypatch)
         },
     )
 
-    document = read_settings()
+    document = read_settings(owner())
 
     assert document.sources["omron"].url == "https://omron.example.com"
     assert document.categories.disabled == ["waist_cm"]
     assert document.priority["body_weight"] == ["omron", "openwearables"]
     assert document.writes.collections == ["memory", "measurements"]
-    assert read_settings() == document
+    assert read_settings(owner()) == document
     assert not path.exists()
 
 
@@ -381,12 +383,12 @@ def test_the_old_file_survives_a_row_that_cannot_be_written(tmp_path, monkeypatc
     """The file is deleted after the row is written, never before."""
     path = legacy_file(tmp_path, monkeypatch, {"version": 1, "writes": {"enabled": True}})
 
-    def boom(document):
+    def boom(user, document):
         raise DatabaseError("database is locked")
 
     monkeypatch.setattr("health_mcp.config.save_settings", boom)
     with pytest.raises(DatabaseError):
-        read_settings()
+        read_settings(owner())
 
     assert path.exists()
     assert SettingsRow.objects.count() == 0
@@ -394,11 +396,11 @@ def test_the_old_file_survives_a_row_that_cannot_be_written(tmp_path, monkeypatc
 
 def test_the_import_runs_once_and_a_later_file_is_left_alone(tmp_path, monkeypatch):
     path = legacy_file(tmp_path, monkeypatch, {"version": 1, "writes": {"enabled": True}})
-    imported = read_settings()
+    imported = read_settings(owner())
 
     path.write_text(json.dumps({"version": 1, "writes": {"enabled": False}}), encoding="utf-8")
 
-    assert read_settings() == imported
+    assert read_settings(owner()) == imported
     assert path.exists()
 
 
@@ -411,7 +413,7 @@ def test_the_default_legacy_path_is_the_data_directory(tmp_path, monkeypatch):
         json.dumps({"version": 1, "writes": {"collections": ["notes"]}}), encoding="utf-8"
     )
 
-    assert read_settings().writes.collections == ["notes"]
+    assert read_settings(owner()).writes.collections == ["notes"]
     assert not legacy.exists()
 
 
@@ -419,7 +421,7 @@ def test_a_malformed_old_file_is_kept_and_the_defaults_are_served(tmp_path, monk
     path = legacy_file(tmp_path, monkeypatch, "{not json")
 
     with caplog.at_level(logging.ERROR, logger="health_mcp.config"):
-        assert read_settings() == SettingsDocument()
+        assert read_settings(owner()) == SettingsDocument()
 
     assert path.exists()
     assert SettingsRow.objects.count() == 0
@@ -440,7 +442,7 @@ def test_the_import_logs_the_document_before_removing_the_file(tmp_path, monkeyp
     )
 
     with caplog.at_level(logging.WARNING, logger="health_mcp.config"):
-        read_settings()
+        read_settings(owner())
 
     logged = " ".join(record.getMessage() for record in caplog.records)
     assert str(path) in logged
@@ -458,24 +460,24 @@ def test_the_file_is_kept_when_the_row_does_not_read_back_equal(tmp_path, monkey
         {"version": 1, "writes": {"enabled": True, "collections": ["memory"]}},
     )
 
-    def save_something_else(document):
-        SettingsRow.objects.update_or_create(pk=1, defaults={"document": {"version": 1}})
+    def save_something_else(user, document):
+        SettingsRow.objects.update_or_create(user=user, defaults={"document": {"version": 1}})
 
     monkeypatch.setattr("health_mcp.config.save_settings", save_something_else)
 
     with caplog.at_level(logging.ERROR, logger="health_mcp.config"):
-        document = read_settings()
+        document = read_settings(owner())
 
     assert document.writes.collections == ["memory"]
     assert path.exists()
-    assert SettingsRow.objects.get(pk=1).document == {"version": 1}
+    assert SettingsRow.objects.get(user=owner()).document == {"version": 1}
     assert "left in place" in caplog.text
 
 
 def test_a_document_the_validators_refuse_is_not_imported(tmp_path, monkeypatch):
     path = legacy_file(tmp_path, monkeypatch, {"sources": {"hevy": {"url": "https://hevy.test"}}})
 
-    assert read_settings() == SettingsDocument()
+    assert read_settings(owner()) == SettingsDocument()
     assert path.exists()
     assert SettingsRow.objects.count() == 0
 
@@ -494,13 +496,13 @@ def test_an_old_file_carrying_a_token_is_imported_without_it(tmp_path, monkeypat
         },
     )
 
-    document = read_settings()
+    document = read_settings(owner())
 
     assert document.sources["omron"].url == "https://omron.example.com"
     assert document.sources["records"].url == "https://records.example.com"
     assert document.categories.disabled == ["waist_cm"]
     assert "token" not in document.model_dump()["sources"]["omron"]
-    assert "token" not in SettingsRow.objects.get(pk=1).document["sources"]["omron"]
+    assert "token" not in SettingsRow.objects.get(user=owner()).document["sources"]["omron"]
     assert not path.exists()
 
 
@@ -511,7 +513,7 @@ def test_an_old_file_with_a_null_token_imports_cleanly(tmp_path, monkeypatch):
         {"version": 1, "sources": {"omron": {"url": "https://omron.example.com", "token": None}}},
     )
 
-    assert read_settings().sources["omron"].url == "https://omron.example.com"
+    assert read_settings(owner()).sources["omron"].url == "https://omron.example.com"
     assert not path.exists()
 
 
@@ -527,11 +529,11 @@ def encryption(monkeypatch, key: str) -> None:
 
 def test_a_token_this_key_ring_cannot_open_does_not_stop_the_load(monkeypatch, caplog):
     encryption(monkeypatch, OTHER_KEY)
-    set_source_config("omron", token="synthetic-omron-token")
+    set_source_config(owner(), "omron", token="synthetic-omron-token")
     encryption(monkeypatch, SUITE_KEY)
 
     with caplog.at_level(logging.WARNING):
-        settings = load_settings()
+        settings = load_settings(owner())
 
     assert settings.omron_api_token is None
     assert settings.source_token_unreadable("omron") is True
@@ -541,12 +543,12 @@ def test_a_token_this_key_ring_cannot_open_does_not_stop_the_load(monkeypatch, c
 
 def test_one_unreadable_token_leaves_the_other_sources_configured(monkeypatch):
     encryption(monkeypatch, OTHER_KEY)
-    set_source_config("omron", token="synthetic-omron-token")
+    set_source_config(owner(), "omron", token="synthetic-omron-token")
     encryption(monkeypatch, SUITE_KEY)
-    set_source_config("strong", token="synthetic-strong-token")
+    set_source_config(owner(), "strong", token="synthetic-strong-token")
     write_settings({"sources": {"strong": {"url": "https://strong.test"}}})
 
-    settings = load_settings()
+    settings = load_settings(owner())
     running = plan_sources(settings)
 
     assert settings.strong_api_token.get_secret_value() == "synthetic-strong-token"

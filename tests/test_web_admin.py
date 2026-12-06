@@ -1,4 +1,4 @@
-"""Django's admin is the account page: the settings row and the tokens are the pages' own."""
+"""Django's admin is the account page: the settings documents and the tokens are the pages' own."""
 
 from __future__ import annotations
 

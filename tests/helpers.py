@@ -57,11 +57,21 @@ def both_settings(tmp_path: Any, **overrides: Any) -> Settings:
     )
 
 
+def owner(username: str = "owner") -> Any:
+    """The account a test's settings document and source tokens belong to."""
+    from django.contrib.auth import get_user_model
+
+    user, _ = get_user_model().objects.get_or_create(
+        username=username, defaults={"is_active": True}
+    )
+    return user
+
+
 def write_settings(document: dict[str, Any]) -> None:
-    """A synthetic settings document, stored where the loader reads it: the row."""
+    """A synthetic settings document, stored where the loader reads it: the owner's row."""
     from health_mcp.config import SettingsDocument, save_settings
 
-    save_settings(SettingsDocument.model_validate(document))
+    save_settings(owner(), SettingsDocument.model_validate(document))
 
 
 def envelope(**values: Any) -> dict[str, Any]:

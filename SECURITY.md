@@ -3,10 +3,16 @@
 Health MCP is an aggregation layer over personal health data. It holds no database
 of health data: it reads its configured sources with `GET`, shapes the results and
 caches raw responses on local disk, and can create a single row in `health-info` when
-the settings document enables writes. Its SQLite database holds accounts, sessions,
-bearer-token digests, the encrypted source tokens and the settings document itself. Run
-it for a single trusted operator and never expose it without the bearer-auth HTTP mode
-behind TLS.
+an account's settings document enables writes. Its SQLite database holds accounts,
+sessions, bearer-token digests, every account's encrypted source tokens and every
+account's settings document, so one copy of it is several people's credentials — and the
+key that opens those tokens is not in it.
+
+Every account is its own tenant. HTTP mode runs one FastMCP server per active account,
+over that account's settings, sources and cache, and a bearer token on `/mcp` reaches the
+server of the account it names and no other; a missing, malformed or unknown token is a
+`401`, never a `404`, so a response never says whether a token exists. Never expose the
+service without the bearer-auth HTTP mode behind TLS.
 
 ## Reporting a vulnerability
 
@@ -39,24 +45,26 @@ or a secret value is present (`bash scripts/pii_audit.sh`).
 
 ## Source tokens at rest
 
-- Each source's API token is stored in SQLite, in `web.SourceConfig._encrypted_token`,
-  encrypted with Fernet (AES-128-CBC + HMAC-SHA256) from `cryptography`. The settings
-  document carries no token and no environment variable supplies one: a `settings.json`
-  from an older version is imported once and deleted, a token in it is dropped rather
-  than imported, and the token is entered on `/sources`, the only place one is kept. Both
-  transports boot the same way and read the same rows.
+- Each account's source token is stored in SQLite in that account's own row of
+  `web.SourceConfig._encrypted_token`, encrypted with Fernet (AES-128-CBC + HMAC-SHA256)
+  from `cryptography`. The settings document carries no token and no environment variable
+  supplies one: a `settings.json` from an older version is imported once and deleted, a
+  token in it is dropped rather than imported, and the token is entered on `/sources`, the
+  only place one is kept. Both transports boot the same way and read the same rows, and
+  one account's token is never handed to another account's server.
 - The key comes from `HEALTH_MCP_ENCRYPTION_KEYS` — comma-separated, the first key
   encrypting and the rest only decrypting — or from `HEALTH_MCP_ENCRYPTION_KEYS_FILE`,
   read like the other secrets. A run refuses to start without a valid key, in either
   transport. It is deliberately not derived from `HEALTH_MCP_SECRET_KEY`, so a leaked
   session key decrypts nothing.
 - `db.sqlite3` is the one sensitive file: accounts, password hashes, live sessions,
-  bearer-token digests, the encrypted source tokens and the settings document. A stolen
-  copy on its own shows the settings — source URLs, what is enabled, the categories and
-  priority orders — and the source tokens only as ciphertext, but it also carries
-  sessions that stay live credentials until they expire or the session key rotates. Add
-  the encryption key and it is the tokens in plaintext, so keep the key out of the
-  directory you back up: that database plus that key is the whole story.
+  bearer-token digests, every account's encrypted source tokens and every account's
+  settings document. A stolen copy on its own shows all of that configuration — source
+  URLs, what is enabled, the categories and priority orders — and every account's source
+  tokens only as ciphertext, but it also carries sessions that stay live credentials until
+  they expire or the session key rotates. Add the encryption key and it is all the tokens
+  in plaintext, so keep the key out of the directory you back up: that database plus that
+  key is every account's credentials.
 - Losing every key corrupts nothing, but the stored tokens are then unrecoverable and
   have to be entered again on `/sources`. Rotate by prepending a new key, restarting,
   re-saving each token on `/sources` and then dropping the old key.
@@ -101,11 +109,11 @@ or a secret value is present (`bash scripts/pii_audit.sh`).
 - The image runs as `1000:100` and makes no egress beyond the configured source APIs;
   the FastMCP update check and banner are disabled. Pin base images by digest at
   deploy time. The data directory (`HEALTH_MCP_DATA_DIR`, `data/` by default) must be
-  writable for the settings pages to save: it holds `db.sqlite3` and `registry.json`. A
-  backup of that one database is the install's accounts, sessions, configuration and
-  ciphertext; add the encryption key and it is the source tokens too, so keep the key in
-  the environment or a `_FILE` outside that directory rather than beside the file it
-  protects.
+  writable for the settings pages to save: it holds `db.sqlite3`, `registry.json` and the
+  per-account cache. A backup of that one database is every account's credentials,
+  sessions, settings and ciphertext; add the encryption key and it is every account's
+  source tokens too, so keep the key in the environment or a `_FILE` outside that
+  directory rather than beside the file it protects.
 
 ## Self-hosting
 

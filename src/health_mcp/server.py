@@ -24,7 +24,14 @@ from pydantic import Field
 from . import __version__, priority
 from . import analysis as A
 from . import sources as registry
-from .config import WRITE_COLLECTIONS, Settings, load_settings, read_setting
+from .config import (
+    WRITE_COLLECTIONS,
+    Settings,
+    default_user,
+    load_settings,
+    process_settings,
+    read_setting,
+)
 from .log import configure_logging
 from .sources.base import AGENTS_ALL, DateStr, Source
 from .sources.openwearables import OpenWearablesSource
@@ -1579,7 +1586,7 @@ def create_server(
     cache: CacheStore | None = None,
     auth: AuthProvider | None = None,
 ) -> FastMCP:
-    settings = settings or load_settings()
+    settings = settings or load_settings(default_user())
     plan = registry.plan_sources(settings)
     cache_store = cache or CacheStore(settings.cache_dir)
     built: dict[str, Source] = (
@@ -1822,11 +1829,13 @@ def create_server(
         registered.clear()
         registered.update(wanted)
 
-    async def reload_sources() -> dict[str, Any]:
-        """Apply the saved file: swap the sources, then the tool list, without a restart."""
+    async def reload_sources(user: Any = None) -> dict[str, Any]:
+        """Apply one account's saved settings: swap the sources, then the tool list."""
         # A source token lives in the database, so the read is an ORM call, which Django
         # refuses on the event loop.
-        fresh = await sync_to_async(load_settings, thread_sensitive=True)()
+        fresh = await sync_to_async(load_settings, thread_sensitive=True)(
+            user if user is not None else default_user()
+        )
         next_plan = registry.plan_sources(fresh)
         rebuilt = registry.build_sources(fresh, cache_store, plan=next_plan)
         dropped = [source for name, source in built.items() if rebuilt.get(name) is not source]
@@ -1898,7 +1907,7 @@ def main() -> None:
     # and the loader warns about an imported legacy document as it runs. Configure first,
     # on stderr: stdio speaks JSON-RPC on stdout, and the transport is not known yet.
     configure_logging(read_setting("LOG_LEVEL") or "INFO")
-    settings = load_settings()
+    settings = process_settings()
     if settings.mcp_transport == "http":
         import uvicorn
 
@@ -1928,7 +1937,7 @@ def main() -> None:
         )
         return
     configure_logging(settings.log_level)
-    create_server(settings).run()
+    create_server(load_settings(default_user())).run()
 
 
 if __name__ == "__main__":

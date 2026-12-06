@@ -49,14 +49,14 @@ log = logging.getLogger(__name__)
 
 _DIGEST = re.compile(r"^[0-9a-fA-F]{64}$")
 FILE_VERSION = 1
-# The primary key of the one settings row: a fixed id makes the table a singleton.
-SETTINGS_ROW = 1
 DEFAULT_DATA_DIR = "data"
 DATA_DIR_VARIABLE = "HEALTH_MCP_DATA_DIR"
 DATABASE_VARIABLE = "HEALTH_MCP_DB"
 # `HEALTH_MCP_SETTINGS` survives only as the path of a file an older version wrote.
 LEGACY_SETTINGS_VARIABLE = "HEALTH_MCP_SETTINGS"
 LEGACY_SETTINGS_FILE = "data/settings.json"
+# The account a run with no request serves: stdio and the command line have no caller.
+DEFAULT_USER_VARIABLE = "HEALTH_MCP_USER"
 SECRET_KEY_MIN_LENGTH = 32
 ENCRYPTION_KEYS_VARIABLE = "HEALTH_MCP_ENCRYPTION_KEYS"
 GENERATE_ENCRYPTION_KEY = (
@@ -229,8 +229,8 @@ def trusted_proxy() -> str | None:
 def secret_key() -> str:
     """The session signing key, refused when absent or still a placeholder.
 
-    The pages grant access to every credential this installation holds, so a key a
-    deployment forgot to set must fail at startup rather than sign nothing.
+    A page reaches the credentials of the account that signs in, so a key a deployment
+    forgot to set must fail at startup rather than sign nothing.
     """
     value = read_setting("HEALTH_MCP_SECRET_KEY")
     if value is None:
@@ -329,7 +329,7 @@ class SourceEntry(BaseModel):
 
 
 class CategoriesBlock(BaseModel):
-    """The categories this installation does not serve. `metrics` is the name it had."""
+    """The categories this account does not serve. `metrics` is the name it had."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -378,7 +378,7 @@ class WritesBlock(BaseModel):
 
 
 class ContextBlock(BaseModel):
-    """The health-info blocks this installation does not serve: the list is the deny list."""
+    """The health-info blocks this account does not serve: the list is the deny list."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -633,62 +633,76 @@ class Settings(BaseSettings):
         """Whether a context block is served: health-info switched on, and the block on."""
         return self.source_enabled("records") and block not in self._document.context.disabled
 
-    def bearer_digests(self) -> dict[str, str]:
-        """Map consumer name -> sha256(token) hex. Empty means fail closed in HTTP mode."""
+    def bearer_tokens(self) -> dict[str, tuple[str, str | None]]:
+        """Map consumer name -> (sha256(token) hex, the account it serves or `None`).
+
+        `name:digest` serves the one account this installation has, and
+        `name:digest:username` names it, which is the only form that reads correctly once
+        there is more than one account. Empty means fail closed in HTTP mode.
+        """
         raw = (self.mcp_bearer_tokens or "").strip()
         if not raw:
             token = self.mcp_bearer_token.get_secret_value() if self.mcp_bearer_token else ""
-            return {"default": hash_token(token)} if token else {}
-        digests: dict[str, str] = {}
+            return {"default": (hash_token(token), None)} if token else {}
+        tokens: dict[str, tuple[str, str | None]] = {}
         for entry in raw.split(","):
             entry = entry.strip()
             if not entry:
                 continue
-            name, sep, digest = entry.partition(":")
-            name, digest = name.strip(), digest.strip()
-            if not sep or not name or not _DIGEST.match(digest):
+            parts = [part.strip() for part in entry.split(":")]
+            named = len(parts) == 3
+            if len(parts) not in (2, 3) or not parts[0] or not _DIGEST.match(parts[1]):
                 raise ValueError(
-                    "MCP_BEARER_TOKENS entries must be name:sha256(token) pairs "
-                    "with a 64-character hex digest"
+                    "MCP_BEARER_TOKENS entries must be name:sha256(token) or "
+                    "name:sha256(token):username pairs with a 64-character hex digest"
                 )
-            lowered = digest.lower()
-            if name in digests:
+            name, digest = parts[0], parts[1].lower()
+            if named and not parts[2]:
+                raise ValueError(
+                    f"MCP_BEARER_TOKENS entry {name!r} names no account after the digest; "
+                    "write it as name:sha256(token) or name:sha256(token):username"
+                )
+            if name in tokens:
                 raise ValueError(f"MCP_BEARER_TOKENS names {name!r} twice; one entry per consumer")
-            if lowered in digests.values():
+            if any(digest == known for known, _ in tokens.values()):
                 raise ValueError(
                     f"MCP_BEARER_TOKENS gives two names the same digest ({name!r} is the "
                     "second); a token identifies one consumer"
                 )
-            digests[name] = lowered
-        if not digests:
+            tokens[name] = (digest, parts[2] if named else None)
+        if not tokens:
             raise ValueError("MCP_BEARER_TOKENS is set but contains no entries")
-        return digests
+        return tokens
+
+    def bearer_digests(self) -> dict[str, str]:
+        """Map consumer name -> sha256(token) hex, for the verifier that names the caller."""
+        return {name: digest for name, (digest, _) in self.bearer_tokens().items()}
 
 
-def read_settings() -> SettingsDocument:
-    """The stored document, taking in an older version's `settings.json` exactly once."""
-    row = _row()
+def read_settings(user: Any) -> SettingsDocument:
+    """That account's stored document, taking in an older version's file exactly once."""
+    row = _row(user)
     if row is not None:
         return SettingsDocument.model_validate(row.document)
     legacy = _legacy_path()
     if legacy is None:
         return SettingsDocument()
-    return _import_legacy(legacy)
+    return _import_legacy(legacy, user)
 
 
-def save_settings(document: SettingsDocument) -> None:
-    """Store the document as the one row: its JSON is what `SettingsDocument` validated."""
+def save_settings(user: Any, document: SettingsDocument) -> None:
+    """Store the document for that account: its JSON is what `SettingsDocument` validated."""
     from health_mcp.web.models import SettingsRow
 
     SettingsRow.objects.update_or_create(
-        pk=SETTINGS_ROW, defaults={"document": document.model_dump(mode="json")}
+        user=user, defaults={"document": document.model_dump(mode="json")}
     )
 
 
-def _row() -> SettingsRow | None:
+def _row(user: Any) -> SettingsRow | None:
     from health_mcp.web.models import SettingsRow
 
-    return SettingsRow.objects.filter(pk=SETTINGS_ROW).first()
+    return SettingsRow.objects.filter(user=user).first()
 
 
 def _legacy_path() -> Path | None:
@@ -697,8 +711,8 @@ def _legacy_path() -> Path | None:
     return path if path.is_file() else None
 
 
-def _import_legacy(path: Path) -> SettingsDocument:
-    """Take an older version's file into the row, then remove it once the row agrees.
+def _import_legacy(path: Path, user: Any) -> SettingsDocument:
+    """Take an older version's file into that account's row, then remove it once it agrees.
 
     The document is logged before anything else touches it, so a file this removes can be
     rebuilt from the log. A malformed file, or a save that does not read back equal, is
@@ -717,8 +731,8 @@ def _import_legacy(path: Path) -> SettingsDocument:
         path,
         document.model_dump(mode="json"),
     )
-    save_settings(document)
-    stored = _row()
+    save_settings(user, document)
+    stored = _row(user)
     if stored is None or SettingsDocument.model_validate(stored.document) != document:
         log.error(
             "%s did not read back equal from the database and is left in place, so nothing "
@@ -782,32 +796,21 @@ def blank_source_fields() -> dict[str, Any]:
     return blanks
 
 
-def load_settings() -> Settings:
-    """The one loader: the stored document, then the database row, over a blank source.
+def load_settings(user: Any) -> Settings:
+    """The one loader for one account: its document, then its source rows, over a blank source.
 
-    A source field comes from a `SourceConfig` row when it holds a value, then from the
-    document; nothing else supplies one, so the environment cannot configure a source at
-    all — not its url, not its token. `read_setting` is not consulted for a source field,
-    so a token's `_FILE` companion is never read either. Every other field uses the
+    A source field comes from that account's `SourceConfig` row when it holds a value, then
+    from its document; nothing else supplies one, so the environment cannot configure a
+    source at all — not its url, not its token. `read_setting` is not consulted for a source
+    field, so a token's `_FILE` companion is never read either. Every other field uses the
     environment first.
     """
-    base = Settings(**blank_source_fields())
-    document = read_settings()
-    overrides: dict[str, Any] = blank_source_fields()
-
-    source_field_names = set(overrides)
-    for field_name in Settings.model_fields:
-        if field_name.startswith("_") or field_name in source_field_names:
-            continue
-        explicit = read_setting(field_name.upper())
-        if explicit is not None:
-            overrides[field_name] = _typed(field_name, explicit)
-        elif _owned_by_env(base, field_name):
-            continue
+    document = read_settings(user)
+    overrides = _environment_overrides()
 
     from_row: set[str] = set()
     unreadable: set[str] = set()
-    for name, row in _source_config_rows().items():
+    for name, row in _source_config_rows(user).items():
         token_field = SOURCE_FIELDS.get(name, {}).get("token")
         if token_field is None or not row.has_token:
             continue
@@ -840,14 +843,41 @@ def load_settings() -> Settings:
     return settings
 
 
-def _source_config_rows() -> dict[str, Any]:
-    """Every `SourceConfig` row. Django is always set up, so there is no file fallback."""
+def process_settings() -> Settings:
+    """Account-independent settings: the environment alone, over a blank source.
+
+    HTTP mode builds one server per account, and what the process itself needs — the log
+    level, the listen address, the MCP path, the cache root and the bearer digests — comes
+    from the environment. Reading it through an account's document would make the process
+    depend on one account existing, or on a choice between several.
+    """
+    return Settings(**_environment_overrides())
+
+
+def _environment_overrides() -> dict[str, Any]:
+    """Every non-source field the environment names, over a blank source."""
+    base = Settings(**blank_source_fields())
+    overrides: dict[str, Any] = blank_source_fields()
+    source_field_names = set(overrides)
+    for field_name in Settings.model_fields:
+        if field_name.startswith("_") or field_name in source_field_names:
+            continue
+        explicit = read_setting(field_name.upper())
+        if explicit is not None:
+            overrides[field_name] = _typed(field_name, explicit)
+        elif _owned_by_env(base, field_name):
+            continue
+    return overrides
+
+
+def _source_config_rows(user: Any) -> dict[str, Any]:
+    """That account's `SourceConfig` rows. Django is always set up, so no file fallback."""
     from django.db import DatabaseError
 
     from health_mcp.web.source_config import get_all_source_configs
 
     try:
-        return get_all_source_configs()
+        return get_all_source_configs(user)
     except DatabaseError as exc:
         log.error(
             "source configurations could not be read from the database, so no source "
@@ -855,6 +885,38 @@ def _source_config_rows() -> dict[str, Any]:
             exc,
         )
         return {}
+
+
+def default_user() -> Any:
+    """The account a run with no request serves, or a refusal naming what to set.
+
+    `HEALTH_MCP_USER` names it. One active account needs no variable, more than one needs a
+    choice rather than a guess, and none is an installation whose first account has not been
+    created yet.
+    """
+    from django.contrib.auth import get_user_model
+    from django.core.exceptions import ImproperlyConfigured
+
+    accounts = get_user_model().objects.filter(is_active=True).order_by("pk")
+    chosen = read_setting(DEFAULT_USER_VARIABLE)
+    if chosen:
+        user = accounts.filter(username=chosen).first()
+        if user is None:
+            raise ImproperlyConfigured(
+                f"{DEFAULT_USER_VARIABLE} names {chosen!r}, which is not an active account"
+            )
+        return user
+    first_two = list(accounts[:2])
+    if not first_two:
+        raise ImproperlyConfigured(
+            "No account exists yet; create one with: python manage.py createsuperuser"
+        )
+    if len(first_two) > 1:
+        raise ImproperlyConfigured(
+            f"More than one account exists, so {DEFAULT_USER_VARIABLE} must name the one "
+            "this run serves"
+        )
+    return first_two[0]
 
 
 def _typed(field: str, value: Any) -> Any:
