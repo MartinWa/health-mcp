@@ -996,7 +996,7 @@ def test_a_repeated_timeline_read_asks_upstream_once(tmp_path):
 
 
 def test_a_slot_closes_on_a_dose_that_names_the_same_instant_differently(tmp_path):
-    """The two endpoints render one instant as `+01:00` and as `Z`; text equality joins nothing."""
+    """One instant, two renderings: `/expected-doses` writes `+01:00`, `/doses` writes `Z`."""
     source = records_source(
         tmp_path,
         medicine_routes(
