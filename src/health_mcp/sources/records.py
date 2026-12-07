@@ -38,6 +38,8 @@ EXPOSURE: dict[str, frozenset[str]] = {
     "get_labs": frozenset({"health-coach"}),
     "get_health_timeline": AGENTS_ALL,
     "get_memory": AGENTS_ALL,
+    # The enums a write must satisfy, so a caller can check a value before posting one.
+    "get_vocabulary": AGENTS_ALL,
     # The merged blood-pressure, weight-trend and generic trend tools draw on this source's
     # SERIES, so records alone registers them.
     "get_blood_pressure": AGENTS_ALL,
@@ -812,8 +814,32 @@ class RecordsSource:
             )
         return answer
 
+    async def get_vocabulary(self) -> dict[str, Any]:
+        """The closed value sets health-info publishes, in that service's own words.
+
+        `enums` is keyed by registry tuple (`EVENT_KIND`, `INJURY_STATUS`, …) rather than by the
+        field that accepts one, so a value a write refused can be looked up here instead of
+        guessed. The answer carries the `contract_version` and `registry_version` it was
+        published at. Forwarded whole: reshaping it here would be a second vocabulary to keep
+        in step with the first.
+        """
+        try:
+            payload = await self._get("vocabulary")
+        except SiblingNotFound:
+            # Not a per-row read, so a 404 here means this health-info predates the route.
+            return self._error(SiblingNotFound("health-info does not serve /api/v1/vocabulary"))
+        except Exception as exc:
+            return self._error(exc)
+        return {"source": self.NAME, **payload}
+
     def tools(self) -> list[Any]:
-        return [self.get_medicine_logs, self.get_labs, self.get_health_timeline, self.get_memory]
+        return [
+            self.get_medicine_logs,
+            self.get_labs,
+            self.get_health_timeline,
+            self.get_memory,
+            self.get_vocabulary,
+        ]
 
 
 def settings_disabled(settings: Settings) -> bool:

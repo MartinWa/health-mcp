@@ -60,8 +60,8 @@ def test_both_sources_registers_exactly_the_documented_surface(tmp_path):
     assert registered(mcp) == tools_module.names(settings)
 
 
-def test_a_read_only_install_with_every_source_registers_thirty_eight_tools(tmp_path):
-    """Four source modules expose 24 tools, `get_memory` makes 25, and 13 composites register."""
+def test_a_read_only_install_with_every_source_registers_thirty_nine_tools(tmp_path):
+    """Four source modules and the composites: 39 tools, the write tool not among them."""
     from helpers import all_settings
 
     settings = all_settings(
@@ -70,11 +70,12 @@ def test_a_read_only_install_with_every_source_registers_thirty_eight_tools(tmp_
 
     names = registered(create_server(settings))
 
-    assert len(names) == 38
+    assert len(names) == 39
     assert "get_memory" in names
+    assert "get_vocabulary" in names
     assert "health_info_create" not in names
     # The generator still counts the write tool unconditionally: the one known gap.
-    assert len(tools_module.names(None, all_sources=True)) == 39
+    assert len(tools_module.names(None, all_sources=True)) == 40
 
 
 def test_strong_only_install_registers_no_openwearables_tools(tmp_path):

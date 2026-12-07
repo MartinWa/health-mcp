@@ -41,6 +41,9 @@ bearer token reaches one account's data and no other
 - `get_memory` looks up what was concluded before: pinned rows first, then open
   follow-ups by due date, filtered by subject, text, kind or pinned
   ([authored context](docs/usage.md#authored-context))
+- `get_vocabulary` answers the value sets health-info publishes — event kinds, injury
+  statuses and the rest, keyed by registry tuple — so a write checks a value instead
+  of guessing at one ([authored context](docs/usage.md#authored-context))
 - `health_info_create` is the one write tool, aimed at health-info and only
   registered when a collection is allowed; a row carrying `corrects_id` is the
   one way existing data is superseded, and everything is otherwise append-only

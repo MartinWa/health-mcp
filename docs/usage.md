@@ -289,6 +289,14 @@ or `pinned`. It keeps at most 25 rows; `truncated` means this read kept fewer ro
 than it matched and `fetch_truncated` means upstream had more pages, and the two are
 kept apart because one is a filter and the other is a page ceiling.
 
+`get_vocabulary` answers the closed sets health-info publishes: `enums` keyed by
+registry tuple (`EVENT_KIND`, `INJURY_STATUS`, …), the `units` a metric is stored in,
+and the check-in `anchors`. The tuple is not named after the field that accepts one,
+so an event's `kind` is checked against `EVENT_KIND`; read the set rather than guess a
+value and pay for a `422`. It is forwarded as that service publishes it, so the
+`contract_version` and `registry_version` it stamps on the document arrive with it and a
+value refused elsewhere can be checked against the version in hand.
+
 ## Medicine and the doses that are owed
 
 `get_medicine_logs` answers what was logged, per substance, and `get_medicine_impact`

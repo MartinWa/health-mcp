@@ -1616,12 +1616,14 @@ def health_info_create_tool(sources: Mapping[str, Source], settings: Settings) -
         """Write one row into health-info and answer what it stored.
 
         `fields` is that collection's row as health-info documents it. An unknown field or
-        a mismatched unit comes back as a 422 naming the field, which is worth acting on.
-        A `measurements` row is `metric` + `value` in the metric's own unit, or a
-        blood-pressure panel: `metric: "blood_pressure"` with `components: {systolic,
-        diastolic}`, optional `pulse`, and no `value`. A metric code health-info does not
-        list, or one whose use carries neither `log` nor `panel` for the shape you send, is
-        refused here before anything is sent.
+        a mismatched unit comes back as a 422 naming the field, which is worth acting on. A
+        value from a closed set — an event kind, an injury status — is whatever
+        `get_vocabulary` lists for that registry tuple; read it rather than guess, and note
+        that the tuple is not named after the field. A `measurements` row is `metric` +
+        `value` in the metric's own unit, or a blood-pressure panel: `metric:
+        "blood_pressure"` with `components: {systolic, diastolic}`, optional `pulse`, and no
+        `value`. A metric code health-info does not list, or one whose use carries neither
+        `log` nor `panel` for the shape you send, is refused here before anything is sent.
 
         What belongs here: memory holds the agent's own conclusions, symptoms and check-ins
         hold events, measurements hold numbers. A note is the person's own text, written only

@@ -7,7 +7,7 @@ import asyncio
 import httpx
 import pandas as pd
 import pytest
-from helpers import make_settings, paged, records_source
+from helpers import make_settings, paged, records_envelope, records_source
 
 from health_mcp.sibling import MAX_PAGE_SIZE, SiblingValidationError
 from health_mcp.sources import records as records_module
@@ -1074,3 +1074,56 @@ def test_a_dose_naming_only_its_taken_time_still_closes_the_slot(tmp_path):
     out = run(source.get_medicine_logs("2026-11-01", "2026-11-02"))
 
     assert [row["status"] for row in out["slots"]] == ["taken"]
+
+
+# -- the vocabulary a write has to satisfy --------------------------------------------
+
+
+def test_vocabulary_is_forwarded_whole_with_the_version_it_was_published_at(tmp_path):
+    enums = {"EVENT_KIND": ["visit", "procedure"], "INJURY_STATUS": ["active", "resolved"]}
+    source = records_source(
+        tmp_path,
+        {"vocabulary": {"registry_version": 4, "enums": enums, "units": {"body_weight": "kg"}}},
+    )
+
+    out = run(source.get_vocabulary())
+
+    assert out["enums"] == enums
+    assert out["registry_version"] == 4
+    assert out["units"] == {"body_weight": "kg"}
+    assert out["source"] == "records"
+
+
+def test_a_repeated_vocabulary_read_asks_upstream_once(tmp_path):
+    asked: list[str] = []
+
+    def vocabulary(request):
+        asked.append(str(request.url))
+        return {"enums": {"EVENT_KIND": ["visit"]}}
+
+    source = records_source(tmp_path, {"vocabulary": vocabulary})
+
+    first = run(source.get_vocabulary())
+    second = run(source.get_vocabulary())
+
+    assert first == second
+    assert len(asked) == 1
+
+
+def test_vocabulary_names_a_service_that_does_not_serve_it(tmp_path):
+    """An older health-info answers 404; the tool says which route is missing."""
+    asked: list[str] = []
+
+    def missing(request):
+        asked.append(request.url.path)
+        return httpx.Response(
+            404, json=records_envelope(error={"code": "not_found", "message": "no route"})
+        )
+
+    source = records_source(tmp_path, {"vocabulary": missing})
+
+    out = run(source.get_vocabulary())
+
+    assert asked == ["/api/v1/vocabulary"]
+    assert "/api/v1/vocabulary" in out["error"]
+    assert out["source"] == "records"

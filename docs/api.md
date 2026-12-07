@@ -104,6 +104,7 @@ health-info tools (`records` source):
 | Tool | Set | Purpose |
 | --- | --- | --- |
 | `get_health_timeline`, `get_memory` | both | The event timeline, and the memory lookup (pinned first, `subject`/`contains`/`kind`/`pinned` filters, cap 25) |
+| `get_vocabulary` | both | The closed value sets health-info publishes: `enums` keyed by registry tuple, `units`, check-in `anchors` |
 | `get_medicine_logs` | health-coach | Dose logs per substance, and one row per expected dose with its status |
 | `get_labs` | health-coach | Lab panels as recorded, never interpreted |
 | `get_measurement_trend` | both | One metric's per-day series over the merged resolver, for a metric with no tool of its own (`waist_cm`) |
@@ -276,6 +277,9 @@ into one health-info collection; it never updates and never deletes.
   `memory`); a refusal names the settings page. An unknown name is refused with the
   allowed list.
 - `pinned` in a `memory` row is refused: pinning is the owner's own gesture.
+- A value from a closed set is whatever `get_vocabulary` lists for that registry tuple,
+  and the tuple is not named after the field that uses it: an event's `kind` is
+  `EVENT_KIND`. Read the set first; a guessed value costs a `422`.
 - A `measurements` row is validated locally against health-info's metric registry
   before anything is sent: an unknown code, or a shape (`log` vs `panel`) the
   registry does not allow for that code, is refused here, naming the field. An
