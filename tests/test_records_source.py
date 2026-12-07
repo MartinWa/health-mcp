@@ -320,6 +320,7 @@ def test_medicine_logs_resolve_each_dose_through_its_medication_row(tmp_path):
         "symptoms": False,
         "medications": False,
         "expected_doses": False,
+        "slots": False,
     }
 
 
@@ -911,27 +912,36 @@ def test_waist_is_a_series_this_source_declares(tmp_path):
 # -- the reading context health-info stores -------------------------------------------
 
 
-def test_blood_pressure_panels_keep_the_context_they_arrived_with(tmp_path):
+def _bp_row(**fields) -> dict:
+    return {
+        "metric": "blood_pressure",
+        "at": "2026-11-01T08:00:00Z",
+        "components": [
+            {"metric": "systolic_bp", "value": 122},
+            {"metric": "diastolic_bp", "value": 78},
+        ],
+        **fields,
+    }
+
+
+def test_blood_pressure_panels_gather_the_flat_context_the_read_endpoint_returns(tmp_path):
+    """/measurements renders posture, side and fasted flat on the row, not nested."""
     source = records_source(
         tmp_path,
-        {
-            "measurements": [
-                {
-                    "metric": "blood_pressure",
-                    "at": "2026-11-01T08:00:00Z",
-                    "context": {"posture": "sitting", "side": "left", "fasted": True},
-                    "components": [
-                        {"metric": "systolic_bp", "value": 122},
-                        {"metric": "diastolic_bp", "value": 78},
-                    ],
-                }
-            ]
-        },
+        {"measurements": [_bp_row(posture="sitting", side="left", fasted=True)]},
     )
 
     panels, _truncated, _note = run(source.blood_pressure_panels("2026-11-01", "2026-11-02"))
 
     assert panels[0]["context"] == {"posture": "sitting", "side": "left", "fasted": True}
+
+
+def test_a_reading_with_no_flat_context_reports_none(tmp_path):
+    source = records_source(tmp_path, {"measurements": [_bp_row()]})
+
+    panels, _truncated, _note = run(source.blood_pressure_panels("2026-11-01", "2026-11-02"))
+
+    assert panels[0]["context"] is None
 
 
 # -- the cache these reads now share --------------------------------------------------
@@ -983,3 +993,84 @@ def test_a_repeated_timeline_read_asks_upstream_once(tmp_path):
 
     assert first == second
     assert len(asked) == 7
+
+
+def test_a_slot_closes_on_a_dose_that_names_the_same_instant_differently(tmp_path):
+    """The two endpoints render one instant as `+01:00` and as `Z`; text equality joins nothing."""
+    source = records_source(
+        tmp_path,
+        medicine_routes(
+            slots=[slot("2026-11-02T08:00:00+01:00")],
+            doses=[
+                {
+                    "medication_id": 7,
+                    "status": "taken",
+                    "at": "2026-11-02T07:00:00Z",
+                    "scheduled_for": "2026-11-02T07:00:00Z",
+                }
+            ],
+        ),
+    )
+
+    out = run(source.get_medicine_logs("2026-11-01", "2026-11-02"))
+
+    assert [row["status"] for row in out["slots"]] == ["taken"]
+
+
+def test_a_dose_logged_after_the_question_closes_its_slot_on_the_next_call(tmp_path):
+    """Only this server's own writes drop the cache, so the dose list is read fresh here."""
+    seen = {"calls": 0}
+
+    def doses(request):
+        seen["calls"] += 1
+        if seen["calls"] == 1:
+            return []
+        return [
+            {
+                "medication_id": 7,
+                "status": "taken",
+                "scheduled_for": "2026-11-02T08:00:00+01:00",
+            }
+        ]
+
+    source = records_source(
+        tmp_path,
+        medicine_routes(slots=[slot("2026-11-02T08:00:00+01:00")], doses=doses),
+    )
+
+    first = run(source.get_medicine_logs("2026-11-01", "2026-11-02"))
+    second = run(source.get_medicine_logs("2026-11-01", "2026-11-02"))
+
+    assert [row["status"] for row in first["slots"]] == ["unlogged"]
+    assert [row["status"] for row in second["slots"]] == ["taken"]
+    assert seen["calls"] == 2
+
+
+def test_a_long_window_keeps_the_newest_slots_and_says_it_cut_the_rest(tmp_path):
+    """A year of a twice-daily schedule is thousands of rows in one tool answer."""
+    slots = [slot(f"2026-11-{day:02d}T08:00:00+01:00") for day in range(1, 32)]
+    slots += [slot(f"2026-12-{day:02d}T08:00:00+01:00") for day in range(1, 30)]
+    source = records_source(tmp_path, medicine_routes(slots=slots, doses=[]))
+
+    out = run(source.get_medicine_logs("2026-11-01", "2026-12-30"))
+
+    cap = source.settings.default_page_limit
+    assert out["slots_total"] == len(slots) == 60
+    assert len(out["slots"]) == cap
+    assert out["slots"][-1]["scheduled_for"] == "2026-12-29T08:00:00+01:00"
+    assert out["truncated"]["slots"] is True
+
+
+def test_a_dose_naming_only_its_taken_time_still_closes_the_slot(tmp_path):
+    """A dose row puts the moment it answers in `at` when it was not authored from the grid."""
+    source = records_source(
+        tmp_path,
+        medicine_routes(
+            slots=[slot("2026-11-02T08:00:00+01:00")],
+            doses=[{"medication_id": 7, "status": "taken", "at": "2026-11-02T07:00:00Z"}],
+        ),
+    )
+
+    out = run(source.get_medicine_logs("2026-11-01", "2026-11-02"))
+
+    assert [row["status"] for row in out["slots"]] == ["taken"]

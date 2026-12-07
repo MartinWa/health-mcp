@@ -158,7 +158,8 @@ Two resolver tools read the whole vocabulary rather than one metric: `get_weight
 is the weight series, and `get_measurement_trend(metric, ...)` answers any per-day
 metric the built sources declare — `waist_cm` is the one with no tool of its own. Both
 carry the same provenance, and an unknown metric comes back with the codes this
-installation can serve rather than an empty window.
+installation can serve rather than an empty window — as does a panel metric such as
+`blood_pressure`, which has its own tool because its rows carry no single value.
 
 ### Writes
 
@@ -296,9 +297,12 @@ owe today": its `slots` list is health-info's own schedule joined with the doses
 holds, one row per expected dose with a status of `taken`, `skipped`, `unlogged` (the
 time passed and nothing answered it) or `due` (the time has not arrived). A dose owed
 at 20:00 is not a missed dose at 09:00, and `unlogged_today` is the count of the first
-for a client that reads only scalars. A dose logged after the question stops appearing
-as `unlogged` once its list is read again: the read is cached for the same five minutes
-as everything else, so that is `refresh_cache` away rather than immediate.
+for a client that reads only scalars. The dose list and the schedule are read uncached
+on every call, so a dose logged at 20:01 is `taken` at 20:03 — the one pair of reads in
+this server that never come from the five-minute cache, because a dose is authored in
+health-info's own UI and only this server's writes drop it. A slot matches its dose on
+the instant, not on the stamp's text: the two endpoints render one moment as `+01:00`
+and as `Z`.
 
 `get_blood_pressure` reports the context a reading was taken in — `posture`, `side`,
 `fasted` where health-info stores them — in its `context` block: the postures the

@@ -554,17 +554,19 @@ async def merged_measurement_trend(
 ) -> dict[str, Any]:
     """One metric's daily series from the resolver, whatever source holds it.
 
-    The metric is validated against the codes the built sources actually declare, so an
-    unknown one answers with that set rather than an empty window. The block keeps the body
-    panel's shape, which is what makes a switched-off category drop it whole.
+    The allowed set is the per-day metrics the built sources declare that this tool can
+    actually answer — those with a unit — so a metric whose reading is a panel is refused
+    by name instead of answered with an empty window. The block keeps the body panel's
+    shape, which is what makes a switched-off category drop it whole.
     """
     try:
         validate_range(start_date, end_date)
     except ValueError as exc:
         return {"error": str(exc)}
-    allowed = sorted(
-        {name for source in sources.values() for name in getattr(source, "SERIES", frozenset())}
-    )
+    declared = {
+        name for source in sources.values() for name in getattr(source, "SERIES", frozenset())
+    }
+    allowed = sorted(set(SERIES_UNITS) & declared)
     code = priority.normalise(metric)
     if code is None or code not in allowed:
         return {

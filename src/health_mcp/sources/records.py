@@ -54,6 +54,9 @@ SERIES: frozenset[str] = frozenset({"blood_pressure", "body_fat_pct", "body_weig
 # Not `MAX_TOOL_ROWS`: 25 rows at the 280-character statement ceiling is already ~13 KB.
 MEMORY_LIMIT = A.MEMORY_ROWS
 
+# What health-info records about how a reading was taken; `METRIC_CONTEXT_VALUES` upstream.
+CONTEXT_FIELDS: tuple[str, ...] = ("posture", "side", "fasted")
+
 
 def configured(settings: Settings) -> bool:
     return bool(settings.source_enabled(NAME)) and bool(
@@ -170,7 +173,13 @@ class RecordsSource:
         return payload
 
     async def _collect(
-        self, path: str, start: str, end: str, *, deadline: float | None = None
+        self,
+        path: str,
+        start: str,
+        end: str,
+        *,
+        deadline: float | None = None,
+        refresh: bool = False,
     ) -> tuple[list[dict[str, Any]], bool]:
         """Every row in a window, through the same five-minute cache as the rest.
 
@@ -178,7 +187,11 @@ class RecordsSource:
         stays empty until someone writes.
         """
         return await self._collection(
-            path, {"start": start, "end": end}, deadline=deadline, cache_empty=True
+            path,
+            {"start": start, "end": end},
+            deadline=deadline,
+            cache_empty=True,
+            refresh=refresh,
         )
 
     async def _collection(
@@ -188,6 +201,7 @@ class RecordsSource:
         *,
         deadline: float | None = None,
         cache_empty: bool = True,
+        refresh: bool = False,
     ) -> tuple[list[dict[str, Any]], bool]:
         """A collection read through the same five-minute cache every other read uses.
 
@@ -198,10 +212,12 @@ class RecordsSource:
         block holds no window, and a check-in or memory row arrives by authoring, so empty
         stays empty until someone writes. The measurement readers pass `cache_empty=False`,
         because their window is filled by a sync and an empty answer may be that sync not
-        having landed yet.
+        having landed yet. `refresh` skips the read side and still writes: only this server's
+        own writes drop the cache, so an answer about what is owed must not come from a file
+        an entry authored in health-info's UI has not reached.
         """
         key = self._key(path, params)
-        cached = self.cache.read_json(self.cache_namespace, key)
+        cached = None if refresh else self.cache.read_json(self.cache_namespace, key)
         if cached is not None and isinstance(cached.get("payload"), dict):
             stored = cached["payload"]
             items, more = stored.get("items"), stored.get("truncated")
@@ -335,11 +351,11 @@ class RecordsSource:
     async def expected_doses(self, start: str, end: str) -> tuple[list[dict[str, Any]], bool]:
         """health-info's own scheduling grid: one row per dose it expects in the window.
 
-        An empty answer is not cached: the grid is filled by an authored schedule, so empty
-        may be a schedule that has not been entered yet.
+        Read fresh and never cached empty: the grid is authored in health-info's own UI, so
+        both a stale file and an empty one would report a dose that is not owed.
         """
         return await self._collection(
-            "expected-doses", {"start": start, "end": end}, cache_empty=False
+            "expected-doses", {"start": start, "end": end}, cache_empty=False, refresh=True
         )
 
     async def symptoms(self, start: str, end: str) -> tuple[list[dict[str, Any]], bool]:
@@ -467,12 +483,18 @@ class RecordsSource:
         health-info stores a reading as a `blood_pressure` row whose `value` is null and
         whose systolic, diastolic and pulse children are its components, which is the shape
         `analysis.blood_pressure` already reads. The third value is the window clamp, which
-        this service never applies.
+        this service never applies. The context a reading was taken in is gathered into one
+        `context` object here, because `/measurements` renders those fields flat and reading
+        only a nested object would report every reading as carrying none.
         """
         rows, truncated = await self._collection(
             "measurements", {"start": start, "end": end}, cache_empty=False
         )
-        panels = [row for row in rows if row.get("metric") == "blood_pressure"]
+        panels = [
+            {**row, "context": _measurement_context(row)}
+            for row in rows
+            if row.get("metric") == "blood_pressure"
+        ]
         return panels, truncated, None
 
     async def dose_rows(self, start: str, end: str) -> tuple[list[dict[str, Any]], bool]:
@@ -514,15 +536,18 @@ class RecordsSource:
         `slots` is health-info's own scheduling grid joined with the doses it holds, so the
         answer names the dose that is missing rather than only counting it: `unlogged` is a
         dose that was expected and never answered, `due` one whose time has not arrived.
-        A schedule read that fails leaves every old key in place and says so in
-        `slots_unavailable`.
+        The dose list and the grid are read fresh, because a dose is logged in health-info's
+        own UI and only this server's writes drop the cache. `slots` keeps the newest
+        `default_page_limit` of them and `truncated.slots` says it did — a long window holds
+        thousands — while `unlogged_today` counts the whole window. A schedule read that
+        fails leaves every old key in place and says so in `slots_unavailable`.
         """
         try:
             validate_range(start_date, end_date)
         except ValueError as exc:
             return {"error": str(exc)}
         try:
-            doses, dose_more = await self.doses(start_date, end_date)
+            doses, dose_more = await self._collect("doses", start_date, end_date, refresh=True)
             symptoms, symptom_more = await self.symptoms(start_date, end_date)
             names: dict[int, str] = {}
             names_more = False
@@ -541,6 +566,8 @@ class RecordsSource:
         except Exception as exc:
             slot_error = str(exc)
         slot_rows, unlogged_today = _slot_answers(slots, doses, self.tz)
+        cap = page_count(None, self.settings.default_page_limit)
+        slots_total = len(slot_rows)
         by_substance: dict[str, dict[str, Any]] = {}
         for dose in _named(doses, names):
             name = str(dose.get("substance") or "unknown")
@@ -558,7 +585,8 @@ class RecordsSource:
                 key: adherence.get(key)
                 for key in ("expected", "taken", "skipped", "unlogged", "coverage")
             },
-            "slots": slot_rows,
+            "slots": slot_rows[-cap:],
+            "slots_total": slots_total,
             "unlogged_today": unlogged_today,
             "symptoms": [
                 {
@@ -576,6 +604,7 @@ class RecordsSource:
                 "symptoms": symptom_more,
                 "medications": names_more,
                 "expected_doses": slot_more,
+                "slots": slots_total > cap,
             },
         }
         if slot_error is not None:
@@ -796,46 +825,86 @@ def _slug(value: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", value.strip().casefold()).strip("-")
 
 
+def _measurement_context(row: dict[str, Any]) -> dict[str, Any] | None:
+    """The context a reading was taken in, or None when the row states none.
+
+    `/measurements` returns `posture`, `side` and `fasted` flat on the row; the nested
+    `context` object belongs to the write schema. A row that already carries one is left
+    alone, so a payload that nests them is not read as contextless either.
+    """
+    stored = row.get("context")
+    if isinstance(stored, dict) and stored:
+        return stored
+    kept = {name: row.get(name) for name in CONTEXT_FIELDS if row.get(name) is not None}
+    return kept or None
+
+
+def _instant(value: Any) -> Any:
+    """The moment a stamp names, or NaT.
+
+    The two endpoints render the same instant differently — `/expected-doses` writes the
+    installation offset, `/doses` writes `Z` — so comparing the stamps as text joins
+    nothing, and every taken dose would read as owed.
+    """
+    return pd.to_datetime(str(value or ""), format="ISO8601", utc=True, errors="coerce")
+
+
+def _dose_key(row: dict[str, Any]) -> tuple[str, str]:
+    """A medication and the instant it was expected at, canonicalised to UTC text.
+
+    `at` is the fallback because a dose row names the moment it answers in either field
+    depending on how it was authored.
+    """
+    instant = _instant(row.get("scheduled_for") or row.get("at"))
+    stamp = "" if pd.isna(instant) else str(instant.tz_convert("UTC").isoformat())
+    return str(row.get("medication_id")), stamp
+
+
 def _slot_answers(
     slots: Sequence[dict[str, Any]], doses: Sequence[dict[str, Any]], tz: str
 ) -> tuple[list[dict[str, Any]], int]:
-    """One row per expected dose, and how many of today's were never answered.
+    """One row per expected dose, oldest first, and how many of today's were never answered.
 
-    A slot is answered by a taken or skipped dose carrying the same `medication_id` and the
-    same `scheduled_for`; the first such dose read wins, so a duplicated answer is not
-    counted twice. A slot whose instant has not arrived is `due`, which is not the same
-    answer as `unlogged` and is the difference this join exists for.
+    A slot is answered by a taken or skipped dose carrying the same `medication_id` at the
+    same instant; the first such dose read wins, so a duplicated answer is not counted twice.
+    A slot whose instant has not arrived is `due`, which is not the same answer as
+    `unlogged` and is the difference this join exists for. A stamp that cannot be parsed
+    names no slot, so it closes none.
     """
-    answered: dict[tuple[Any, str], str] = {}
+    answered: dict[tuple[str, str], str] = {}
     for dose in doses:
         status = str(dose.get("status") or "")
-        if status in {"taken", "skipped"}:
-            answered.setdefault(
-                (dose.get("medication_id"), str(dose.get("scheduled_for") or "")), status
-            )
+        key = _dose_key(dose)
+        if status in {"taken", "skipped"} and key[1]:
+            answered.setdefault(key, status)
     now = pd.Timestamp.now(tz="UTC")
     today = today_local(tz)
     days = local_days([{"at": str(slot.get("scheduled_for") or "")} for slot in slots], tz)
-    rows: list[dict[str, Any]] = []
+    stamped: list[tuple[str, dict[str, Any]]] = []
     unlogged_today = 0
     for slot, day in zip(slots, days, strict=True):
         scheduled = str(slot.get("scheduled_for") or "")
-        status = answered.get((slot.get("medication_id"), scheduled))
+        instant = _instant(scheduled)
+        status = answered.get(_dose_key(slot))
         if status is None:
-            instant = pd.to_datetime(scheduled, format="ISO8601", utc=True, errors="coerce")
             status = "due" if pd.notna(instant) and instant > now else "unlogged"
-        rows.append(
-            {
-                "scheduled_for": scheduled,
-                "substance": slot.get("substance"),
-                "strength": slot.get("strength"),
-                "unit": slot.get("unit"),
-                "status": status,
-            }
+        stamped.append(
+            (
+                "" if pd.isna(instant) else str(instant),
+                {
+                    "scheduled_for": scheduled,
+                    "substance": slot.get("substance"),
+                    "strength": slot.get("strength"),
+                    "unit": slot.get("unit"),
+                    "status": status,
+                },
+            )
         )
         if status == "unlogged" and day == today:
             unlogged_today += 1
-    return rows, unlogged_today
+    # Oldest first, so the caller can keep the newest ones and know which they kept.
+    stamped.sort(key=lambda item: item[0])
+    return [row for _instant_text, row in stamped], unlogged_today
 
 
 def _memory_matches(

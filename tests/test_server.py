@@ -1173,7 +1173,35 @@ def test_an_unknown_trend_metric_answers_with_what_this_install_serves(tmp_path)
     )
 
     assert "bmi" in out["error"]
-    assert out["allowed"] == ["blood_pressure", "body_fat_pct", "body_weight", "waist_cm"]
+    assert out["allowed"] == ["body_fat_pct", "body_weight", "waist_cm"]
+
+
+def test_the_generic_trend_refuses_a_panel_metric_instead_of_answering_empty(tmp_path):
+    """A blood-pressure row has no `value`, so this tool would report a year of data missing."""
+    settings = make_settings(tmp_path)
+    source = _waist_source(
+        tmp_path,
+        [
+            {
+                "metric": "blood_pressure",
+                "at": "2026-01-05T08:00:00Z",
+                "components": [
+                    {"metric": "systolic_bp", "value": 122},
+                    {"metric": "diastolic_bp", "value": 78},
+                ],
+            }
+        ],
+    )
+
+    out = run(
+        merged_measurement_trend(
+            {"records": source}, settings, "blood_pressure", "2026-01-01", "2026-01-10"
+        )
+    )
+
+    assert "blood_pressure" in out["error"]
+    assert "blood_pressure" not in out["allowed"]
+    assert "metrics" not in out
 
 
 def test_the_generic_trend_registers_only_where_a_source_declares_waist(tmp_path):
@@ -1189,25 +1217,36 @@ def test_the_merged_answer_keeps_the_context_the_panels_carried(tmp_path):
     """The panels are reshaped on the way in; dropping `context` there reads as comparable."""
     settings = make_settings(tmp_path)
     settings._document.priority["blood_pressure"] = ["records"]
-    panels = [
+    # The read endpoint renders the context flat, which is the shape that has to survive.
+    source = records_source(
+        tmp_path,
         {
-            "at": "2026-01-01T08:00:00Z",
-            "context": {"posture": "sitting"},
-            "components": [
-                {"metric": "systolic_bp", "value": 122},
-                {"metric": "diastolic_bp", "value": 78},
-            ],
+            "measurements": [
+                {
+                    "metric": "blood_pressure",
+                    "at": "2026-01-01T08:00:00Z",
+                    "posture": "sitting",
+                    "side": "left",
+                    "fasted": True,
+                    "components": [
+                        {"metric": "systolic_bp", "value": 122},
+                        {"metric": "diastolic_bp", "value": 78},
+                    ],
+                },
+                {
+                    "metric": "blood_pressure",
+                    "at": "2026-01-01T18:00:00Z",
+                    "posture": "standing",
+                    "components": [
+                        {"metric": "systolic_bp", "value": 130},
+                        {"metric": "diastolic_bp", "value": 80},
+                    ],
+                },
+            ]
         },
-        {
-            "at": "2026-01-01T18:00:00Z",
-            "context": {"posture": "standing"},
-            "components": [
-                {"metric": "systolic_bp", "value": 130},
-                {"metric": "diastolic_bp", "value": 80},
-            ],
-        },
-    ]
-    sources = _pressure_sources(records=panels, omron=[])
+        settings=settings,
+    )
+    sources = {"records": source}
 
     out = run(merged_blood_pressure(sources, settings, "2026-01-01", "2026-01-01"))
 

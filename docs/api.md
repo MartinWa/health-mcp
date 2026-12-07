@@ -123,8 +123,10 @@ any enabled source supplies the metric (weight: Open Wearables, health-info,
 omron-data; blood pressure: health-info, omron-data; waist: health-info);
 `get_body_composition` registers only with omron-data, whose body panel it reads.
 `get_measurement_trend` is the general form of the other two for a metric that has no
-tool of its own. It validates `metric` against the codes the built sources actually
-declare and answers an unknown one with `allowed`: that set, never a bare failure.
+tool of its own. It validates `metric` against the per-day metrics the built sources
+declare — `allowed` names them — and refuses anything else rather than answering an
+empty window: an unknown code, and a panel metric such as `blood_pressure`, whose rows
+carry no `value` and whose own tool is the one to ask.
 
 ## Answer conventions
 
@@ -186,7 +188,8 @@ source that broke, and an empty `sources_used` with neither is a real gap.
 range is refused with `{"error": ...}` rather than clamped.
 
 **A blood-pressure answer reports the reading context it was given.** health-info
-stores `posture`, `side` and `fasted` with a reading. `get_blood_pressure` never
+stores `posture`, `side` and `fasted` with a reading, flat on the `/measurements` row;
+the source gathers them into one `context` object before the reading is shaped. `get_blood_pressure` never
 filters or averages by posture — the reader decides what is comparable — but it says
 what the window holds: `context.postures` counts each posture value, `without_context`
 counts the readings that carried none, and `context.mixed_posture_days` names the days
@@ -209,13 +212,24 @@ status of:
 - `due` — the slot's time has not arrived. Not the same answer as `unlogged`, and the
   distinction is the point: a dose due at 20:00 is not a missed dose at 09:00.
 
+A slot and the dose that answers it are matched on the instant they name, not on the
+text of the stamp: `/expected-doses` writes the installation offset and `/doses` writes
+`Z`, so the same dose is `2026-11-02T08:00:00+01:00` on one side and
+`2026-11-02T07:00:00Z` on the other.
+
 `unlogged_today` is the count of `unlogged` slots on the installation's current day,
 for a client that only reads scalars. A health-info that does not serve the route
 answers `slots: []` with `slots_unavailable` naming the error, and every other key of
 the answer is unchanged. `truncated.expected_doses` means the grid read hit the page
-ceiling, so `unlogged` is a lower bound. The dose list is cached for the same five
-minutes as every other read: a dose the owner logs in health-info's own UI closes its
-slot on the next read after that window, or at once after `refresh_cache`.
+ceiling, so `unlogged` is a lower bound.
+
+The dose list and the grid are read uncached on every call, because a dose is logged in
+health-info's own UI and only this server's own writes drop the cache: a dose logged at
+20:01 is `taken` at 20:03. The other blocks of the answer come from the five-minute
+cache as usual. `slots` keeps the newest `default_page_limit` (50) of the window's
+slots — a two-year window holds thousands — while `slots_total` and `truncated.slots`
+say how many there were and that this read kept the tail. `unlogged_today` counts the
+whole window, not the rows shown.
 
 ## The profile contract
 
