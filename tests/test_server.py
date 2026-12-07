@@ -34,6 +34,7 @@ from health_mcp.server import (
     create_server,
     merged_blood_pressure,
     merged_body_composition,
+    merged_measurement_trend,
     merged_panel_metric,
     merged_weight,
     merged_weight_trend,
@@ -59,8 +60,8 @@ def test_both_sources_registers_exactly_the_documented_surface(tmp_path):
     assert registered(mcp) == tools_module.names(settings)
 
 
-def test_a_read_only_install_with_every_source_registers_thirty_seven_tools(tmp_path):
-    """Four source modules expose 24 tools, `get_memory` makes 25, and 12 composites register."""
+def test_a_read_only_install_with_every_source_registers_thirty_eight_tools(tmp_path):
+    """Four source modules expose 24 tools, `get_memory` makes 25, and 13 composites register."""
     from helpers import all_settings
 
     settings = all_settings(
@@ -69,11 +70,11 @@ def test_a_read_only_install_with_every_source_registers_thirty_seven_tools(tmp_
 
     names = registered(create_server(settings))
 
-    assert len(names) == 37
+    assert len(names) == 38
     assert "get_memory" in names
     assert "health_info_create" not in names
     # The generator still counts the write tool unconditionally: the one known gap.
-    assert len(tools_module.names(None, all_sources=True)) == 38
+    assert len(tools_module.names(None, all_sources=True)) == 39
 
 
 def test_strong_only_install_registers_no_openwearables_tools(tmp_path):
@@ -1123,3 +1124,95 @@ def test_a_failure_outside_the_order_does_not_claim_no_weight_source_answered(tm
     assert out["error"] == "No data for this period"
     assert "records" not in out["error"]
     assert out["failed_sources"] == {"records": "connection refused"}
+
+
+# -- the generic per-day trend ---------------------------------------------------------
+
+
+def _waist_source(tmp_path, rows: list[dict]) -> object:
+    return records_source(tmp_path, {"measurements": rows})
+
+
+def test_the_generic_trend_reads_one_value_per_local_day_and_names_the_order(tmp_path):
+    settings = make_settings(tmp_path)
+    source = _waist_source(
+        tmp_path,
+        [
+            {"metric": "waist_cm", "value": 81.0, "at": "2026-01-05T08:00:00Z"},
+            {"metric": "waist_cm", "value": 80.5, "at": "2026-01-06T08:00:00Z"},
+            {"metric": "body_weight", "value": 78.0, "at": "2026-01-06T08:00:00Z"},
+        ],
+    )
+
+    out = run(
+        merged_measurement_trend(
+            {"records": source},
+            settings,
+            "waist_cm",
+            "2026-01-01",
+            "2026-01-10",
+            include_series=True,
+        )
+    )
+
+    block = out["metrics"]["waist_cm"]
+    assert block["series"]["dates"] == ["2026-01-05", "2026-01-06"]
+    assert block["series"]["values"] == [81.0, 80.5]
+    assert block["unit"] == "cm"
+    assert out["metric"] == "waist_cm"
+    assert out["order"] == ["records"]
+    assert out["rows_by_source"] == {"records": 2}
+
+
+def test_an_unknown_trend_metric_answers_with_what_this_install_serves(tmp_path):
+    settings = make_settings(tmp_path)
+    source = _waist_source(tmp_path, [])
+
+    out = run(
+        merged_measurement_trend({"records": source}, settings, "bmi", "2026-01-01", "2026-01-02")
+    )
+
+    assert "bmi" in out["error"]
+    assert out["allowed"] == ["blood_pressure", "body_fat_pct", "body_weight", "waist_cm"]
+
+
+def test_the_generic_trend_registers_only_where_a_source_declares_waist(tmp_path):
+    records = records_source(tmp_path, {})
+    wired = registered(create_server(records_settings(tmp_path), sources={"records": records}))
+    assert "get_measurement_trend" in wired
+
+    # Open Wearables declares body_weight only, so there is no waist series to resolve.
+    assert "get_measurement_trend" not in registered(create_server(ow_settings(tmp_path)))
+
+
+def test_the_merged_answer_keeps_the_context_the_panels_carried(tmp_path):
+    """The panels are reshaped on the way in; dropping `context` there reads as comparable."""
+    settings = make_settings(tmp_path)
+    settings._document.priority["blood_pressure"] = ["records"]
+    panels = [
+        {
+            "at": "2026-01-01T08:00:00Z",
+            "context": {"posture": "sitting"},
+            "components": [
+                {"metric": "systolic_bp", "value": 122},
+                {"metric": "diastolic_bp", "value": 78},
+            ],
+        },
+        {
+            "at": "2026-01-01T18:00:00Z",
+            "context": {"posture": "standing"},
+            "components": [
+                {"metric": "systolic_bp", "value": 130},
+                {"metric": "diastolic_bp", "value": 80},
+            ],
+        },
+    ]
+    sources = _pressure_sources(records=panels, omron=[])
+
+    out = run(merged_blood_pressure(sources, settings, "2026-01-01", "2026-01-01"))
+
+    assert out["context"] == {
+        "postures": {"sitting": 1, "standing": 1},
+        "without_context": 0,
+        "mixed_posture_days": ["2026-01-01"],
+    }

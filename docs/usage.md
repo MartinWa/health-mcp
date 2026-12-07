@@ -135,7 +135,8 @@ back*. Allow a write only to a block the agent can also read.
 Three categories can be filled by more than one source: `body_weight` (omron,
 openwearables, records), `body_fat_pct` (omron, records) and `blood_pressure`
 (omron, records). The Priority section holds one rank per source for each of them,
-best first.
+best first, and a one-owner metric with a configured order — `waist_cm`, which only
+health-info stores — is listed with its single rank.
 
 The resolver is per local day, never an average: the first source in the order that
 has a value for that day wins the whole day. Two devices' readings on one day never
@@ -152,6 +153,12 @@ A source the order names but that cannot supply the metric is reported in
 `unavailable_sources` or `failed_sources` rather than read as a gap, so a mis-set
 setting never looks like missing data. A switched-off source drops out of the ranks
 the page offers; a rank left empty or a source ranked twice is refused at save.
+
+Two resolver tools read the whole vocabulary rather than one metric: `get_weight_trend`
+is the weight series, and `get_measurement_trend(metric, ...)` answers any per-day
+metric the built sources declare — `waist_cm` is the one with no tool of its own. Both
+carry the same provenance, and an unknown metric comes back with the codes this
+installation can serve rather than an empty window.
 
 ### Writes
 
@@ -280,6 +287,25 @@ open follow-ups by due date, then newest, filtered by `subject`, `contains`, `ki
 or `pinned`. It keeps at most 25 rows; `truncated` means this read kept fewer rows
 than it matched and `fetch_truncated` means upstream had more pages, and the two are
 kept apart because one is a filter and the other is a page ceiling.
+
+## Medicine and the doses that are owed
+
+`get_medicine_logs` answers what was logged, per substance, and `get_medicine_impact`
+compares dose days against the days around them. Ask the first one "what do I still
+owe today": its `slots` list is health-info's own schedule joined with the doses it
+holds, one row per expected dose with a status of `taken`, `skipped`, `unlogged` (the
+time passed and nothing answered it) or `due` (the time has not arrived). A dose owed
+at 20:00 is not a missed dose at 09:00, and `unlogged_today` is the count of the first
+for a client that reads only scalars. A dose logged after the question stops appearing
+as `unlogged` once its list is read again: the read is cached for the same five minutes
+as everything else, so that is `refresh_cache` away rather than immediate.
+
+`get_blood_pressure` reports the context a reading was taken in — `posture`, `side`,
+`fasted` where health-info stores them — in its `context` block: the postures the
+window holds, how many readings carried none, and which days hold more than one. It
+never filters or averages by posture. Data with a silent mix of seated and standing
+readings is not comparable, so the answer states the mix and leaves the judgement to
+the person reading it.
 
 ## Writing with health_info_create
 

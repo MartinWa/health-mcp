@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import asyncio
 
+import httpx
+import pandas as pd
 import pytest
 from helpers import make_settings, paged, records_source
 
 from health_mcp.sibling import MAX_PAGE_SIZE, SiblingValidationError
 from health_mcp.sources import records as records_module
+from health_mcp.utils import today_local
 
 
 def run(coro):
@@ -312,7 +315,12 @@ def test_medicine_logs_resolve_each_dose_through_its_medication_row(tmp_path):
     assert out["by_substance"]["example-med"] == {"logged": 1, "taken": 1, "skipped": 0}
     assert out["by_substance"]["example-supplement"] == {"logged": 2, "taken": 1, "skipped": 1}
     assert "unknown" not in out["by_substance"]
-    assert out["truncated"] == {"doses": False, "symptoms": False, "medications": False}
+    assert out["truncated"] == {
+        "doses": False,
+        "symptoms": False,
+        "medications": False,
+        "expected_doses": False,
+    }
 
 
 def test_dose_rows_land_on_the_local_day(tmp_path):
@@ -740,3 +748,238 @@ def test_a_read_cut_short_is_not_cached_for_the_next_caller(tmp_path):
     run(source.allergies())
 
     assert len(seen["offset"]) == 40
+
+
+# -- the scheduling grid behind the adherence counts -----------------------------------
+
+MED_SLOT = {
+    "medication_id": 7,
+    "substance": "example-med",
+    "strength": 10.0,
+    "unit": "mg",
+}
+
+
+def slot(scheduled_for: str) -> dict:
+    return {**MED_SLOT, "date": scheduled_for[:10], "scheduled_for": scheduled_for}
+
+
+def medicine_routes(slots: list[dict], doses: list[dict], **extra) -> dict:
+    return {
+        "expected-doses": slots,
+        "doses": doses,
+        "medications": MEDICATIONS,
+        "symptoms": [],
+        "adherence": {"expected": 2, "taken": 1, "skipped": 1, "unlogged": 0, "coverage": 1.0},
+        **extra,
+    }
+
+
+def test_medicine_logs_answer_each_expected_dose_with_the_dose_that_closed_it(tmp_path):
+    """The counts say two doses behind; `slots` says which two, and which are still ahead."""
+    source = records_source(
+        tmp_path,
+        medicine_routes(
+            slots=[
+                slot("2026-11-01T08:00:00+01:00"),
+                slot("2026-11-01T20:00:00+01:00"),
+                slot("2026-11-02T08:00:00+01:00"),
+                slot("2099-01-01T08:00:00+01:00"),
+            ],
+            doses=[
+                {
+                    "medication_id": 7,
+                    "status": "taken",
+                    "scheduled_for": "2026-11-01T08:00:00+01:00",
+                },
+                {
+                    "medication_id": 7,
+                    "status": "skipped",
+                    "scheduled_for": "2026-11-01T20:00:00+01:00",
+                },
+            ],
+        ),
+    )
+
+    out = run(source.get_medicine_logs("2026-11-01", "2026-11-02"))
+
+    assert [row["status"] for row in out["slots"]] == ["taken", "skipped", "unlogged", "due"]
+    assert out["slots"][0] == {
+        "scheduled_for": "2026-11-01T08:00:00+01:00",
+        "substance": "example-med",
+        "strength": 10.0,
+        "unit": "mg",
+        "status": "taken",
+    }
+    # The answer keeps every key it had before the join.
+    assert out["doses_logged"] == 2
+    assert out["by_substance"]["example-med"] == {"logged": 2, "taken": 1, "skipped": 1}
+    assert out["adherence"]["coverage"] == 1.0
+
+
+def test_a_dose_due_later_today_is_not_counted_as_unlogged(tmp_path):
+    """A dose whose time has not arrived is due, not owed: the difference is the whole join."""
+    today = today_local("Europe/Berlin")
+    # Today's local midnight is always at or before now, an hour from now always after it,
+    # which keeps this off the clock without pinning a wall time.
+    owed = f"{today}T00:00:00+01:00"
+    ahead = (pd.Timestamp.now(tz="UTC") + pd.Timedelta(hours=1)).isoformat()
+    source = records_source(
+        tmp_path,
+        medicine_routes(slots=[slot(owed), slot(ahead)], doses=[]),
+    )
+
+    out = run(source.get_medicine_logs(today, today))
+
+    assert [row["status"] for row in out["slots"]] == ["unlogged", "due"]
+    assert out["unlogged_today"] == 1
+
+
+def test_a_duplicated_dose_row_answers_its_slot_once(tmp_path):
+    """health-info can hold two answers for one slot; the first read wins and is counted once."""
+    scheduled = "2026-11-01T08:00:00+01:00"
+    source = records_source(
+        tmp_path,
+        medicine_routes(
+            slots=[slot(scheduled)],
+            doses=[
+                {"medication_id": 7, "status": "skipped", "scheduled_for": scheduled},
+                {"medication_id": 7, "status": "taken", "scheduled_for": scheduled},
+            ],
+        ),
+    )
+
+    out = run(source.get_medicine_logs("2026-11-01", "2026-11-01"))
+
+    assert [row["status"] for row in out["slots"]] == ["skipped"]
+
+
+def test_a_service_without_the_schedule_keeps_the_old_answer_and_says_why(tmp_path):
+    """A 404 on the route degrades to what this tool answered before it read the grid."""
+    source = records_source(
+        tmp_path,
+        {
+            # Named first: the fake matches a path suffix, and `doses` would claim this one.
+            "expected-doses": httpx.Response(
+                404, json={"error": {"code": "not_found", "message": "no route"}}
+            ),
+            "doses": [
+                {"medication_id": 7, "status": "taken", "at": "2026-11-01T08:00:00Z"},
+            ],
+            "medications": MEDICATIONS,
+            "symptoms": [],
+            "adherence": {"expected": 1, "taken": 1, "skipped": 0, "unlogged": 0, "coverage": 1.0},
+        },
+    )
+
+    out = run(source.get_medicine_logs("2026-11-01", "2026-11-02"))
+
+    assert out["doses_logged"] == 1
+    assert out["by_substance"]["example-med"]["taken"] == 1
+    assert out["slots"] == []
+    assert out["unlogged_today"] == 0
+    assert out["slots_unavailable"]["available"] is False
+    assert "expected-doses" in out["slots_unavailable"]["error"]
+
+
+# -- the generic per-day trend --------------------------------------------------------
+
+
+def test_metric_points_read_waist_as_one_value_per_local_day(tmp_path):
+    source = local_zone_source(
+        tmp_path,
+        {
+            "measurements": [
+                {"metric": "waist_cm", "value": 81.0, "at": "2026-11-01T08:00:00Z"},
+                {"metric": "waist_cm", "value": 80.4, "at": "2026-11-01T20:00:00Z"},
+                {"metric": "waist_cm", "value": 80.0, "at": "2026-11-02T08:00:00Z"},
+                {"metric": "body_weight", "value": 78.0, "at": "2026-11-02T08:00:00Z"},
+            ]
+        },
+    )
+
+    points, truncated = run(source.metric_points("waist_cm", "2026-11-01", "2026-11-03"))
+
+    assert points == [("2026-11-01", 80.4), ("2026-11-02", 80.0)]
+    assert truncated is False
+
+
+def test_waist_is_a_series_this_source_declares(tmp_path):
+    assert "waist_cm" in records_module.SERIES
+
+
+# -- the reading context health-info stores -------------------------------------------
+
+
+def test_blood_pressure_panels_keep_the_context_they_arrived_with(tmp_path):
+    source = records_source(
+        tmp_path,
+        {
+            "measurements": [
+                {
+                    "metric": "blood_pressure",
+                    "at": "2026-11-01T08:00:00Z",
+                    "context": {"posture": "sitting", "side": "left", "fasted": True},
+                    "components": [
+                        {"metric": "systolic_bp", "value": 122},
+                        {"metric": "diastolic_bp", "value": 78},
+                    ],
+                }
+            ]
+        },
+    )
+
+    panels, _truncated, _note = run(source.blood_pressure_panels("2026-11-01", "2026-11-02"))
+
+    assert panels[0]["context"] == {"posture": "sitting", "side": "left", "fasted": True}
+
+
+# -- the cache these reads now share --------------------------------------------------
+
+
+def test_a_repeated_labs_read_asks_upstream_once(tmp_path):
+    asked: list[str] = []
+
+    def labs(request):
+        asked.append(str(request.url))
+        return [{"panel": "lipids", "analyte": "LDL cholesterol", "value": 3.1}]
+
+    source = records_source(tmp_path, {"labs": labs})
+
+    first = run(source.get_labs())
+    second = run(source.get_labs())
+
+    assert first == second
+    assert len(asked) == 1
+
+
+def test_a_repeated_timeline_read_asks_upstream_once(tmp_path):
+    asked: list[str] = []
+
+    def counted(rows: list[dict]):
+        def handler(request):
+            asked.append(request.url.path)
+            return rows
+
+        return handler
+
+    source = records_source(
+        tmp_path,
+        {
+            "doses": counted(
+                [{"medication_id": 7, "status": "taken", "at": "2026-11-02T08:00:00Z"}]
+            ),
+            "medications": counted(MEDICATIONS),
+            "symptoms": counted([{"name": "headache", "onset_at": "2026-11-02T18:00:00Z"}]),
+            "notes": counted([{"at": "2026-11-03T09:00:00Z", "body": "slept badly"}]),
+            "events": counted([{"kind": "travel", "start": "2026-11-01", "end": "2026-11-03"}]),
+            "appointments": counted([{"at": "2026-11-04T10:00:00Z", "reason": "review"}]),
+            "vaccinations": counted([{"vaccine": "example", "at": "2026-11-05"}]),
+        },
+    )
+
+    first = run(source.get_health_timeline("2026-11-01", "2026-11-30"))
+    second = run(source.get_health_timeline("2026-11-01", "2026-11-30"))
+
+    assert first == second
+    assert len(asked) == 7

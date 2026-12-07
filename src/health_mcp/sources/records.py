@@ -16,6 +16,7 @@ import hashlib
 import json
 import re
 import time
+from collections.abc import Sequence
 from datetime import timedelta
 from typing import Any, ClassVar
 
@@ -37,15 +38,18 @@ EXPOSURE: dict[str, frozenset[str]] = {
     "get_labs": frozenset({"health-coach"}),
     "get_health_timeline": AGENTS_ALL,
     "get_memory": AGENTS_ALL,
-    # The merged blood-pressure and weight-trend tools draw on this source's
+    # The merged blood-pressure, weight-trend and generic trend tools draw on this source's
     # SERIES, so records alone registers them.
     "get_blood_pressure": AGENTS_ALL,
     "get_weight_trend": AGENTS_ALL,
+    "get_measurement_trend": AGENTS_ALL,
 }
 
 # Logged measurements, which is what the composites resolve against omron-data: a blood
 # pressure row carries its components, so this source can own a day's reading outright.
-SERIES: frozenset[str] = frozenset({"blood_pressure", "body_fat_pct", "body_weight"})
+# `waist_cm` is here because health-info is the only source that stores it, and the generic
+# trend tool is registered off this set.
+SERIES: frozenset[str] = frozenset({"blood_pressure", "body_fat_pct", "body_weight", "waist_cm"})
 
 # Not `MAX_TOOL_ROWS`: 25 rows at the 280-character statement ceiling is already ~13 KB.
 MEMORY_LIMIT = A.MEMORY_ROWS
@@ -168,9 +172,13 @@ class RecordsSource:
     async def _collect(
         self, path: str, start: str, end: str, *, deadline: float | None = None
     ) -> tuple[list[dict[str, Any]], bool]:
-        """Every row in a window, read at the upstream maximum page size."""
-        return await self._client.pages(
-            path, {"start": start, "end": end}, page_size=MAX_PAGE_SIZE, deadline=deadline
+        """Every row in a window, through the same five-minute cache as the rest.
+
+        An empty window is cached: a log collection holds what was authored, so empty
+        stays empty until someone writes.
+        """
+        return await self._collection(
+            path, {"start": start, "end": end}, deadline=deadline, cache_empty=True
         )
 
     async def _collection(
@@ -203,6 +211,8 @@ class RecordsSource:
             path, params, page_size=MAX_PAGE_SIZE, deadline=deadline
         )
         if (rows or cache_empty) and not truncated:
+            # A window file holds every metric's rows, not one metric's points; the store
+            # caps a namespace at MAX_FILES (500) and sweeps at 30-day retention.
             self.cache.write_json(
                 self.cache_namespace,
                 key,
@@ -310,7 +320,7 @@ class RecordsSource:
 
     async def medications(self) -> tuple[dict[int, str], bool]:
         """Medication id to substance: a dose row names its course by id only."""
-        rows, truncated = await self._client.pages("medications", {})
+        rows, truncated = await self._collection("medications", {})
         names: dict[int, str] = {}
         for row in rows:
             identifier = row.get("id")
@@ -321,6 +331,16 @@ class RecordsSource:
 
     async def doses(self, start: str, end: str) -> tuple[list[dict[str, Any]], bool]:
         return await self._collect("doses", start, end)
+
+    async def expected_doses(self, start: str, end: str) -> tuple[list[dict[str, Any]], bool]:
+        """health-info's own scheduling grid: one row per dose it expects in the window.
+
+        An empty answer is not cached: the grid is filled by an authored schedule, so empty
+        may be a schedule that has not been entered yet.
+        """
+        return await self._collection(
+            "expected-doses", {"start": start, "end": end}, cache_empty=False
+        )
 
     async def symptoms(self, start: str, end: str) -> tuple[list[dict[str, Any]], bool]:
         return await self._collect("symptoms", start, end)
@@ -351,7 +371,7 @@ class RecordsSource:
 
     async def vaccinations(self) -> tuple[list[dict[str, Any]], bool]:
         """Not windowed upstream: this collection takes no `start`/`end`."""
-        return await self._client.pages("vaccinations", {})
+        return await self._collection("vaccinations", {})
 
     async def metrics(self) -> dict[str, dict[str, Any]]:
         """health-info's metric registry: code to its unit and the `use` it accepts."""
@@ -489,7 +509,14 @@ class RecordsSource:
 
     # -- tools ------------------------------------------------------------
     async def get_medicine_logs(self, start_date: DateStr, end_date: DateStr) -> dict[str, Any]:
-        """Logged doses and symptoms in a window, per substance and per day."""
+        """Logged doses and symptoms in a window, per substance and per day.
+
+        `slots` is health-info's own scheduling grid joined with the doses it holds, so the
+        answer names the dose that is missing rather than only counting it: `unlogged` is a
+        dose that was expected and never answered, `due` one whose time has not arrived.
+        A schedule read that fails leaves every old key in place and says so in
+        `slots_unavailable`.
+        """
         try:
             validate_range(start_date, end_date)
         except ValueError as exc:
@@ -504,6 +531,16 @@ class RecordsSource:
             adherence = await self.adherence(start_date, end_date)
         except Exception as exc:
             return self._error(exc)
+        slots: list[dict[str, Any]] = []
+        slot_more = False
+        slot_error: str | None = None
+        try:
+            slots, slot_more = await self.expected_doses(start_date, end_date)
+        except SiblingNotFound:
+            slot_error = "health-info does not serve /api/v1/expected-doses"
+        except Exception as exc:
+            slot_error = str(exc)
+        slot_rows, unlogged_today = _slot_answers(slots, doses, self.tz)
         by_substance: dict[str, dict[str, Any]] = {}
         for dose in _named(doses, names):
             name = str(dose.get("substance") or "unknown")
@@ -512,7 +549,7 @@ class RecordsSource:
             status = str(dose.get("status") or "")
             if status in {"taken", "skipped"}:
                 entry[status] += 1
-        return {
+        answer: dict[str, Any] = {
             "period": {"start": start_date, "end": end_date},
             "source": self.NAME,
             "doses_logged": len(doses),
@@ -521,6 +558,8 @@ class RecordsSource:
                 key: adherence.get(key)
                 for key in ("expected", "taken", "skipped", "unlogged", "coverage")
             },
+            "slots": slot_rows,
+            "unlogged_today": unlogged_today,
             "symptoms": [
                 {
                     "name": row.get("name"),
@@ -536,8 +575,12 @@ class RecordsSource:
                 "doses": dose_more,
                 "symptoms": symptom_more,
                 "medications": names_more,
+                "expected_doses": slot_more,
             },
         }
+        if slot_error is not None:
+            answer["slots_unavailable"] = {"available": False, "error": slot_error}
+        return answer
 
     async def get_labs(
         self,
@@ -555,7 +598,7 @@ class RecordsSource:
         """
         cap = page_count(limit, self.settings.default_page_limit)
         try:
-            rows, more = await self._client.pages("labs", {}, page_size=MAX_PAGE_SIZE)
+            rows, more = await self._collection("labs", {})
         except Exception as exc:
             return self._error(exc)
         if analyte:
@@ -751,6 +794,48 @@ def settings_disabled(settings: Settings) -> bool:
 
 def _slug(value: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", value.strip().casefold()).strip("-")
+
+
+def _slot_answers(
+    slots: Sequence[dict[str, Any]], doses: Sequence[dict[str, Any]], tz: str
+) -> tuple[list[dict[str, Any]], int]:
+    """One row per expected dose, and how many of today's were never answered.
+
+    A slot is answered by a taken or skipped dose carrying the same `medication_id` and the
+    same `scheduled_for`; the first such dose read wins, so a duplicated answer is not
+    counted twice. A slot whose instant has not arrived is `due`, which is not the same
+    answer as `unlogged` and is the difference this join exists for.
+    """
+    answered: dict[tuple[Any, str], str] = {}
+    for dose in doses:
+        status = str(dose.get("status") or "")
+        if status in {"taken", "skipped"}:
+            answered.setdefault(
+                (dose.get("medication_id"), str(dose.get("scheduled_for") or "")), status
+            )
+    now = pd.Timestamp.now(tz="UTC")
+    today = today_local(tz)
+    days = local_days([{"at": str(slot.get("scheduled_for") or "")} for slot in slots], tz)
+    rows: list[dict[str, Any]] = []
+    unlogged_today = 0
+    for slot, day in zip(slots, days, strict=True):
+        scheduled = str(slot.get("scheduled_for") or "")
+        status = answered.get((slot.get("medication_id"), scheduled))
+        if status is None:
+            instant = pd.to_datetime(scheduled, format="ISO8601", utc=True, errors="coerce")
+            status = "due" if pd.notna(instant) and instant > now else "unlogged"
+        rows.append(
+            {
+                "scheduled_for": scheduled,
+                "substance": slot.get("substance"),
+                "strength": slot.get("strength"),
+                "unit": slot.get("unit"),
+                "status": status,
+            }
+        )
+        if status == "unlogged" and day == today:
+            unlogged_today += 1
+    return rows, unlogged_today
 
 
 def _memory_matches(

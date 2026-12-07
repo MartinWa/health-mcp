@@ -291,3 +291,24 @@ def test_single_metric_source_tools_are_refused_when_their_metric_is_disabled(
     assert set(out) == {"error", "reason"}
     assert out["reason"] == "disabled"
     assert code in out["error"]
+
+
+def test_the_generic_trend_refuses_a_metric_switched_off_on_the_settings_page(
+    tmp_path, monkeypatch
+):
+    """The metric is an argument, so the refusal cannot come from the tool-name map."""
+    settings = disabled(tmp_path, monkeypatch, ["waist_cm"])
+    source = FakeSource("records", series={"waist_cm": [("2026-01-01", 81.0)]})
+    mcp = create_server(settings, sources={"records": source})
+
+    async def go() -> dict[str, object]:
+        tools = {tool.name: tool for tool in await mcp.list_tools()}
+        result = await tools["get_measurement_trend"].run(
+            {"metric": "waist_cm", "start_date": "2026-01-01", "end_date": "2026-01-02"}
+        )
+        return result.structured_content or {}
+
+    out = run(go())
+    assert out["reason"] == "disabled"
+    assert "waist_cm" in out["error"]
+    assert "metrics" not in out

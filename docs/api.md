@@ -104,7 +104,9 @@ health-info tools (`records` source):
 | Tool | Set | Purpose |
 | --- | --- | --- |
 | `get_health_timeline`, `get_memory` | both | The event timeline, and the memory lookup (pinned first, `subject`/`contains`/`kind`/`pinned` filters, cap 25) |
-| `get_medicine_logs`, `get_labs` | health-coach | Dose logs and lab panels |
+| `get_medicine_logs` | health-coach | Dose logs per substance, and one row per expected dose with its status |
+| `get_labs` | health-coach | Lab panels as recorded, never interpreted |
+| `get_measurement_trend` | both | One metric's per-day series over the merged resolver, for a metric with no tool of its own (`waist_cm`) |
 
 omron-data tools (`omron` source):
 
@@ -113,13 +115,16 @@ omron-data tools (`omron` source):
 | `get_blood_pressure` | both | Readings in a window, one source per day by the priority order |
 | `get_body_composition` | both | Per-metric body panel, with weight and body fat from the merged series |
 
-`get_weight_trend`, `get_body_composition` and `get_blood_pressure` are the per-day
-resolver's own tools: whatever their nominal source, their weight, body-fat and
-blood-pressure figures come from the configured priority order across sources.
-`get_weight_trend` and `get_blood_pressure` register whenever any enabled source
-supplies the metric (weight: Open Wearables, health-info, omron-data; blood
-pressure: health-info, omron-data); `get_body_composition` registers only with
-omron-data, whose body panel it reads.
+`get_weight_trend`, `get_body_composition`, `get_blood_pressure` and
+`get_measurement_trend` are the per-day resolver's own tools: whatever their nominal
+source, their figures come from the configured priority order across sources.
+`get_weight_trend`, `get_blood_pressure` and `get_measurement_trend` register whenever
+any enabled source supplies the metric (weight: Open Wearables, health-info,
+omron-data; blood pressure: health-info, omron-data; waist: health-info);
+`get_body_composition` registers only with omron-data, whose body panel it reads.
+`get_measurement_trend` is the general form of the other two for a metric that has no
+tool of its own. It validates `metric` against the codes the built sources actually
+declare and answers an unknown one with `allowed`: that set, never a bare failure.
 
 ## Answer conventions
 
@@ -169,9 +174,9 @@ carry the full set:
 | `unavailable_sources` | Sources in the order that do not hold the metric at all |
 
 The other merged answers carry a subset: `get_blood_pressure` has `order`,
-`rows_by_source` and `days_by_source`; each block of `get_body_composition` has
-`sources_used`, `order`, `rows_by_source`, `failed_sources` and `unavailable_sources`;
-`get_daily_checkin` has `weight_sources`. `seams` and `switches` are the weight series'
+`rows_by_source` and `days_by_source`; each block of `get_body_composition` and
+`get_measurement_trend` has `sources_used`, `order`, `rows_by_source`, `failed_sources`
+and `unavailable_sources`; `get_daily_checkin` has `weight_sources`. `seams` and `switches` are the weight series'
 own — do not branch on them for the per-day tools. `window_clamped` plus a `warning` (a
 source stopped its window at the upstream cap) appear where they apply. The distinction
 the table exists for: `unavailable_sources` is a mis-set setting, `failed_sources` is a
@@ -179,6 +184,38 @@ source that broke, and an empty `sources_used` with neither is a real gap.
 
 **Range arguments are strict.** Dates must be `YYYY-MM-DD`; an invalid or reversed
 range is refused with `{"error": ...}` rather than clamped.
+
+**A blood-pressure answer reports the reading context it was given.** health-info
+stores `posture`, `side` and `fasted` with a reading. `get_blood_pressure` never
+filters or averages by posture — the reader decides what is comparable — but it says
+what the window holds: `context.postures` counts each posture value, `without_context`
+counts the readings that carried none, and `context.mixed_posture_days` names the days
+holding more than one. A cast of all zeroes on `without_context` means every reading
+stated its posture; a nonzero one means a comparison across this window is partly
+between a seated and a standing measurement, and the answer must say so.
+
+## The dose grid
+
+`get_medicine_logs` joins the doses health-info holds with the schedule health-info
+computes, so "two doses behind" becomes two named doses. `slots` holds one row per
+expected dose — `scheduled_for`, `substance`, `strength`, `unit`, `status` — with a
+status of:
+
+- `taken` or `skipped` — a dose carrying the same `medication_id` and the same
+  `scheduled_for` answered this slot. A duplicated answer counts once; the first row
+  read wins.
+- `unlogged` — the slot's time has passed and no dose answered it. This is the dose
+  that is owed.
+- `due` — the slot's time has not arrived. Not the same answer as `unlogged`, and the
+  distinction is the point: a dose due at 20:00 is not a missed dose at 09:00.
+
+`unlogged_today` is the count of `unlogged` slots on the installation's current day,
+for a client that only reads scalars. A health-info that does not serve the route
+answers `slots: []` with `slots_unavailable` naming the error, and every other key of
+the answer is unchanged. `truncated.expected_doses` means the grid read hit the page
+ceiling, so `unlogged` is a lower bound. The dose list is cached for the same five
+minutes as every other read: a dose the owner logs in health-info's own UI closes its
+slot on the next read after that window, or at once after `refresh_cache`.
 
 ## The profile contract
 
@@ -247,6 +284,11 @@ not a setting. The cache is per account, under `CACHE_DIR/<account id>/`, and na
 are per source inside it; a cache key embeds the query window, so one fresh entry says
 nothing about another range. A frame source does not cache an empty result; health-info
 stores a page as fetched, an empty one included, unless the read hit the page ceiling.
+Two health-info windows are the exception and are not cached empty: `/measurements` and
+`/expected-doses` are filled by a sync and by an authored schedule, so an empty answer
+there may be a sync or a schedule that has not landed yet. Every health-info read goes
+through that one cache, the timeline and the lab list included, so a repeated question
+costs no upstream request.
 
 `get_data_quality` reports, per source, the entry count and the newest entry's age
 against that TTL; `refresh_cache(source)` clears a namespace and the next query
