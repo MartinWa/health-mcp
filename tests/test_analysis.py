@@ -233,3 +233,40 @@ def test_duplicate_workouts_from_two_devices_collapse():
     assert stats["count"] == 3
     assert stats["duplicates_collapsed"] == 1
     assert stats["by_type"] == {"walking": 2, "strength_training": 1}
+
+
+def _panel(day: str, systolic: float, context: dict | None) -> dict:
+    panel = {
+        "at": f"{day}T08:00:00Z",
+        "components": [
+            {"metric": "systolic_bp", "value": systolic},
+            {"metric": "diastolic_bp", "value": 78},
+        ],
+    }
+    if context is not None:
+        panel["context"] = context
+    return panel
+
+
+def test_a_window_with_two_postures_reports_the_mix_not_one_of_them():
+    panels = [
+        _panel("2026-01-01", 122.0, {"posture": "sitting"}),
+        _panel("2026-01-01", 130.0, {"posture": "standing"}),
+        _panel("2026-01-02", 124.0, {"posture": "sitting"}),
+    ]
+
+    out = A.blood_pressure(panels, "UTC", "2026-01-01", "2026-01-02")
+
+    assert out["context"]["postures"] == {"sitting": 2, "standing": 1}
+    assert out["context"]["without_context"] == 0
+    assert out["context"]["mixed_posture_days"] == ["2026-01-01"]
+    # Nothing is filtered or averaged by posture: the readings stay as recorded.
+    assert out["readings"] == 3
+    assert out["first"]["context"] == {"posture": "sitting"}
+
+
+def test_a_window_with_no_context_says_so_rather_than_reading_as_comparable():
+    out = A.blood_pressure([_panel("2026-01-01", 122.0, None)], "UTC", "2026-01-01", "2026-01-01")
+
+    assert out["context"] == {"postures": {}, "without_context": 1, "mixed_posture_days": []}
+    assert "context" not in out["first"]

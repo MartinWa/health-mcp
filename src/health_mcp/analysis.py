@@ -1366,12 +1366,41 @@ def _band(systolic: float | None) -> str | None:
 
 
 def _reading(row: Mapping[str, Any]) -> dict[str, Any]:
-    return {
+    reading: dict[str, Any] = {
         "date": row["date"],
         "time": row["time"],
         "systolic": row["systolic_bp"],
         "diastolic": row["diastolic_bp"],
         "pulse": row["pulse"],
+    }
+    if isinstance(row.get("context"), Mapping):
+        reading["context"] = row["context"]
+    return reading
+
+
+def _context_mix(readings: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Which postures a window holds, and how many readings carry no context at all.
+
+    A seated and a standing reading are not the same measurement, so a silent absence would
+    read as comparable. A day holding more than one posture is named rather than averaged
+    into a single posture the reader never stated.
+    """
+    postures: dict[str, int] = {}
+    per_day: dict[str, set[str]] = {}
+    without = 0
+    for row in readings:
+        context = row.get("context")
+        posture = context.get("posture") if isinstance(context, Mapping) else None
+        if not isinstance(posture, str) or not posture.strip():
+            without += 1
+            continue
+        postures[posture] = postures.get(posture, 0) + 1
+        if row.get("date"):
+            per_day.setdefault(str(row["date"]), set()).add(posture)
+    return {
+        "postures": postures,
+        "without_context": without,
+        "mixed_posture_days": sorted(day for day, seen in per_day.items() if len(seen) > 1),
     }
 
 
@@ -1426,7 +1455,13 @@ def blood_pressure(
                 values[code] = _number(component.get("value"), 1)
         if values["systolic_bp"] is None and values["diastolic_bp"] is None:
             continue
-        readings.append({"at": str(panel.get("at") or ""), **values})
+        readings.append(
+            {
+                "at": str(panel.get("at") or ""),
+                **values,
+                "context": panel.get("context"),
+            }
+        )
     out: dict[str, Any] = {
         "period": {"start": start_date, "end": end_date},
         "readings": len(readings),
@@ -1463,6 +1498,7 @@ def blood_pressure(
     out["by_period_of_day"] = {
         part: _period_block(readings, part) for part in ("morning", "evening")
     }
+    out["context"] = _context_mix(readings)
     out["first"] = _reading(readings[0])
     out["last"] = _reading(readings[-1])
     out["coverage"] = _coverage([row["date"] for row in readings], start_date, end_date)
@@ -1473,7 +1509,9 @@ def blood_pressure(
         "still one reading and its present values are averaged; `partial_readings` counts those. "
         "Categories are AHA systolic bands (normal under 120, "
         "elevated 120-129, stage 1 130-139, stage 2 140 and over) and are not a diagnosis. "
-        "Morning is before 12:00 in the installation time zone."
+        "Morning is before 12:00 in the installation time zone. `context` names the postures "
+        "the readings carry and how many carry none; readings are never filtered or averaged "
+        "by posture, because the reader decides what is comparable."
     )
     return out
 
