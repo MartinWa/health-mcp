@@ -731,10 +731,35 @@ def test_registered_surface_equals_the_generator_for_all_four_sources(tmp_path):
 def test_medicine_logs_is_callable_through_the_mcp_server(tmp_path):
     from fastmcp import Client
 
-    doses = [{"medication_id": 7, "status": "taken", "at": "2026-11-02T08:00:00Z"}]
+    doses = [
+        {
+            "medication_id": 7,
+            "status": "taken",
+            "at": "2026-11-02T08:00:00Z",
+            "scheduled_for": "2026-11-02T08:00:00Z",
+        }
+    ]
     sources = sources_with_context(
         tmp_path,
         routes={
+            "expected-doses": [
+                {
+                    "medication_id": 7,
+                    "substance": "example-med",
+                    "strength": 10.0,
+                    "unit": "mg",
+                    "date": "2026-11-02",
+                    "scheduled_for": "2026-11-02T08:00:00Z",
+                },
+                {
+                    "medication_id": 7,
+                    "substance": "example-med",
+                    "strength": 10.0,
+                    "unit": "mg",
+                    "date": "2026-11-03",
+                    "scheduled_for": "2026-11-03T08:00:00Z",
+                },
+            ],
             "doses": doses,
             "medications": [{"id": 7, "substance": "example-med"}],
             "symptoms": [{"name": "headache", "severity": 4, "onset_at": "2026-11-02T18:00:00Z"}],
@@ -754,6 +779,9 @@ def test_medicine_logs_is_callable_through_the_mcp_server(tmp_path):
     assert out["by_substance"]["example-med"]["taken"] == 1
     assert out["adherence"]["coverage"] == 1.0
     assert out["symptoms"][0]["name"] == "headache"
+    # The new keys sit beside the old ones: a client that only reads scalars still works.
+    assert [slot["status"] for slot in out["slots"]] == ["taken", "unlogged"]
+    assert out["unlogged_today"] == 0
 
 
 def test_readiness_flags_truncated_inputs(tmp_path):
