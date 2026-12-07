@@ -1770,7 +1770,8 @@ def create_server(
     get_weight_trend.__doc__ = WEIGHT_TREND_DESCRIPTION
 
     def resolved_tool(tool: Any) -> Any:
-        """Align source weight tools with the per-day resolver."""
+        """Wrap a source tool whose answer still needs the source: only the merged body
+        panel, which reads omron's panel for weight and body fat."""
         if tool.__name__ == "get_body_composition":
             sig = inspect.signature(tool)
 
