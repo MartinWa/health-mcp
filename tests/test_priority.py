@@ -32,6 +32,11 @@ def test_every_code_has_answer_keys_and_no_order_names_an_unknown_code():
     assert set(priority.ORDER) <= set(priority.CODES)
 
 
+def test_waist_has_one_owner_so_the_generic_trend_can_resolve_it():
+    """Without an order entry the resolver has nothing to resolve against: `order` is empty."""
+    assert priority.ORDER["waist_cm"] == ("records",)
+
+
 def test_the_first_source_in_order_wins_each_day():
     resolved = priority.resolve(
         {

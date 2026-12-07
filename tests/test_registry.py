@@ -34,6 +34,7 @@ def test_registry_names_and_exposure():
         "get_memory",
         "get_blood_pressure",
         "get_weight_trend",
+        "get_measurement_trend",
     }
     assert exposure["get_medicine_logs"] == frozenset({"health-coach"})
     with pytest.raises(ValueError, match="Unknown source"):
@@ -128,23 +129,23 @@ def test_every_tool_a_module_registers_is_in_its_exposure(name, settings_factory
     source = spec.build(settings_factory(tmp_path), CacheStore(tmp_path / f"cache-{name}"))
     registered = {tool.__name__ for tool in source.tools()}
     documented = set(spec.exposure)
-    # `get_blood_pressure` and `get_weight_trend` in EXPOSURE document the merged
-    # tools the server registers when this source's SERIES supplies the metric,
-    # and a source's own tools() may or may not carry a copy (omron's carries
-    # get_blood_pressure, openwearables' carries get_weight_trend, records'
-    # carries neither), which is why the union is taken below.
+    # The merged tools in EXPOSURE document what the server registers when this source's
+    # SERIES supplies the metric, and a source's own tools() may or may not carry a copy
+    # (omron's carries get_blood_pressure, openwearables' carries get_weight_trend,
+    # records' carries none), which is why the union is taken below.
     server_registered = {
         tool_name
         for tool_name, metric in (
             ("get_blood_pressure", "blood_pressure"),
             ("get_weight_trend", "body_weight"),
+            ("get_measurement_trend", "waist_cm"),
         )
         if metric in getattr(source, "SERIES", frozenset())
     }
     # A source's own copies are never registered as theirs: apply_tools skips
     # them, so a SERIES that drops the metric unregisters the name even while
     # tools() and EXPOSURE still list it.
-    overridden = {"get_blood_pressure", "get_weight_trend"}
+    overridden = {"get_blood_pressure", "get_weight_trend", "get_measurement_trend"}
     assert (registered - overridden) | server_registered == documented, (
         f"{name}: registered but not documented: "
         f"{sorted((registered - overridden) - documented)}; "
