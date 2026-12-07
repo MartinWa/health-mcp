@@ -174,14 +174,23 @@ class RecordsSource:
         )
 
     async def _collection(
-        self, path: str, params: dict[str, Any], *, deadline: float | None = None
+        self,
+        path: str,
+        params: dict[str, Any],
+        *,
+        deadline: float | None = None,
+        cache_empty: bool = True,
     ) -> tuple[list[dict[str, Any]], bool]:
         """A collection read through the same five-minute cache every other read uses.
 
         `get_profile` asks for these blocks on every turn, so an uncached read would be five
         requests a minute for an answer that has not changed. A create drops the namespace.
         A read cut short is not cached: one composite's tight deadline must not become the
-        next caller's five-minute answer.
+        next caller's five-minute answer. An empty read is cached by default: a constraint
+        block holds no window, and a check-in or memory row arrives by authoring, so empty
+        stays empty until someone writes. The measurement readers pass `cache_empty=False`,
+        because their window is filled by a sync and an empty answer may be that sync not
+        having landed yet.
         """
         key = self._key(path, params)
         cached = self.cache.read_json(self.cache_namespace, key)
@@ -193,7 +202,7 @@ class RecordsSource:
         rows, truncated = await self._client.pages(
             path, params, page_size=MAX_PAGE_SIZE, deadline=deadline
         )
-        if not truncated:
+        if (rows or cache_empty) and not truncated:
             self.cache.write_json(
                 self.cache_namespace,
                 key,
@@ -348,7 +357,7 @@ class RecordsSource:
         """health-info's metric registry: code to its unit and the `use` it accepts."""
         payload = await self._get("metrics")
         registry: dict[str, dict[str, Any]] = {}
-        for item in payload.get("items") or []:
+        for item in payload.get("metrics") or []:
             if isinstance(item, dict) and item.get("code"):
                 use = item.get("use")
                 registry[str(item["code"])] = {
@@ -417,38 +426,18 @@ class RecordsSource:
     async def metric_points(
         self, metric: str, start: str, end: str
     ) -> tuple[list[tuple[str, float]], bool]:
-        """One value per local day for a metric code, as the resolver reads it."""
-        params = {"metric": metric, "start": start, "end": end}
-        key = self._key("measurements", params)
-        cached = self.cache.read_json(self.cache_namespace, key)
-        if cached is not None and isinstance(cached.get("payload"), dict):
-            stored = cached["payload"]
-            days = stored.get("rows")
-            more = stored.get("truncated")
-            if isinstance(days, list) and isinstance(more, bool):
-                return [(str(day), float(value)) for day, value in days], more
-        rows, truncated = await self._client.pages(
-            "measurements",
-            params,
-            page_size=MAX_PAGE_SIZE,
+        """One value per local day for a metric code, as the resolver reads it.
+
+        `/measurements` filters on the window only and refuses any other query key, so the
+        window is read whole and filtered here. One window is one cached read, however many
+        metrics ask for it.
+        """
+        rows, truncated = await self._collection(
+            "measurements", {"start": start, "end": end}, cache_empty=False
         )
-        points = A.day_points(rows, self.tz)
-        if not points:
-            return points, truncated
-        self.cache.write_json(
-            self.cache_namespace,
-            key,
-            {
-                "fetched_at": time.time(),
-                "contract_version": self._client.contract_version,
-                "registry_version": self._client.registry_version,
-                "payload": {
-                    "rows": [[day, value] for day, value in points],
-                    "truncated": truncated,
-                },
-            },
-        )
-        return points, truncated
+        return A.day_points(
+            [row for row in rows if row.get("metric") == metric], self.tz
+        ), truncated
 
     async def blood_pressure_panels(
         self, start: str, end: str
@@ -460,31 +449,11 @@ class RecordsSource:
         `analysis.blood_pressure` already reads. The third value is the window clamp, which
         this service never applies.
         """
-        params = {"metric": "blood_pressure", "start": start, "end": end}
-        key = self._key("panels", params)
-        cached = self.cache.read_json(self.cache_namespace, key)
-        if cached is not None and isinstance(cached.get("payload"), dict):
-            stored = cached["payload"]
-            panels, more = stored.get("panels"), stored.get("truncated")
-            if isinstance(panels, list) and isinstance(more, bool):
-                return [panel for panel in panels if isinstance(panel, dict)], more, None
-        rows, truncated = await self._client.pages(
-            "measurements",
-            params,
-            page_size=MAX_PAGE_SIZE,
+        rows, truncated = await self._collection(
+            "measurements", {"start": start, "end": end}, cache_empty=False
         )
-        if rows:
-            self.cache.write_json(
-                self.cache_namespace,
-                key,
-                {
-                    "fetched_at": time.time(),
-                    "contract_version": self._client.contract_version,
-                    "registry_version": self._client.registry_version,
-                    "payload": {"panels": rows, "truncated": truncated},
-                },
-            )
-        return rows, truncated, None
+        panels = [row for row in rows if row.get("metric") == "blood_pressure"]
+        return panels, truncated, None
 
     async def dose_rows(self, start: str, end: str) -> tuple[list[dict[str, Any]], bool]:
         """Taken doses as one row per local day: the shape the impact analysis reads.

@@ -7,7 +7,7 @@ import asyncio
 import pytest
 from helpers import make_settings, paged, records_source
 
-from health_mcp.sibling import MAX_PAGE_SIZE
+from health_mcp.sibling import MAX_PAGE_SIZE, SiblingValidationError
 from health_mcp.sources import records as records_module
 
 
@@ -633,11 +633,76 @@ def test_metric_points_keep_the_newest_reading_of_a_local_day(tmp_path):
     assert rows == [("2026-01-01", 80.4), ("2026-01-02", 79.8)]
 
 
+def test_two_metrics_over_one_window_are_split_here_not_upstream(tmp_path):
+    """The window is read whole, because `/measurements` refuses a `metric` filter."""
+    asked: list[dict[str, str]] = []
+    rows = [
+        {"metric": "body_weight", "at": "2026-01-01T06:00:00Z", "value": 80.0},
+        {"metric": "body_fat_pct", "at": "2026-01-01T06:00:00Z", "value": 22.0},
+        {"metric": "body_weight", "at": "2026-01-02T06:00:00Z", "value": 79.5},
+    ]
+
+    def measurements(request):
+        asked.append(dict(request.url.params))
+        return rows
+
+    source = local_zone_source(tmp_path, {"measurements": measurements})
+
+    weight = run(source.metric_points("body_weight", "2026-01-01", "2026-01-02"))
+    fat = run(source.metric_points("body_fat_pct", "2026-01-01", "2026-01-02"))
+
+    assert weight[0] == [("2026-01-01", 80.0), ("2026-01-02", 79.5)]
+    assert fat[0] == [("2026-01-01", 22.0)]
+    assert "metric" not in asked[0]
+    assert len(asked) == 1
+
+
+def test_a_filtered_read_spanning_two_pages_keeps_every_row(tmp_path):
+    rows = [
+        {"metric": "body_weight", "at": "2026-01-01T06:00:00Z", "value": 80.0},
+        {"metric": "body_fat_pct", "at": "2026-01-01T06:00:00Z", "value": 22.0},
+        {"metric": "body_weight", "at": "2026-01-02T06:00:00Z", "value": 79.5},
+        {"metric": "body_weight", "at": "2026-01-03T06:00:00Z", "value": 79.0},
+    ]
+    source = local_zone_source(tmp_path, {"measurements": paged(rows, 2)})
+
+    points, truncated = run(source.metric_points("body_weight", "2026-01-01", "2026-01-03"))
+
+    assert points == [("2026-01-01", 80.0), ("2026-01-02", 79.5), ("2026-01-03", 79.0)]
+    assert truncated is False
+
+
+def test_an_unknown_query_key_is_refused_like_upstream(tmp_path):
+    """The fake rejects what health-info rejects, so a stale filter fails in CI, not live."""
+    source = records_source(tmp_path, {"measurements": []})
+
+    with pytest.raises(SiblingValidationError) as refused:
+        run(source._client.get("measurements", {"metric": "body_weight"}))
+
+    assert "Unknown query parameter: metric" in str(refused.value)
+
+
+def test_an_empty_collection_is_cached_because_it_holds_no_window(tmp_path):
+    """No window means no sync that could land into it, so an empty answer is the answer."""
+    asked: list[dict[str, str]] = []
+
+    def allergies(request):
+        asked.append(dict(request.url.params))
+        return []
+
+    source = records_source(tmp_path, {"allergies": allergies})
+
+    assert run(source.allergies()) == ([], False)
+    assert run(source.allergies()) == ([], False)
+    assert len(asked) == 1
+
+
 def test_an_empty_panel_fetch_is_not_cached_as_truth(tmp_path):
     """A sync that has not landed yet must not pin an empty answer for the window."""
     seen = {"calls": 0}
     panels = [
         {
+            "metric": "blood_pressure",
             "at": "2026-01-05T08:00:00Z",
             "components": [{"metric": "systolic_bp", "value": 122}],
         }
@@ -654,6 +719,7 @@ def test_an_empty_panel_fetch_is_not_cached_as_truth(tmp_path):
 
     assert first[0] == []
     assert len(second[0]) == 1
+    assert second[0][0]["components"] == [{"metric": "systolic_bp", "value": 122}]
     assert seen["calls"] == 2
 
 

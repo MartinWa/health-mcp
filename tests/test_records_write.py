@@ -285,6 +285,7 @@ def test_a_registry_entry_this_build_does_not_know_is_reported_not_refused(tmp_p
     source = source_with(tmp_path, {"health": {"status": "ok", "registry_version": 1}})
     out = run(source.status())
     assert out["metric_registry"]["available"] is True
+    assert out["metric_registry"]["codes"] == len(REGISTRY)
     assert out["metric_registry"]["unknown_to_this_build"] == ["mood"]
 
 
@@ -383,26 +384,25 @@ def test_metric_points_are_cached_until_the_cache_is_dropped(tmp_path):
             200,
             json=records_envelope(
                 items=[{"metric": "body_weight", "at": "2026-01-01T06:00:00Z", "value": 80.4}],
-                count=99,
-                has_more=True,
+                count=1,
+                has_more=False,
             ),
         )
 
     source = records_source(tmp_path, {"measurements": handler})
     rows, truncated = run(source.metric_points("body_weight", "2026-01-01", "2026-01-02"))
     assert rows == [("2026-01-01", 80.4)]
-    assert truncated is True
-    fetched = calls["count"]
-    assert fetched > 1
+    assert truncated is False
+    assert calls["count"] == 1
 
     again, again_truncated = run(source.metric_points("body_weight", "2026-01-01", "2026-01-02"))
     assert again == rows
-    assert again_truncated is True
-    assert calls["count"] == fetched
+    assert again_truncated is False
+    assert calls["count"] == 1
 
     source.refresh()
     run(source.metric_points("body_weight", "2026-01-01", "2026-01-02"))
-    assert calls["count"] == 2 * fetched
+    assert calls["count"] == 2
 
 
 def test_the_tool_is_absent_when_writes_are_off(tmp_path, monkeypatch):

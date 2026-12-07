@@ -238,6 +238,9 @@ def paged(rows: list[dict[str, Any]], page_size: int):
     return handler
 
 
+COLLECTION_QUERY = frozenset({"start", "end", "sort", "limit", "offset"})
+
+
 def records_source(
     tmp_path: Any,
     routes: dict[str, Any],
@@ -248,25 +251,47 @@ def records_source(
 ) -> RecordsSource:
     """A RecordsSource whose HTTP layer answers from `routes` (path suffix -> body).
 
-    A route value is either a dict merged into the envelope, a list (become the
-    `items` page), or a callable taking the request. Unknown paths are 404.
+    A route value is either a dict merged into the envelope, a list (become the `items`
+    page, or the `metrics` list for the registry route), or a callable taking the request.
+    Unknown paths are 404. A query key outside the collection set is a 422, as upstream,
+    though the allow-list is per shape rather than per route.
     `base_url` and `token` select the upstream the client reads from.
     """
 
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path.rstrip("/")
+        registry_route = path.endswith("/metrics")
         for suffix, body in routes.items():
             if path.endswith(suffix):
+                declared = frozenset() if registry_route else COLLECTION_QUERY
+                unknown = sorted(set(request.url.params) - declared)
+                if unknown:
+                    return httpx.Response(
+                        422,
+                        json=records_envelope(
+                            error={
+                                "code": "validation_error",
+                                "message": "Unknown query parameter: " + ", ".join(unknown),
+                                "details": unknown,
+                            }
+                        ),
+                    )
                 value = body(request) if callable(body) else body
                 if isinstance(value, httpx.Response):
                     return value
                 if isinstance(value, list):
-                    return httpx.Response(
-                        200,
-                        json=records_envelope(
-                            items=value, count=len(value), next=None, previous=None, has_more=False
-                        ),
+                    page = (
+                        {"metrics": value, "count": len(value)}
+                        if registry_route
+                        else {
+                            "items": value,
+                            "count": len(value),
+                            "next": None,
+                            "previous": None,
+                            "has_more": False,
+                        }
                     )
+                    return httpx.Response(200, json=records_envelope(**page))
                 return httpx.Response(200, json=records_envelope(**dict(value)))
         return httpx.Response(
             404,
