@@ -253,7 +253,8 @@ def records_source(
 
     A route value is either a dict merged into the envelope, a list (become the `items`
     page, or the `metrics` list for the registry route), or a callable taking the request.
-    Unknown paths are 404. A query key the route does not declare is a 422, as upstream.
+    Unknown paths are 404. A query key outside the collection set is a 422, as upstream,
+    though the allow-list is per shape rather than per route.
     `base_url` and `token` select the upstream the client reads from.
     """
 

@@ -174,15 +174,21 @@ class RecordsSource:
         )
 
     async def _collection(
-        self, path: str, params: dict[str, Any], *, deadline: float | None = None
+        self,
+        path: str,
+        params: dict[str, Any],
+        *,
+        deadline: float | None = None,
+        cache_empty: bool = True,
     ) -> tuple[list[dict[str, Any]], bool]:
         """A collection read through the same five-minute cache every other read uses.
 
         `get_profile` asks for these blocks on every turn, so an uncached read would be five
         requests a minute for an answer that has not changed. A create drops the namespace.
         A read cut short is not cached: one composite's tight deadline must not become the
-        next caller's five-minute answer, and neither is an empty one, because a sync that
-        has not landed yet must not be pinned as truth.
+        next caller's five-minute answer. An empty read is cached unless the caller says
+        otherwise, because for a block that holds no window an empty answer is stable, while
+        a window whose sync has not landed must not be pinned as truth.
         """
         key = self._key(path, params)
         cached = self.cache.read_json(self.cache_namespace, key)
@@ -194,7 +200,7 @@ class RecordsSource:
         rows, truncated = await self._client.pages(
             path, params, page_size=MAX_PAGE_SIZE, deadline=deadline
         )
-        if rows and not truncated:
+        if (rows or cache_empty) and not truncated:
             self.cache.write_json(
                 self.cache_namespace,
                 key,
@@ -424,7 +430,9 @@ class RecordsSource:
         window is read whole and filtered here. One window is one cached read, however many
         metrics ask for it.
         """
-        rows, truncated = await self._collection("measurements", {"start": start, "end": end})
+        rows, truncated = await self._collection(
+            "measurements", {"start": start, "end": end}, cache_empty=False
+        )
         return A.day_points(
             [row for row in rows if row.get("metric") == metric], self.tz
         ), truncated
@@ -439,7 +447,9 @@ class RecordsSource:
         `analysis.blood_pressure` already reads. The third value is the window clamp, which
         this service never applies.
         """
-        rows, truncated = await self._collection("measurements", {"start": start, "end": end})
+        rows, truncated = await self._collection(
+            "measurements", {"start": start, "end": end}, cache_empty=False
+        )
         panels = [row for row in rows if row.get("metric") == "blood_pressure"]
         return panels, truncated, None
 

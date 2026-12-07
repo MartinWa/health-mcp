@@ -682,6 +682,21 @@ def test_an_unknown_query_key_is_refused_like_upstream(tmp_path):
     assert "Unknown query parameter: metric" in str(refused.value)
 
 
+def test_an_empty_collection_is_cached_because_it_holds_no_window(tmp_path):
+    """No window means no sync that could land into it, so an empty answer is the answer."""
+    asked: list[dict[str, str]] = []
+
+    def allergies(request):
+        asked.append(dict(request.url.params))
+        return []
+
+    source = records_source(tmp_path, {"allergies": allergies})
+
+    assert run(source.allergies()) == ([], False)
+    assert run(source.allergies()) == ([], False)
+    assert len(asked) == 1
+
+
 def test_an_empty_panel_fetch_is_not_cached_as_truth(tmp_path):
     """A sync that has not landed yet must not pin an empty answer for the window."""
     seen = {"calls": 0}
