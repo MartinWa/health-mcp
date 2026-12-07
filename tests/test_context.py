@@ -8,7 +8,7 @@ from typing import Any
 
 import httpx
 import pytest
-from helpers import make_settings, records_envelope, records_source, write_settings
+from helpers import make_settings, owner, records_envelope, records_source, write_settings
 
 from health_mcp.analysis import memory_head, memory_order
 from health_mcp.config import CONTEXT_BLOCKS, load_settings
@@ -116,7 +116,7 @@ def registry_source(tmp_path, settings: Any) -> Any:
 def document(tmp_path, monkeypatch, payload: dict[str, Any]):
     monkeypatch.chdir(tmp_path)
     write_settings(payload)
-    return load_settings()
+    return load_settings(owner())
 
 
 # -- include= ------------------------------------------------------------

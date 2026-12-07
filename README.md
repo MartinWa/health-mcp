@@ -17,12 +17,14 @@ taking bearer tokens.
 The server keeps no authored data of its own: sources are configured on
 [`/sources`](docs/usage.md#configuring-sources) and the switches that shape every
 answer live on [`/settings`](docs/usage.md#settings). Everything else is reading
-and arithmetic.
+and arithmetic. Each account has its own copy of both and its own MCP server, so a
+bearer token reaches one account's data and no other
+([accounts](docs/deployment.md#accounts-and-tokens)).
 
-- One container, one database file: accounts, sessions, bearer tokens, source
-  configurations and the settings document in one SQLite file, no sidecar, no
+- One container, one database file: accounts, sessions, bearer tokens and every
+  account's settings document and source tokens in one SQLite file, no sidecar, no
   telemetry ([backup and recovery](docs/backup-and-recovery.md))
-- Sources are optional and entered in one place, `/sources`: url, ids, an
+- Sources are optional and entered per account in one place, `/sources`: url, ids, an
   `enabled` tick and a token stored encrypted at rest — no environment variable
   configures a source ([configuring sources](docs/usage.md#configuring-sources))
 - Composite tools that answer across sources: `get_overview`,

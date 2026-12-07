@@ -11,6 +11,7 @@ from helpers import (
     both_settings,
     make_settings,
     ow_settings,
+    owner,
     records_settings,
     records_source,
     strong_settings,
@@ -124,7 +125,8 @@ def test_exposure_sets_match_the_registered_surface(tmp_path):
 
 def test_tools_cli_prefix_and_json(capsys, tmp_path, monkeypatch):
     settings = both_settings(tmp_path)
-    monkeypatch.setattr(tools_module, "load_settings", lambda: settings)
+    owner()
+    monkeypatch.setattr(tools_module, "load_settings", lambda user: settings)
     assert tools_module.main(["--names", "--agent", "health", "--prefix", "health__"]) == 0
     lines = capsys.readouterr().out.strip().splitlines()
     assert "health__get_overview" in lines
@@ -248,7 +250,7 @@ def test_checkin_does_not_leak_openwearables_weight_when_priority_excludes_it(
 ):
     monkeypatch.chdir(tmp_path)
     write_settings({"priority": {"weight": ["omron"]}})
-    settings = load_settings()
+    settings = load_settings(owner())
     ow = FakeSource(
         "openwearables",
         daily={"weight_kg": 80.1, "sleep_hours": 7.2},
@@ -524,14 +526,14 @@ def test_a_failed_reload_leaves_the_previous_sources_in_place(tmp_path, monkeypa
     )
     mcp = create_server(settings)
     write_settings({"sources": {"strong": {"url": "https://strong.test"}}})
-    set_source_config("strong", token="synthetic")
+    set_source_config(owner(), "strong", token="synthetic")
 
     def boom(*args, **kwargs):
         raise RuntimeError("the new settings could not build a source")
 
     monkeypatch.setattr(registry, "build_sources", boom)
     with pytest.raises(RuntimeError):
-        run(mcp.reload_sources())
+        run(mcp.reload_sources(owner()))
 
     names = registered(mcp)
     assert "get_lifting_summary" not in names
@@ -562,7 +564,7 @@ def test_workout_goal_progress_still_needs_openwearables(tmp_path):
 def test_a_switched_off_workout_metric_is_refused_by_goal_progress(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     write_settings({"metrics": {"disabled": ["workouts"]}})
-    settings = load_settings()
+    settings = load_settings(owner())
     out = run(compose_goal_progress({}, "2026-11-01", "2026-11-30", "workouts", 10.0, settings))
     assert "workout_sessions is intentionally not recorded" in out["error"]
     assert out["reason"] == "disabled"
@@ -607,14 +609,14 @@ def test_a_reload_survives_a_stored_token_this_key_ring_cannot_open(tmp_path, mo
             }
         }
     )
-    set_source_config("omron", token="synthetic-omron-token")
+    set_source_config(owner(), "omron", token="synthetic-omron-token")
     monkeypatch.setenv("HEALTH_MCP_ENCRYPTION_KEYS", OTHER_ENCRYPTION_KEY)
-    set_source_config("strong", token="synthetic-strong-token")
+    set_source_config(owner(), "strong", token="synthetic-strong-token")
     monkeypatch.setenv("HEALTH_MCP_ENCRYPTION_KEYS", suite_key)
     settings = make_settings(tmp_path)
     mcp = create_server(settings)
 
-    out = run(mcp.reload_sources())
+    out = run(mcp.reload_sources(owner()))
 
     assert out["sources"] == ["omron"]
     assert out["skipped"]["strong"] == registry.UNREADABLE_SKIP_REASON

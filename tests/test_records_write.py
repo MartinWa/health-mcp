@@ -6,7 +6,7 @@ import asyncio
 
 import httpx
 import pytest
-from helpers import make_settings, records_envelope, records_source, write_settings
+from helpers import make_settings, owner, records_envelope, records_source, write_settings
 
 from health_mcp.config import load_settings
 from health_mcp.server import create_server, health_info_create_tool
@@ -41,7 +41,7 @@ def writing_settings(tmp_path, monkeypatch, **extra):
         **extra,
     }
     write_settings(document)
-    return load_settings()
+    return load_settings(owner())
 
 
 def post_client(tmp_path, handler, **kwargs):
@@ -429,7 +429,7 @@ def test_a_collection_the_document_does_not_list_is_refused(tmp_path, monkeypatc
     """The list is the switch: nothing is writable that the settings page does not tick."""
     monkeypatch.chdir(tmp_path)
     write_settings({"writes": {"collections": ["measurements"]}})
-    settings = load_settings()
+    settings = load_settings(owner())
     source = source_with(tmp_path, {"memory": {"item": {"id": 1}}})
     tool = health_info_create_tool({"records": source}, settings)
 

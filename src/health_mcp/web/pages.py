@@ -1,16 +1,17 @@
 """The settings pages' HTML, kept out of the Django views.
 
 Two pages share this module: `/sources` holds the four source entries and how reachable
-each one is, `/settings` holds the categories this installation serves, the per-day source
+each one is, `/settings` holds the categories that account serves, the per-day source
 order and the writes block. Each page saves its own section and carries the other's over,
-so neither can be saved from stale data the other page owns. Both edit the one settings
-row; neither writes a file.
+so neither can be saved from stale data the other page owns. Both edit the signed-in
+account's settings row; neither writes a file.
 """
 
 from __future__ import annotations
 
 import asyncio
 import html
+import logging
 from collections.abc import Mapping
 from typing import Any
 
@@ -31,6 +32,8 @@ from health_mcp.web.source_config import (
     get_source_config,
     set_source_config,
 )
+
+log = logging.getLogger(__name__)
 
 UNKNOWN = "unknown"
 UNREACHABLE = "unreachable"
@@ -81,14 +84,14 @@ def _missing(name: str, values: Mapping[str, Any], has_token: bool) -> list[str]
     ]
 
 
-def stored_tokens() -> dict[str, str]:
-    """How each stored token reads, by source name, for the card to show.
+def stored_tokens(user: Any) -> dict[str, str]:
+    """How that account's stored token reads, by source name, for the card to show.
 
     `set` means the row decrypts with the key ring this process holds, so a wrong or
     rotated-away key reads as unreadable instead of looking healthy.
     """
     states: dict[str, str] = {}
-    for name, row in get_all_source_configs().items():
+    for name, row in get_all_source_configs(user).items():
         if not row.has_token:
             states[name] = TOKEN_NOT_SET
         elif row.token_readable:
@@ -98,14 +101,14 @@ def stored_tokens() -> dict[str, str]:
     return states
 
 
-def plan() -> Plan:
-    """The sources this installation will actually run, as the server itself decides.
+def plan(user: Any) -> Plan:
+    """The sources that account will actually run, as the server itself decides.
 
     The loader degrades a token this key ring cannot open to a missing one, per source, so
     the page needs no fallback of its own and a healthy source is never hidden by another's
     token.
     """
-    return plan_sources(load_settings())
+    return plan_sources(load_settings(user))
 
 
 def _source_card(
@@ -284,6 +287,7 @@ def sources_form(
     document: SettingsDocument,
     availability: Mapping[str, str],
     csrf: str,
+    user: Any,
     edit: str | None = None,
     saved: str | None = None,
 ) -> str:
@@ -292,8 +296,8 @@ def sources_form(
     `saved` is the marker a successful save redirected with: it renders the confirmation and
     nothing else, so a refresh of this GET changes nothing.
     """
-    tokens = stored_tokens()
-    running = plan()
+    tokens = stored_tokens(user)
+    running = plan(user)
     opened = edit if edit in SOURCE_FIELDS else None
     parts: list[str] = [
         SAVED_NOTICE if saved in SOURCE_FIELDS else "",
@@ -443,6 +447,7 @@ def settings_form(
     document: SettingsDocument,
     availability: Mapping[str, str],
     csrf: str,
+    user: Any,
     edit: str | None = None,
     saved: str | None = None,
 ) -> str:
@@ -452,8 +457,8 @@ def settings_form(
         '<form class="stack" method="post" action="/settings">',
         f'<input type="hidden" name="csrfmiddlewaretoken" value="{html.escape(csrf)}">',
         '<div class="page-head"><h1>Settings</h1>'
-        '<p class="lede">What this installation serves, and which source wins a day. '
-        "Saving applies the change to the running server.</p>"
+        '<p class="lede">What this account serves, and which source wins a day. '
+        "Saving applies the change to this account's server.</p>"
         '<nav class="jump" aria-label="Sections">'
         '<a class="action" href="#categories-h">Categories</a>'
         '<a class="action" href="#context-h">Context</a>'
@@ -537,7 +542,7 @@ def _token_write(form: Any) -> tuple[str, str | None] | None:
     return (name, value) if value else None
 
 
-def _has_token_after(name: str, form: Any) -> bool:
+def _has_token_after(name: str, form: Any, user: Any) -> bool:
     """Whether the source holds a token this process can use once the save is done.
 
     A stored token this key ring cannot open is no token: the source would still be
@@ -547,19 +552,19 @@ def _has_token_after(name: str, form: Any) -> bool:
     write = _token_write(form)
     if write is not None:
         return write[1] is not None
-    row = get_source_config(name)
+    row = get_source_config(user, name)
     return row is not None and row.token_readable
 
 
-def store_token(form: Any) -> None:
-    """Write the submitted token to the database, and never to the settings document."""
+def store_token(form: Any, user: Any) -> None:
+    """Write the submitted token to that account's row, never to the settings document."""
     write = _token_write(form)
     if write is None:
         return
-    set_source_config(write[0], token=write[1])
+    set_source_config(user, write[0], token=write[1])
 
 
-def sources_from_form(form: Any, current: SettingsDocument) -> SettingsDocument:
+def sources_from_form(form: Any, current: SettingsDocument, user: Any) -> SettingsDocument:
     """The sources page's document: one source saved, the others carried over unchanged.
 
     Handles both single field saves and the 'all' fields save. The token is not in it:
@@ -572,7 +577,7 @@ def sources_from_form(form: Any, current: SettingsDocument) -> SettingsDocument:
     field_name = _text(form.get("field"))
     raw = current.model_dump(mode="json")
     entry = current.sources.get(name)
-    has_token = _has_token_after(name, form)
+    has_token = _has_token_after(name, form, user)
 
     if field_name == "all":
         # Save all fields for this source
@@ -608,7 +613,7 @@ def _checked_order(code: str, chosen: list[str], choices: list[str]) -> list[str
     return chosen
 
 
-def settings_from_form(form: Any, current: SettingsDocument) -> SettingsDocument:
+def settings_from_form(form: Any, current: SettingsDocument, user: Any) -> SettingsDocument:
     """The settings page's document: the sources block is carried over unchanged.
 
     Every metric a source can win is ranked in full: a rank left empty, a source ranked
@@ -640,8 +645,21 @@ def _text(value: Any) -> str:
     return value.strip() if isinstance(value, str) else ""
 
 
-async def availability() -> dict[str, str]:
-    """Per source availability for the checklist, from the running server's `get_status`."""
-    if runtime.mcp is None:
+async def availability(user: Any) -> dict[str, str]:
+    """Per source availability for the checklist, from that account's own `get_status`.
+
+    An account created after the server started has no server until its first `/mcp`
+    request, so the page builds it here instead of reading every source as unknown.
+    """
+    mcp = runtime.mcp_for(user)
+    if mcp is None and runtime.gateway is not None:
+        try:
+            # `ensure` answers the ASGI app it wraps; the checklist asks the server itself.
+            await runtime.gateway.ensure(user)
+        except Exception as exc:
+            log.warning("no server for %s yet: %s", getattr(user, "username", "?"), exc)
+            return {}
+        mcp = runtime.mcp_for(user)
+    if mcp is None:
         return {}
-    return await _availability(runtime.mcp)
+    return await _availability(mcp)

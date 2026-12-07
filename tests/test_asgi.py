@@ -8,7 +8,7 @@ from typing import Any
 import httpx
 import pytest
 from django.contrib.auth.models import User
-from helpers import FakeSource, both_settings
+from helpers import FakeSource, both_settings, owner
 
 from health_mcp.asgi import Gateway, create_app
 from health_mcp.config import hash_token, secret_key
@@ -203,7 +203,7 @@ def test_the_lazy_app_builds_the_real_app_outside_the_event_loop(monkeypatch) ->
 
     monkeypatch.setattr(entrypoint, "prepare", lambda: None)
     monkeypatch.setattr(entrypoint, "create_app", fake_create_app)
-    monkeypatch.setattr(entrypoint, "load_settings", lambda: "settings")
+    monkeypatch.setattr(entrypoint, "process_settings", lambda: "process")
     monkeypatch.setattr("django.core.management.call_command", lambda *a, **k: None)
 
     async def go():
@@ -220,14 +220,15 @@ def test_the_lazy_app_builds_the_real_app_outside_the_event_loop(monkeypatch) ->
         return sent
 
     assert run(go())[0]["status"] == 204
-    assert built == ["settings"]
+    assert built == ["process"]
 
 
-def test_the_entrypoint_boots_django_then_reads_both_database_stores(tmp_path, monkeypatch) -> None:
-    """One boot path: `prepare` and `migrate` come first, so the row and the token are read.
+def test_the_entrypoint_boots_without_reading_an_accounts_settings(tmp_path, monkeypatch) -> None:
+    """`prepare` and `migrate` come first, and the process picks no account to start.
 
-    Stubbing `prepare` to flip `apps.ready` is what makes this fail on a read before
-    Django: the document and the token both live in the database and would be missing.
+    HTTP serves every active account, so the boot may not depend on one of them: reading a
+    pinned account's document here used to refuse the start as soon as a second account
+    existed. The account documents are read per server, inside `create_app`.
     """
     from django.apps import apps
 
@@ -237,30 +238,37 @@ def test_the_entrypoint_boots_django_then_reads_both_database_stores(tmp_path, m
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("MCP_TRANSPORT", "http")
+    monkeypatch.delenv("HEALTH_MCP_USER", raising=False)
     for name in ("STRONG_API_TOKEN", "OMRON_API_TOKEN", "OW_API_KEY", "RECORDS_API_TOKEN"):
         monkeypatch.delenv(name, raising=False)
+    first = owner("synthetic-first")
+    second = owner("synthetic-second")
     save_settings(
+        first,
         SettingsDocument.model_validate(
             {
                 "sources": {"strong": {"url": "https://strong.test"}},
                 "categories": {"disabled": ["sleep"]},
             }
-        )
+        ),
     )
-    stored = "synthetic-stored-token"
-    set_source_config("strong", token=stored)
+    set_source_config(first, "strong", token="synth-strong")
+    save_settings(second, SettingsDocument())
 
     captured: list[Any] = []
+    order: list[str] = []
 
     async def app(scope, receive, send):
         await send({"type": "http.response.start", "status": 204, "headers": []})
         await send({"type": "http.response.body", "body": b""})
 
     def fake_create_app(settings):
+        order.append("create_app")
         captured.append(settings)
         return app
 
     def fake_prepare():
+        order.append("prepare")
         apps.ready = True
 
     monkeypatch.setattr(apps, "ready", False)
@@ -274,7 +282,7 @@ def test_the_entrypoint_boots_django_then_reads_both_database_stores(tmp_path, m
     finally:
         apps.ready = True
 
+    assert order == ["prepare", "create_app"]
     assert captured, "create_app was never called"
-    assert captured[0].disabled_categories() == ["sleep"]
-    assert captured[0].strong_api_token is not None
-    assert captured[0].strong_api_token.get_secret_value() == stored
+    assert captured[0].disabled_categories() == []
+    assert captured[0].strong_api_token is None

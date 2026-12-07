@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 
 import pytest
-from helpers import FakeSource, make_settings, write_settings
+from helpers import FakeSource, make_settings, owner, write_settings
 
 from health_mcp import priority
 from health_mcp.config import load_settings
@@ -30,7 +30,7 @@ def run(coro):
 def disabled(tmp_path, monkeypatch, off: list[str]):
     monkeypatch.chdir(tmp_path)
     write_settings({"categories": {"disabled": off}})
-    return load_settings()
+    return load_settings(owner())
 
 
 def test_the_disabled_list_is_normalised_to_registry_codes(tmp_path, monkeypatch):
@@ -106,7 +106,7 @@ def test_the_configured_order_is_used_and_absent_sources_are_skipped(tmp_path, m
         "priority": {"weight": ["openwearables", "omron"]},
     }
     write_settings(document)
-    settings = load_settings()
+    settings = load_settings(owner())
     omron = FakeSource("omron", weight_points=[("2026-01-01", 79.0), ("2026-01-02", 79.2)])
     ow = FakeSource("openwearables", weight_points=[("2026-01-01", 80.0), ("2026-01-02", 80.2)])
 

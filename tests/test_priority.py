@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 
 import pytest
-from helpers import FakeSource, all_settings, write_settings
+from helpers import FakeSource, all_settings, owner, write_settings
 
 from health_mcp import analysis, priority
 from health_mcp.config import load_settings
@@ -277,7 +277,7 @@ def _metric_names() -> set[str]:
 def _settings(tmp_path, monkeypatch, disabled: list[str]):
     monkeypatch.chdir(tmp_path)
     write_settings({"categories": {"disabled": disabled}})
-    return load_settings()
+    return load_settings(owner())
 
 
 def _stub_server(settings):

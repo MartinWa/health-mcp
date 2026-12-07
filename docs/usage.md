@@ -24,11 +24,24 @@ uv run python manage.py createsuperuser
 Log in at `/accounts/login/`. Sessions are Django's own, stored in the database; there
 is no self-service registration and no password reset by e-mail.
 
+**An account is a whole configuration.** Each account has its own settings document —
+categories, priority, context blocks and the writes allow list — its own source rows with
+its own encrypted tokens, its own built sources and its own cache directory. Nothing on
+`/sources` or `/settings` is shared: two accounts may name the same source with different
+tokens, and neither can read the other's data.
+
+What that means for a client: a bearer token names an account, so the answers it gets
+describe that account's sources and nothing else, and a missing or unknown token is
+refused before any tool runs. stdio, which has no request to take an account from,
+serves the one account `HEALTH_MCP_USER` names — one active account needs no value,
+and with several the process refuses to start and says why.
+[Accounts and tokens](deployment.md#accounts-and-tokens) owns the mechanism.
+
 Five wrong passwords for one username, or from one address, pause sign-in for 15
 minutes, and the right password is refused until the pause ends
 ([django-axes](https://github.com/jazzband/django-axes), DB-backed). `/admin/` is for
-staff only and holds the accounts and the lockout records — nothing else; the server's
-own configuration lives on `/sources` and `/settings`, not in the admin.
+staff only and holds the accounts and the lockout records — nothing else; each
+account's configuration lives on `/sources` and `/settings`, not in the admin.
 
 The site root `/` redirects: to `/settings` when you are signed in, to the login page
 when you are not. `/healthz`, `/static/app.css`, the admin's static files and the
@@ -36,57 +49,59 @@ login and logout views are the only anonymous paths.
 
 ## What the server is
 
-One process serves both halves. In HTTP mode a single ASGI app routes `/mcp` to
-FastMCP and everything else to Django; in stdio mode the same boot path migrates the
-database and then hands the transport to the client. Both transports refuse to start
-without `HEALTH_MCP_SECRET_KEY` and `HEALTH_MCP_ENCRYPTION_KEYS`
-([quick start](../README.md#quick-start)); the boot migrates the database first, so
-even stdio needs them.
+One process serves both halves. In HTTP mode a single ASGI app routes `/mcp` to the MCP
+server of the account the request's token names, and everything else to Django; in stdio
+mode the same boot path migrates the database and then hands one account's server to the
+client. Both transports refuse to start without `HEALTH_MCP_SECRET_KEY` and
+`HEALTH_MCP_ENCRYPTION_KEYS` ([quick start](../README.md#quick-start)); the boot migrates
+the database first, so even stdio needs them.
 
-Accounts, sessions, bearer tokens, source tokens and the settings document all live in
-one SQLite file under the data directory. No environment variable configures a source:
-a source is entered on `/sources` and nowhere else, so a rotated credential cannot hide
-in a `.env` the page does not show.
+Accounts, sessions, bearer tokens, every account's source tokens and every account's
+settings document all live in one SQLite file under the data directory. No environment
+variable configures a source: a source is entered on `/sources` and nowhere else, so a
+rotated credential cannot hide in a `.env` the page does not show.
 
 ## Configuring sources
 
-`/sources` holds one card per upstream: `omron` (omron-data), `openwearables`
-(Open Wearables), `strong` (strong-data) and `records` (health-info). Each card is
-collapsed until you follow its *Edit* link, which opens the form for that one source.
+`/sources` configures the signed-in account's own sources, and holds one card per
+upstream: `omron` (omron-data), `openwearables` (Open Wearables), `strong` (strong-data)
+and `records` (health-info). Each card is collapsed until you follow its *Edit* link,
+which opens the form for that one source.
 
 A card carries:
 
 - **URL** — the upstream API's base URL. Every source needs one.
 - **User ID** (Open Wearables) or **Owner ID** (strong-data) — the identity to read
   as, where the upstream requires one.
-- **Token** — the API token, typed into a password field. It is written to its own
-  database row, encrypted at rest with Fernet under the first key of
+- **Token** — the API token, typed into a password field. It is written to that
+  account's own database row, encrypted at rest with Fernet under the first key of
   `HEALTH_MCP_ENCRYPTION_KEYS`; the settings document itself never holds a token. An
   empty box keeps the token already stored; *Clear the stored token* removes it.
 - **Enabled** — the switch. Saving an enabled source without its required fields is
   refused and names what is missing.
 
-The card head shows one badge: `reachable` or `unreachable` from the running server's
-own status check, `not configured` when the source cannot run, `off` when the switch
-is off, and `unknown` when the check did not answer in time. A stored token the
+The card head shows one badge: `reachable` or `unreachable` from that account's running
+server's own status check, `not configured` when the source cannot run, `off` when the
+switch is off, and `unknown` when the check did not answer in time. A stored token the
 current key ring cannot decrypt reads as `unreadable with this key`, not `set`: this
 happens after the key list was rotated, and the remedy is to enter the token again.
 
-A save reloads the sources live — the running server rebuilds its tool list without a
-restart, and the page answers *Applied. Reconnect the client if it still shows the old
-tools.* A source switched off is skipped, and the reason it is skipped shows up in
-`get_status` under `skipped`.
+A save reloads the sources live — that account's server rebuilds its tool list without a
+restart, and no other account's server changes — and the page answers *Applied. Reconnect
+the client if it still shows the old tools.* A source switched off is skipped, and the
+reason it is skipped shows up in `get_status` under `skipped`.
 
 ## Settings
 
-`/settings` edits the settings document: validated JSON stored in one database row,
-written by this page and by `/sources`, and read by everything else. The page is one
-form with four sections — Categories, Context, Priority, Writes — and a single *Save
-changes* button; *Saving applies the change to the running server.*
+`/settings` edits the signed-in account's settings document: validated JSON in that
+account's own row, written by this page and by `/sources`, and read whenever the server
+serves that account. The page is one form with four sections — Categories, Context,
+Priority, Writes — and a single *Save changes* button; *Saving applies the change to the
+running server.*
 
 ### Categories
 
-Categories are the kinds of data this installation serves. Sixteen codes exist; the
+Categories are the kinds of data this account serves. Sixteen codes exist; the
 page groups them as Body, Activity and sleep, Training, and Records. A ticked box is
 served; unticked means intentionally not recorded.
 
@@ -104,7 +119,7 @@ The spelling `metrics` is accepted as the older name for the same block.
 Context is the health-info half of the same idea: six blocks — `allergies`,
 `conditions`, `injuries`, `checkins`, `environment`, `memory` — each with its own
 tick. Polarity is the opposite of the categories card: here the document stores
-`context.disabled`, and an installation that lists nothing serves every block,
+`context.disabled`, and an account that lists nothing serves every block,
 because a read cannot lose data.
 
 A disabled block makes no request at all: tools that would read it answer
@@ -153,16 +168,22 @@ in both lists and the save is refused.
 ### Saving
 
 A save writes the document and, when the page is `/sources`, the token, in one
-transaction; the running server then reloads the sources and reconciles the
+transaction; that account's running server then reloads its sources and reconciles the
 registered tool list — tools of sources that went away are disabled, tools of new
 ones appear. Clients are told the list changed; reconnect to pick it up.
 A refusal re-renders the page with the reason and changes nothing.
 
 ## Tokens
 
-`/tokens` issues per-user bearer tokens for `/mcp`. Give a token a name you will
-recognise (unique per account, at most 64 characters) and an optional expiry of 1 to
-3650 days; leave the expiry empty for one that does not expire on its own.
+`/tokens` issues the signed-in account's bearer tokens for `/mcp`. Give a token a name
+you will recognise (unique per account, at most 64 characters) and an optional expiry of
+1 to 3650 days; leave the expiry empty for one that does not expire on its own.
+
+A token belongs to the account that issued it and reaches that account's sources and
+nothing else, so issue one per client rather than sharing one between people: revoking it
+stops that one client and leaves the account's other tokens alone. The routing behind
+that — and the environment tokens that name their account instead of being issued here —
+is in [Accounts and tokens](deployment.md#accounts-and-tokens).
 
 Only a SHA-256 digest of the secret and its first 8 characters are stored, so the
 secret exists only in the response that created it: it is shown once, through the
@@ -176,17 +197,20 @@ delete, because the row is the record that the token existed.
 Two transports:
 
 ```sh
-# stdio: the client on the same machine spawns the server
+# stdio: the client on the same machine spawns the server, for the one account
+# HEALTH_MCP_USER names
 uv run python -m health_mcp.server
 
-# streamable HTTP: the container behind a proxy, bearer auth on /mcp
+# streamable HTTP: the container behind a proxy, bearer auth on /mcp, the token's
+# account answering
 # http://127.0.0.1:8000/mcp  with  Authorization: Bearer <secret>
 ```
 
 `/mcp` takes the `Authorization: Bearer` header only. The token is verified against
-the environment digests first (`MCP_BEARER_TOKENS` as `name:sha256hex` pairs, or a
-single `MCP_BEARER_TOKEN` hashed to the name `default`), then against the Token table
-behind `/tokens`; the client id a server log sees is the configured name or
+the environment digests first (`MCP_BEARER_TOKENS`, as `name:sha256hex` entries or
+`name:sha256hex:username` when it has to say whose data it reads, or a single
+`MCP_BEARER_TOKEN` hashed to the name `default`), then against the Token table behind
+`/tokens`; the client id a server log sees is the configured name or
 `username:token-name`. Anonymous access is limited to `/healthz` and the static and
 login paths. `MCP_PATH` defaults to `/mcp` and may not shadow the Django pages.
 
@@ -217,10 +241,11 @@ subset:
 
 When data looks stale, call `refresh_cache`. Cached responses are fresh for 5
 minutes — a fixed policy, not a setting — and `refresh_cache` clears one source's
-namespace (`source: "all"` clears every one); the next query re-fetches. It is the
-one destructive tool, and its annotations say so. `get_data_quality` reports, per
-source, how old the newest cached entry is against that 5-minute window, which is a
-hint about freshness and not a promise about the entry a particular query will read.
+namespace in the caller's own cache (`source: "all"` clears every one of them, and no
+other account's files); the next query re-fetches. It is the one destructive tool, and
+its annotations say so. `get_data_quality` reports, per source, how old the newest
+cached entry is against that 5-minute window, which is a hint about freshness and not a
+promise about the entry a particular query will read.
 
 Two fields tell you what a setting removed rather than what failed:
 

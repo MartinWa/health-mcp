@@ -12,7 +12,7 @@ from django.utils import timezone
 
 from health_mcp.config import hash_token
 from health_mcp.mcp_auth import DatabaseTokenVerifier
-from health_mcp.web.models import issue, revoke, token_identity
+from health_mcp.web.models import issue, revoke, token_identity_for
 
 # The token check reads the table from a worker thread, so each test commits.
 pytestmark = pytest.mark.django_db(transaction=True)
@@ -30,8 +30,9 @@ def member() -> User:
 
 
 @pytest.fixture
-def verifier() -> DatabaseTokenVerifier:
-    return DatabaseTokenVerifier({ENV_NAME: hash_token(ENV_TOKEN)})
+def verifier(member: User) -> DatabaseTokenVerifier:
+    """One account's verifier: its environment digest, and the rows the table holds for it."""
+    return DatabaseTokenVerifier({ENV_NAME: hash_token(ENV_TOKEN)}, account=member)
 
 
 def verify(verifier: DatabaseTokenVerifier, token: str):
@@ -89,6 +90,23 @@ def test_a_disabled_account_is_refused(verifier: DatabaseTokenVerifier, member: 
     assert verify(verifier, secret) is None
 
 
+def test_another_accounts_token_is_refused(member: User) -> None:
+    """A verifier serves one account: another account's live token is not a pass."""
+    other = User.objects.create_user("synthetic-other", password=PASSWORD)
+    _token, secret = issue(other, "synthetic-laptop")
+    verifier = DatabaseTokenVerifier({}, account=member)
+
+    assert verify(verifier, secret) is None
+
+
+def test_a_verifier_without_an_account_refuses_every_stored_token(member: User) -> None:
+    """The anonymous server's verifier: no account, so no stored token is ever a pass."""
+    _token, secret = issue(member, "synthetic-laptop")
+    verifier = DatabaseTokenVerifier({})
+
+    assert verify(verifier, secret) is None
+
+
 def test_a_database_error_is_refused_not_raised(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
@@ -97,18 +115,36 @@ def test_a_database_error_is_refused_not_raised(
     """`InterfaceError` is a sibling of `DatabaseError`, and both have to end as a 401."""
     from django.db import InterfaceError
 
-    def unusable(digest: str) -> str | None:
+    def unusable(digest: str, account_pk: int) -> str | None:
         raise InterfaceError("connection already closed")
 
-    monkeypatch.setattr("health_mcp.web.models.token_identity", unusable)
+    monkeypatch.setattr("health_mcp.web.models.token_identity_for", unusable)
 
     with caplog.at_level(logging.WARNING):
         assert verify(verifier, WRONG) is None
 
-    assert "token table unavailable" in caplog.text
+    assert "was unavailable while authorizing" in caplog.text
 
 
-def test_an_environment_token_asks_the_database_nothing(
+def test_a_failed_account_read_answers_not_active(monkeypatch) -> None:
+    """A liveness check that cannot read the table refuses, not raises.
+
+    A raise here would be a 500 on an environment token whose account cannot be read.
+    """
+    from django.contrib.auth.models import User
+    from django.db import OperationalError
+
+    from health_mcp.mcp_auth import account_is_active
+
+    def unreadable(*args, **kwargs):
+        raise OperationalError("unable to open database file")
+
+    monkeypatch.setattr(User.objects, "filter", unreadable)
+
+    assert account_is_active(1) is False
+
+
+def test_an_environment_token_asks_the_token_table_nothing(
     django_assert_num_queries, verifier: DatabaseTokenVerifier
 ) -> None:
     with django_assert_num_queries(0):
@@ -126,14 +162,16 @@ def test_the_lookup_is_one_indexed_probe_rather_than_a_scan(
     digest = hash_token(secret)
 
     with django_assert_num_queries(1) as captured:
-        assert token_identity(digest) == f"{USER}:synthetic-laptop"
+        assert token_identity_for(digest, member.pk) == f"{USER}:synthetic-laptop"
 
     assert "digest" in captured.captured_queries[0]["sql"]
 
 
-def test_the_lookup_of_an_unknown_digest_is_one_probe(django_assert_num_queries) -> None:
+def test_the_lookup_of_an_unknown_digest_is_one_probe(
+    django_assert_num_queries, member: User
+) -> None:
     with django_assert_num_queries(1):
-        assert token_identity(hash_token(WRONG)) is None
+        assert token_identity_for(hash_token(WRONG), member.pk) is None
 
 
 def test_the_verifier_asks_the_table_once_per_token_and_never_scans_it(
@@ -144,14 +182,14 @@ def test_the_verifier_asks_the_table_once_per_token_and_never_scans_it(
     from health_mcp.web import models
 
     seen: list[str] = []
-    lookup = models.token_identity
+    lookup = models.token_identity_for
 
-    def counted(digest: str) -> str | None:
+    def counted(digest: str, account_pk: int) -> str | None:
         seen.append(digest)
-        return lookup(digest)
+        return lookup(digest, account_pk)
 
-    monkeypatch.setattr("health_mcp.web.models.token_identity", counted)
-    verifier = DatabaseTokenVerifier({})
+    monkeypatch.setattr("health_mcp.web.models.token_identity_for", counted)
+    verifier = DatabaseTokenVerifier({}, account=member)
     _token, secret = issue(member, "synthetic-laptop")
 
     assert verify(verifier, secret) is not None

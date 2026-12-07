@@ -71,10 +71,10 @@ because those are exactly the files the scan must stay quiet about.
 | Path | Contents |
 | --- | --- |
 | `src/health_mcp/server.py` | FastMCP server factory, composite tools, tool selection, the source reload behind a `/sources` save |
-| `src/health_mcp/asgi.py` | The ASGI entrypoint: Django serves the pages, FastMCP serves `MCP_PATH`, one `Gateway` dispatches between them |
+| `src/health_mcp/asgi.py` | The ASGI entrypoint: Django serves the pages, FastMCP serves `MCP_PATH`, and one `Gateway` dispatches a token to the server of the account it names |
 | `src/health_mcp/web/` | The Django app: `settings.py`, `urls.py`, `views.py`, `models.py` (the `Token`, `SourceConfig` and `SettingsRow` tables and the last-administrator guard), `pages.py`, `templates/`, `migrations/` |
 | `src/health_mcp/mcp_auth.py` | The `/mcp` verifier: FastMCP's `TokenVerifier` over the `Token` table and the `MCP_BEARER_TOKENS` digests |
-| `src/health_mcp/runtime.py` | The running FastMCP instance the Django views reach |
+| `src/health_mcp/runtime.py` | The running FastMCP instances, one per account and registered when built, that the Django views reach |
 | `src/health_mcp/sources/` | One module per source, wired through the `MODULES` registry in `__init__.py` and the contract in `base.py` |
 | `src/health_mcp/client.py` | Open Wearables API client |
 | `src/health_mcp/strong_client.py` | `strong-data` API client |
@@ -82,7 +82,7 @@ because those are exactly the files the scan must stay quiet about.
 | `src/health_mcp/store.py` | Cache primitives: paths, one fixed five-minute freshness window, the bounded sweep |
 | `src/health_mcp/analysis.py` | Pure shaping and statistics, no I/O |
 | `src/health_mcp/utils.py` | Date validation, filtering, caps |
-| `src/health_mcp/config.py` | The one settings loader: the settings document in `SettingsRow`, its save, the env/`_FILE`/document precedence, the legacy import |
+| `src/health_mcp/config.py` | The one settings loader: each account's settings document in its `SettingsRow`, its save, the env/`_FILE`/document precedence, the legacy import |
 | `src/health_mcp/priority.py` | The metric vocabulary, the per-day source resolver, the disabled-category filter; pure |
 | `src/health_mcp/tools.py` | Tool-name generator for docs and agent config |
 | `src/health_mcp/ui.py`, `log.py` | The stylesheet served at `/static/app.css`; JSON log configuration |
@@ -110,6 +110,18 @@ CI never runs it.
 it scans every module under `src/health_mcp/` for write verbs and fails the build if a
 read becomes a write. Only `sibling.py` and `sources/records.py` may name `post`, and
 nothing anywhere may name `PUT`, `PATCH`, `DELETE`, `urlopen` or a raw socket.
+
+Two accounts are an ordinary fixture, so a test says which account it acts as. `owner()`
+in `tests/helpers.py` returns that account, creating it on first use, and
+`write_settings` stores the document on its row: a test that needs settings or tokens
+asks `owner("<name>")` for the account they belong to rather than writing for "the
+installation". `tests/test_isolation.py` and `tests/test_loader_isolation.py` check the
+storage half — one account's document and tokens never reach another's.
+
+Per-account servers are driven end to end through `Gateway` with `httpx.ASGITransport`:
+`tests/test_identity.py` builds the real app, runs every server's lifespan, and asks two
+accounts' tokens the same question over `/mcp`, so a source, a switch or a cache file that
+belongs to one account must be invisible to the other.
 
 ## Sources architecture
 
@@ -140,19 +152,20 @@ Nothing updates or deletes.
 
 A plain setting takes the first of its environment variable, the same name in the
 gitignored `.env`, then a `<NAME>_FILE` companion; a blank value counts as unset. The
-switches — categories, priority, writes and context — come from the settings document
-stored in the `SettingsRow` database row, which no environment variable reaches. Source
-fields are the one exception: the environment does not
-reach them at all, so a source's url and ids come from the document, its token from the
-encrypted `SourceConfig` row, and `/sources` is the only place either is entered.
+switches — categories, priority, writes and context — come from one account's settings
+document, stored in that account's `SettingsRow`, which no environment variable reaches.
+Source fields are the one exception: the environment does not reach them at all, so a
+source's url and ids come from the document, its token from that account's encrypted
+`SourceConfig` row, and `/sources` is the only place either is entered.
 
 The document is validated by the pydantic `SettingsDocument` in `config.py` and written
-only by `/sources`, `/settings` and the admin. A `settings.json` left by an older
-version (`data/settings.json`, or the path in `HEALTH_MCP_SETTINGS`) is imported into
-the row on the first read while no row exists, then deleted; a malformed file, or one
-that does not read back equal, is left in place with an error, and a token in it is
-dropped — tokens are not imported and are entered again on `/sources`. A retired
-`cache_ttl_hours` key in a stored document is dropped on read with one warning.
+only by `/sources` and `/settings`, always for the signed-in account. A
+`settings.json` left by an older version (`data/settings.json`, or the path in
+`HEALTH_MCP_SETTINGS`) is imported into an account's row on the first read while that
+account has no row, then deleted; a malformed file, or one that does not read back equal,
+is left in place with an error, and a token in it is dropped — tokens are not imported
+and are entered again on `/sources`. A retired `cache_ttl_hours` key in a stored document
+is dropped on read with one warning.
 
 ## Definition of done
 
