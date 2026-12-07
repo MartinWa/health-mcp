@@ -186,9 +186,11 @@ class RecordsSource:
         `get_profile` asks for these blocks on every turn, so an uncached read would be five
         requests a minute for an answer that has not changed. A create drops the namespace.
         A read cut short is not cached: one composite's tight deadline must not become the
-        next caller's five-minute answer. An empty read is cached unless the caller says
-        otherwise, because for a block that holds no window an empty answer is stable, while
-        a window whose sync has not landed must not be pinned as truth.
+        next caller's five-minute answer. An empty read is cached by default: a constraint
+        block holds no window, and a check-in or memory row arrives by authoring, so empty
+        stays empty until someone writes. The measurement readers pass `cache_empty=False`,
+        because their window is filled by a sync and an empty answer may be that sync not
+        having landed yet.
         """
         key = self._key(path, params)
         cached = self.cache.read_json(self.cache_namespace, key)

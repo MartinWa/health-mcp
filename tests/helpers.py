@@ -260,11 +260,10 @@ def records_source(
 
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path.rstrip("/")
+        registry_route = path.endswith("/metrics")
         for suffix, body in routes.items():
             if path.endswith(suffix):
-                declared = (
-                    frozenset() if suffix.rstrip("/").endswith("metrics") else COLLECTION_QUERY
-                )
+                declared = frozenset() if registry_route else COLLECTION_QUERY
                 unknown = sorted(set(request.url.params) - declared)
                 if unknown:
                     return httpx.Response(
@@ -283,7 +282,7 @@ def records_source(
                 if isinstance(value, list):
                     page = (
                         {"metrics": value, "count": len(value)}
-                        if path.endswith("/metrics")
+                        if registry_route
                         else {
                             "items": value,
                             "count": len(value),
