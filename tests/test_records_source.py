@@ -1127,3 +1127,15 @@ def test_vocabulary_names_a_service_that_does_not_serve_it(tmp_path):
     assert asked == ["/api/v1/vocabulary"]
     assert "/api/v1/vocabulary" in out["error"]
     assert out["source"] == "records"
+
+
+def test_vocabulary_lets_a_real_fault_raise_rather_than_calling_it_upstream(tmp_path):
+    """Only `SiblingError` means the service answered; a fault in this read must not wear it."""
+
+    def bug(_request):
+        raise TypeError("a fault in this code, not in health-info")
+
+    source = records_source(tmp_path, {"vocabulary": bug})
+
+    with pytest.raises(TypeError):
+        run(source.get_vocabulary())

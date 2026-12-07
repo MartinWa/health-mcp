@@ -818,19 +818,21 @@ class RecordsSource:
         """The closed value sets health-info publishes, in that service's own words.
 
         `enums` is keyed by registry tuple (`EVENT_KIND`, `INJURY_STATUS`, …) rather than by the
-        field that accepts one, so a value a write refused can be looked up here instead of
-        guessed. The answer carries the `contract_version` and `registry_version` it was
-        published at. Forwarded whole: reshaping it here would be a second vocabulary to keep
-        in step with the first.
+        field that accepts one. The ones a write here has to satisfy: `events.kind` is
+        `EVENT_KIND`, `conditions.status` is `CONDITION_STATUS`, `injuries.status` is
+        `INJURY_STATUS`, `doses.status` is `DOSE_STATUS`, `appointments.status` is
+        `APPOINTMENT_STATUS` and `memory.kind` is `MEMORY_KIND`. The answer carries the
+        `contract_version` and `registry_version` it was published at. Forwarded whole:
+        reshaping it here would be a second vocabulary to keep in step with the first.
         """
         try:
             payload = await self._get("vocabulary")
         except SiblingNotFound:
             # Not a per-row read, so a 404 here means this health-info predates the route.
             return self._error(SiblingNotFound("health-info does not serve /api/v1/vocabulary"))
-        except Exception as exc:
+        except SiblingError as exc:
             return self._error(exc)
-        return {"source": self.NAME, **payload}
+        return {**payload, "source": self.NAME}
 
     def tools(self) -> list[Any]:
         return [

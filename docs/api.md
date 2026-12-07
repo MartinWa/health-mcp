@@ -279,7 +279,8 @@ into one health-info collection; it never updates and never deletes.
 - `pinned` in a `memory` row is refused: pinning is the owner's own gesture.
 - A value from a closed set is whatever `get_vocabulary` lists for that registry tuple,
   and the tuple is not named after the field that uses it: an event's `kind` is
-  `EVENT_KIND`. Read the set first; a guessed value costs a `422`.
+  `EVENT_KIND`, an injury's `status` is `INJURY_STATUS`, a dose's `status` is
+  `DOSE_STATUS`. Read the set first; a guessed value costs a `422`.
 - A `measurements` row is validated locally against health-info's metric registry
   before anything is sent: an unknown code, or a shape (`log` vs `panel`) the
   registry does not allow for that code, is refused here, naming the field. An

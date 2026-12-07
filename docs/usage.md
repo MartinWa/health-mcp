@@ -291,9 +291,12 @@ kept apart because one is a filter and the other is a page ceiling.
 
 `get_vocabulary` answers the closed sets health-info publishes: `enums` keyed by
 registry tuple (`EVENT_KIND`, `INJURY_STATUS`, …), the `units` a metric is stored in,
-and the check-in `anchors`. The tuple is not named after the field that accepts one,
-so an event's `kind` is checked against `EVENT_KIND`; read the set rather than guess a
-value and pay for a `422`. It is forwarded as that service publishes it, so the
+and the check-in `anchors`. The tuple is not named after the field that accepts one:
+`events.kind` is checked against `EVENT_KIND`, `conditions.status` against
+`CONDITION_STATUS`, `injuries.status` against `INJURY_STATUS`, `doses.status` against
+`DOSE_STATUS`, `appointments.status` against `APPOINTMENT_STATUS` and `memory.kind`
+against `MEMORY_KIND`; read the set rather than guess a value and pay for a `422`. It
+is forwarded as that service publishes it, so the
 `contract_version` and `registry_version` it stamps on the document arrive with it and a
 value refused elsewhere can be checked against the version in hand.
 
