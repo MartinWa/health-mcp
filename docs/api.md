@@ -116,6 +116,10 @@ omron-data tools (`omron` source):
 `get_weight_trend`, `get_body_composition` and `get_blood_pressure` are the per-day
 resolver's own tools: whatever their nominal source, their weight, body-fat and
 blood-pressure figures come from the configured priority order across sources.
+`get_weight_trend` and `get_blood_pressure` register whenever any enabled source
+supplies the metric (weight: Open Wearables, health-info, omron-data; blood
+pressure: health-info, omron-data); `get_body_composition` registers only with
+omron-data, whose body panel it reads.
 
 ## Answer conventions
 

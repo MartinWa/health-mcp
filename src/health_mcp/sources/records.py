@@ -37,6 +37,10 @@ EXPOSURE: dict[str, frozenset[str]] = {
     "get_labs": frozenset({"health-coach"}),
     "get_health_timeline": AGENTS_ALL,
     "get_memory": AGENTS_ALL,
+    # The merged blood-pressure and weight-trend tools draw on this source's
+    # SERIES, so records alone registers them.
+    "get_blood_pressure": AGENTS_ALL,
+    "get_weight_trend": AGENTS_ALL,
 }
 
 # Logged measurements, which is what the composites resolve against omron-data: a blood

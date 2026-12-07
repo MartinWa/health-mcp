@@ -45,6 +45,8 @@ CLAMP_NOTE = (
 EXPOSURE: dict[str, frozenset[str]] = {
     "get_blood_pressure": AGENTS_ALL,
     "get_body_composition": AGENTS_ALL,
+    # Omron supplies body weight, so an omron-only install registers the merged trend.
+    "get_weight_trend": AGENTS_ALL,
 }
 
 SERIES: frozenset[str] = frozenset({"blood_pressure", "body_fat_pct", "body_weight"})
