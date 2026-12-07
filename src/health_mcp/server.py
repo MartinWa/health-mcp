@@ -33,7 +33,7 @@ from .config import (
     read_setting,
 )
 from .log import configure_logging
-from .sources.base import AGENTS_ALL, DateStr, Source
+from .sources.base import AGENTS_ALL, DateStr, MaxPoints, SeriesFlag, Source
 from .sources.openwearables import OpenWearablesSource
 from .sources.records import RecordsSource
 from .sources.strong import StrongSource
@@ -106,12 +106,13 @@ WEIGHT_TREND_DESCRIPTION = (
     "Weight trend in kg over the merged daily series: the first source in the priority "
     "order wins a day, and `seams`, `switches`, `order` and `rows_by_source` say where the "
     "series changes source and what each source returned. For the rest of the body panel "
-    "use get_body_composition."
+    "use get_body_composition, where that tool is registered."
 )
 BODY_COMPOSITION_DESCRIPTION = (
     "Body composition over a dated window, per metric, in kg and %: first, last and the "
     "change between them. Weight and body fat come from the merged series, so they agree "
-    "with get_weight_trend. For one undated snapshot use get_body."
+    "with get_weight_trend. For one undated snapshot use get_body, where that tool is "
+    "registered."
 )
 BLOOD_PRESSURE_DESCRIPTION = (
     "Blood-pressure readings in a window, one source per day by the configuration's "
@@ -1745,8 +1746,32 @@ def create_server(
         """Clear cached API responses. The next query re-fetches."""
         return compose_refresh(built, source)
 
+    # The two resolver-only tools: their answers need no owning source tool, so
+    # apply_tools registers them once any built source supplies the metric.
+    async def get_blood_pressure(start_date: DateStr, end_date: DateStr) -> dict[str, Any]:
+        return await merged_blood_pressure(built, settings, start_date, end_date)
+
+    async def get_weight_trend(
+        start_date: DateStr,
+        end_date: DateStr,
+        include_series: SeriesFlag = False,
+        max_points: MaxPoints = None,
+    ) -> dict[str, Any]:
+        return await merged_weight_trend(
+            built,
+            settings,
+            start_date,
+            end_date,
+            include_series=bool(include_series),
+            max_points=max_points,
+        )
+
+    get_blood_pressure.__doc__ = BLOOD_PRESSURE_DESCRIPTION
+    get_weight_trend.__doc__ = WEIGHT_TREND_DESCRIPTION
+
     def resolved_tool(tool: Any) -> Any:
-        """Align source weight tools with the per-day resolver."""
+        """Wrap a source tool whose answer still needs the source: only the merged body
+        panel, which reads omron's panel for weight and body fat."""
         if tool.__name__ == "get_body_composition":
             sig = inspect.signature(tool)
 
@@ -1764,40 +1789,6 @@ def create_server(
 
             merge.__doc__ = BODY_COMPOSITION_DESCRIPTION
             return merge
-        if tool.__name__ == "get_blood_pressure":
-            sig = inspect.signature(tool)
-
-            @functools.wraps(tool)
-            async def pressure(*args: Any, **kwargs: Any) -> dict[str, Any]:
-                bound = sig.bind(*args, **kwargs)
-                bound.apply_defaults()
-                return await merged_blood_pressure(
-                    built,
-                    settings,
-                    bound.arguments["start_date"],
-                    bound.arguments["end_date"],
-                )
-
-            pressure.__doc__ = BLOOD_PRESSURE_DESCRIPTION
-            return pressure
-        if tool.__name__ == "get_weight_trend":
-            sig = inspect.signature(tool)
-
-            @functools.wraps(tool)
-            async def trend(*args: Any, **kwargs: Any) -> dict[str, Any]:
-                bound = sig.bind(*args, **kwargs)
-                bound.apply_defaults()
-                return await merged_weight_trend(
-                    built,
-                    settings,
-                    bound.arguments["start_date"],
-                    bound.arguments["end_date"],
-                    include_series=bool(bound.arguments.get("include_series", False)),
-                    max_points=bound.arguments.get("max_points"),
-                )
-
-            trend.__doc__ = WEIGHT_TREND_DESCRIPTION
-            return trend
         return tool
 
     def apply_tools() -> None:
@@ -1812,10 +1803,24 @@ def create_server(
         wanted: dict[str, tuple[Any, Any]] = {}
         for name in sorted(built):
             for tool in built[name].tools():
+                # The merged versions below own these two names.
+                if tool.__name__ in ("get_blood_pressure", "get_weight_trend"):
+                    continue
                 wanted[tool.__name__] = (
                     tool,
                     _selection(resolved_tool(tool), settings),
                 )
+        series = set().union(*(getattr(source, "SERIES", frozenset()) for source in built.values()))
+        if "blood_pressure" in series:
+            wanted["get_blood_pressure"] = (
+                get_blood_pressure,
+                _selection(get_blood_pressure, settings),
+            )
+        if "body_weight" in series:
+            wanted["get_weight_trend"] = (
+                get_weight_trend,
+                _selection(get_weight_trend, settings),
+            )
         if settings.writes_enabled() and isinstance(built.get("records"), RecordsSource):
             wanted["health_info_create"] = (write_tool, _selection(write_tool, settings))
         for name in sorted(registered - set(wanted)):

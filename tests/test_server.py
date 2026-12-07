@@ -94,6 +94,15 @@ def test_openwearables_only_install_registers_no_lifting_tools(tmp_path):
     assert "get_lifting_summary" not in names
 
 
+def test_records_only_install_registers_the_merged_blood_pressure_and_weight_tools(tmp_path):
+    records = records_source(tmp_path, {})
+    names = registered(create_server(records_settings(tmp_path), sources={"records": records}))
+    assert "get_blood_pressure" in names
+    assert "get_weight_trend" in names
+    # Body composition still needs omron's panel answer, so it stays owner-gated.
+    assert "get_body_composition" not in names
+
+
 def test_no_sources_still_builds_a_server_that_can_answer_status(tmp_path):
     mcp = create_server(make_settings(tmp_path))
     names = registered(mcp)
@@ -538,6 +547,33 @@ def test_a_failed_reload_leaves_the_previous_sources_in_place(tmp_path, monkeypa
     names = registered(mcp)
     assert "get_lifting_summary" not in names
     assert settings.omron_api_token.get_secret_value() == "omron-token"
+
+
+# A reload reads the row from a worker thread, which a wrapping test transaction blocks.
+@pytest.mark.django_db(transaction=True)
+def test_the_merged_pair_follows_the_enabled_sources_across_reloads(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    write_settings({"sources": {"records": {"url": "https://records.test"}}})
+    set_source_config(owner(), "records", token="records-token")
+    mcp = create_server(records_settings(tmp_path))
+
+    names = registered(mcp)
+    assert "get_blood_pressure" in names
+    assert "get_weight_trend" in names
+
+    write_settings({"sources": {"strong": {"url": "https://strong.test"}}})
+    set_source_config(owner(), "strong", token="strong-token")
+    run(mcp.reload_sources(owner()))
+    names = registered(mcp)
+    assert "get_blood_pressure" not in names
+    assert "get_weight_trend" not in names
+    assert "get_lifting_summary" in names
+
+    write_settings({"sources": {"records": {"url": "https://records.test"}}})
+    run(mcp.reload_sources(owner()))
+    names = registered(mcp)
+    assert "get_blood_pressure" in names
+    assert "get_weight_trend" in names
 
 
 def test_weight_goal_progress_no_longer_needs_openwearables(tmp_path):

@@ -656,7 +656,8 @@ class OpenWearablesSource:
         `averaged` resting HR (bpm) and HRV (ms) over `average_period` days, and `latest`
         point readings from the last `latest_window_hours`. It carries no measurement time
         for the panel and no series. For a dated window with per-metric change use
-        get_body_composition, and for a weight series use get_weight_trend.
+        get_body_composition, where that tool is registered, and for a weight series
+        use get_weight_trend.
         """
         try:
             key = f"body-{average_period}-{latest_window_hours}"
