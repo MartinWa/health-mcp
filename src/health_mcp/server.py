@@ -120,6 +120,13 @@ BLOOD_PRESSURE_DESCRIPTION = (
     "morning vs evening, with `order` and `rows_by_source` showing which source owned "
     "which day."
 )
+MEASUREMENT_TREND_DESCRIPTION = (
+    "One metric's per-day series over the merged series, for a metric with no tool of its "
+    "own (`waist_cm`): the first source in the priority order wins a day, and `order`, "
+    "`rows_by_source`, `failed_sources` and `unavailable_sources` say what each source did. "
+    "An unknown metric answers with the codes this install serves. Weight and body fat keep "
+    "their own merged tools, which read the same rule."
+)
 
 # A read earns its own tool when the owner asks for it by name; everything else is a block
 # inside the tool whose question it is background for.
@@ -386,6 +393,9 @@ def weight_block(
 
 
 PANEL_METRICS: dict[str, str] = {"body_weight": "kg", "body_fat_pct": "%"}
+# The unit the merged trend states for a series the resolver answers directly. Wider than
+# PANEL_METRICS on purpose: a metric here is not a body-panel metric the panel must replace.
+SERIES_UNITS: dict[str, str] = {**PANEL_METRICS, "waist_cm": "cm"}
 
 
 async def merged_panel_metric(
@@ -415,7 +425,7 @@ async def merged_panel_metric(
     ]
     shaped = A.body_composition(
         rows,
-        {metric: PANEL_METRICS[metric]},
+        {metric: SERIES_UNITS.get(metric)},
         settings.tz,
         include_series=include_series,
         max_points=max_points,
@@ -530,6 +540,69 @@ async def merged_weight_trend(
     out["period"] = {"start": start_date, "end": end_date}
     if truncated:
         out["fetch_truncated"] = {"weight": True}
+    return out
+
+
+async def merged_measurement_trend(
+    sources: Mapping[str, Source],
+    settings: Settings,
+    metric: str,
+    start_date: str,
+    end_date: str,
+    include_series: bool = False,
+    max_points: int | None = None,
+) -> dict[str, Any]:
+    """One metric's daily series from the resolver, whatever source holds it.
+
+    The allowed set is the per-day metrics the built sources declare that this tool can
+    actually answer — those with a unit — so a metric whose reading is a panel is refused
+    by name instead of answered with an empty window. The block keeps the body panel's
+    shape, which is what makes a switched-off category drop it whole.
+    """
+    try:
+        validate_range(start_date, end_date)
+    except ValueError as exc:
+        return {"error": str(exc)}
+    declared = {
+        name for source in sources.values() for name in getattr(source, "SERIES", frozenset())
+    }
+    allowed = sorted(set(SERIES_UNITS) & declared)
+    code = priority.normalise(metric)
+    if code is None or code not in allowed:
+        return {
+            "error": f"{metric} is not a per-day series these sources serve",
+            "allowed": allowed,
+        }
+    if code in settings.disabled_categories():
+        return {
+            "error": (
+                f"{code} is intentionally not recorded: it is switched off on the settings page"
+            ),
+            "reason": "disabled",
+        }
+    resolved, block, truncated = await merged_panel_metric(
+        sources,
+        code,
+        start_date,
+        end_date,
+        settings,
+        include_series=include_series,
+        max_points=max_points or settings.default_max_points,
+    )
+    out: dict[str, Any] = {
+        "period": {"start": start_date, "end": end_date},
+        "metric": code,
+        "metrics": {code: block} if block is not None else {},
+        "order": resolved["order"],
+        "rows_by_source": resolved["rows_by_source"],
+    }
+    if block is None:
+        out["note"] = "no readings in this range from the sources the priority order names"
+    for key in ("failed_sources", "unavailable_sources"):
+        if key in resolved:
+            out[key] = resolved[key]
+    if truncated:
+        out["fetch_truncated"] = True
     return out
 
 
@@ -1766,8 +1839,28 @@ def create_server(
             max_points=max_points,
         )
 
+    async def get_measurement_trend(
+        metric: Annotated[
+            str, Field(description="A per-day metric code, e.g. waist_cm or body_weight.")
+        ],
+        start_date: DateStr,
+        end_date: DateStr,
+        include_series: SeriesFlag = False,
+        max_points: MaxPoints = None,
+    ) -> dict[str, Any]:
+        return await merged_measurement_trend(
+            built,
+            settings,
+            metric,
+            start_date,
+            end_date,
+            include_series=bool(include_series),
+            max_points=max_points,
+        )
+
     get_blood_pressure.__doc__ = BLOOD_PRESSURE_DESCRIPTION
     get_weight_trend.__doc__ = WEIGHT_TREND_DESCRIPTION
+    get_measurement_trend.__doc__ = MEASUREMENT_TREND_DESCRIPTION
 
     def resolved_tool(tool: Any) -> Any:
         """Wrap a source tool whose answer still needs the source: only the merged body
@@ -1820,6 +1913,11 @@ def create_server(
             wanted["get_weight_trend"] = (
                 get_weight_trend,
                 _selection(get_weight_trend, settings),
+            )
+        if "waist_cm" in series:
+            wanted["get_measurement_trend"] = (
+                get_measurement_trend,
+                _selection(get_measurement_trend, settings),
             )
         if settings.writes_enabled() and isinstance(built.get("records"), RecordsSource):
             wanted["health_info_create"] = (write_tool, _selection(write_tool, settings))

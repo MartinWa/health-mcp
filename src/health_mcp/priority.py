@@ -269,6 +269,7 @@ ORDER: dict[str, tuple[str, ...]] = {
     "body_fat_pct": ("omron", "records"),
     "body_weight": ("omron", "openwearables", "records"),
     "blood_pressure": ("omron", "records"),
+    "waist_cm": ("records",),
 }
 
 _ALIASES: dict[str, str] = {code: code for code in CODES} | {
