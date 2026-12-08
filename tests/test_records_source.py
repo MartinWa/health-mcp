@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 
 import httpx
 import pandas as pd
 import pytest
-from helpers import make_settings, paged, records_source
+from helpers import make_settings, paged, records_envelope, records_source
 
+from health_mcp.config import WRITE_COLLECTIONS
 from health_mcp.sibling import MAX_PAGE_SIZE, SiblingValidationError
 from health_mcp.sources import records as records_module
+from health_mcp.sources.records import WRITE_FIELDS
 from health_mcp.utils import today_local
 
 
@@ -1074,3 +1077,166 @@ def test_a_dose_naming_only_its_taken_time_still_closes_the_slot(tmp_path):
     out = run(source.get_medicine_logs("2026-11-01", "2026-11-02"))
 
     assert [row["status"] for row in out["slots"]] == ["taken"]
+
+
+# -- the vocabulary a write has to satisfy --------------------------------------------
+
+
+def test_vocabulary_forwards_every_block_with_the_version_it_was_published_at(tmp_path):
+    published = {
+        "contract_version": "1.4",
+        "registry_version": 4,
+        "enums": {"EVENT_KIND": ["visit", "procedure"], "INJURY_STATUS": ["active", "resolved"]},
+        "units": {"display": {"kg": "kg"}, "aliases": {"kilogram": "kg"}},
+        "context": {"posture": ["sitting", "standing"], "fasted": ["true", "false"]},
+        "anchors": {"energy": ["spent", "fresh"]},
+    }
+    source = records_source(tmp_path, {"vocabulary": published})
+
+    out = run(source.get_vocabulary())
+
+    for block, value in published.items():
+        assert out[block] == value
+    assert out["source"] == "records"
+
+
+def test_vocabulary_pairs_a_writable_field_with_the_tuple_that_checks_it(tmp_path):
+    """The tuple is not named after the field, and two fields named `side` differ."""
+    source = records_source(tmp_path, {"vocabulary": {"enums": {}}})
+
+    out = run(source.get_vocabulary())
+
+    write_fields = out["write_fields"]
+    assert write_fields["measurements.context.side"] == "SIDE"
+    assert write_fields["injuries.side"] == "BODY_SIDE"
+    assert write_fields["conditions.severity"] == "SEVERITY"
+
+
+def test_write_fields_pairs_every_writable_enum_field():
+    """Pinned whole: a dropped or renamed pairing silently costs a `422` on a legal value.
+
+    `appointments.status` and `memory.status` are on health-info's model but not in its write
+    schema, so pairing them would send a caller into a `422`.
+    """
+    assert WRITE_FIELDS == {
+        "goals.direction": "GOAL_DIRECTION",
+        "goals.status": "GOAL_STATUS",
+        "events.kind": "EVENT_KIND",
+        "conditions.since_precision": "DATE_PRECISION",
+        "conditions.status": "CONDITION_STATUS",
+        "conditions.severity": "SEVERITY",
+        "injuries.area": "BODY_AREAS",
+        "injuries.side": "BODY_SIDE",
+        "injuries.since_precision": "DATE_PRECISION",
+        "injuries.status": "INJURY_STATUS",
+        "injuries.limits[].kind": "LIMIT_KIND",
+        "injuries.limits[].pattern": "MOVEMENT_PATTERNS",
+        "doses.status": "DOSE_STATUS",
+        "measurements.context.posture": "POSTURE",
+        "measurements.context.side": "SIDE",
+        "symptoms.interference": "SYMPTOM_INTERFERENCE",
+        "symptoms.body_area": "BODY_AREAS",
+        "symptoms.side": "BODY_SIDE",
+        "memory.kind": "MEMORY_KIND",
+    }
+    assert {field.split(".", 1)[0] for field in WRITE_FIELDS} <= set(WRITE_COLLECTIONS)
+
+
+def test_a_write_does_not_drop_the_cached_vocabulary(tmp_path):
+    """/vocabulary is the registry document, not rows: a POST cannot change it."""
+    asked = {"count": 0}
+
+    def vocabulary(_request):
+        asked["count"] += 1
+        return {"registry_version": 1, "enums": {"EVENT_KIND": ["visit"]}}
+
+    def created(_request):
+        return httpx.Response(201, json=records_envelope(item={"id": 7}))
+
+    source = records_source(tmp_path, {"vocabulary": vocabulary, "memory": created})
+
+    first = run(source.get_vocabulary())
+    run(source.create_record("memory", {"claim": "synthetic"}))
+    second = run(source.get_vocabulary())
+
+    assert first == second
+    assert asked["count"] == 1
+
+
+def test_one_unremovable_cache_file_does_not_stop_the_sweep(tmp_path, monkeypatch):
+    """A locked file must not leave every other read stale until the TTL expires."""
+    source = records_source(tmp_path, {})
+    directory = source.cache.namespace_dir(source.cache_namespace)
+    (directory / "first.json").write_text("{}")
+    (directory / "second.json").write_text("{}")
+    real = Path.unlink
+
+    def stubborn(self: Path, *args: object, **kwargs: object) -> None:
+        if self.name == "first.json":
+            raise PermissionError("locked by something else")
+        real(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "unlink", stubborn)
+
+    assert source._invalidate() == 1
+    assert (directory / "first.json").exists()
+    assert not (directory / "second.json").exists()
+
+
+def test_a_repeated_vocabulary_read_asks_upstream_once(tmp_path):
+    asked: list[str] = []
+
+    def vocabulary(request):
+        asked.append(str(request.url))
+        return {"enums": {"EVENT_KIND": ["visit"]}}
+
+    source = records_source(tmp_path, {"vocabulary": vocabulary})
+
+    first = run(source.get_vocabulary())
+    second = run(source.get_vocabulary())
+
+    assert first == second
+    assert len(asked) == 1
+
+
+def test_vocabulary_names_a_service_that_does_not_serve_it(tmp_path):
+    """An older health-info answers 404; the tool says which route is missing."""
+    asked: list[str] = []
+
+    def missing(request):
+        asked.append(request.url.path)
+        return httpx.Response(
+            404, json=records_envelope(error={"code": "not_found", "message": "no route"})
+        )
+
+    source = records_source(tmp_path, {"vocabulary": missing})
+
+    out = run(source.get_vocabulary())
+
+    assert asked == ["/api/v1/vocabulary"]
+    assert "/api/v1/vocabulary" in out["error"]
+    assert out["source"] == "records"
+
+
+def test_vocabulary_lets_a_real_fault_raise_rather_than_calling_it_upstream(tmp_path):
+    """A bug in this read is neither health-info answering nor the disk refusing."""
+
+    def bug(_request):
+        raise TypeError("a fault in this code, not in health-info")
+
+    source = records_source(tmp_path, {"vocabulary": bug})
+
+    with pytest.raises(TypeError):
+        run(source.get_vocabulary())
+
+
+def test_vocabulary_answers_a_cache_fault_without_blaming_health_info(tmp_path):
+    """A cache directory it cannot use is not the source being unavailable."""
+    (tmp_path / "cache").mkdir()
+    (tmp_path / "cache" / "records").write_text("not a directory")
+    source = records_source(tmp_path, {"vocabulary": {"enums": {}}})
+
+    out = run(source.get_vocabulary())
+
+    assert out["cache_fault"] is True
+    assert "records" in out["error"]

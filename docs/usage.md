@@ -289,6 +289,21 @@ or `pinned`. It keeps at most 25 rows; `truncated` means this read kept fewer ro
 than it matched and `fetch_truncated` means upstream had more pages, and the two are
 kept apart because one is a filter and the other is a page ceiling.
 
+`get_vocabulary` answers the closed values health-info publishes. `enums` is keyed by
+registry tuple, never by the field that accepts one, so the answer carries
+`write_fields` — the field-to-tuple pairing for every enum-typed field a write can send,
+not only the obvious ones, because a measurement's `side` is `SIDE` while an injury's is
+`BODY_SIDE`. Look the field up there rather than guess a value and pay a `422`; a field
+that service's write schema refuses, an appointment's `status` among them, is absent by
+design. `units` is `{display, aliases}`: the printed form of a unit and the spellings
+accepted on input, while the unit a metric is stored in is the metric registry's
+business. `context` holds the `posture`, `side` and `fasted` a measurement can record,
+and `fasted` arrives as `"true"`/`"false"` where the body takes a boolean. `anchors`
+labels each check-in field's low and high end rather than listing codes to send. The
+document is forwarded as that service publishes it, so the
+`contract_version` and `registry_version` it stamps on the document arrive with it and a
+value refused elsewhere can be checked against the version in hand.
+
 ## Medicine and the doses that are owed
 
 `get_medicine_logs` answers what was logged, per substance, and `get_medicine_impact`

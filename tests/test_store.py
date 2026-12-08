@@ -145,3 +145,16 @@ def test_cache_info_reports_per_namespace_ages(tmp_path):
     assert info["namespaces"]["strong"]["files"] == 1
     assert info["namespaces"]["strong"]["newest_age_hours"] is not None
     assert info["namespaces"]["openwearables"]["files"] == 0
+
+
+def test_an_unreadable_cache_directory_has_no_age(tmp_path, monkeypatch):
+    """An error answer asks for this age; a broken cache must not make it raise."""
+    store = CacheStore(tmp_path)
+    store.write_json("records", "row", {"value": 1})
+
+    def blocked(self):
+        raise PermissionError("this directory is not readable")
+
+    monkeypatch.setattr("pathlib.Path.iterdir", blocked)
+
+    assert store.namespace_age_hours("records") is None

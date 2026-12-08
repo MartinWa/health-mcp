@@ -161,12 +161,16 @@ class CacheStore:
 
     def namespace_age_hours(self, namespace: str) -> float | None:
         directory = self.root / namespace
-        if not directory.is_dir():
+        try:
+            if not directory.is_dir():
+                return None
+            files = [path for path in directory.iterdir() if path.is_file()]
+            if not files:
+                return None
+            newest = max(path.stat().st_mtime for path in files)
+        except OSError:
+            # An error answer still has to answer; an unreadable directory has no age.
             return None
-        files = [path for path in directory.iterdir() if path.is_file()]
-        if not files:
-            return None
-        newest = max(path.stat().st_mtime for path in files)
         return round((time.time() - newest) / 3600, 2)
 
     def info(self) -> dict[str, Any]:

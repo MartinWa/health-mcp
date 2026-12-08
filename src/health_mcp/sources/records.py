@@ -38,6 +38,8 @@ EXPOSURE: dict[str, frozenset[str]] = {
     "get_labs": frozenset({"health-coach"}),
     "get_health_timeline": AGENTS_ALL,
     "get_memory": AGENTS_ALL,
+    # The enums a write must satisfy, so a caller can check a value before posting one.
+    "get_vocabulary": AGENTS_ALL,
     # The merged blood-pressure, weight-trend and generic trend tools draw on this source's
     # SERIES, so records alone registers them.
     "get_blood_pressure": AGENTS_ALL,
@@ -56,6 +58,36 @@ MEMORY_LIMIT = A.MEMORY_ROWS
 
 # What health-info records about how a reading was taken; `METRIC_CONTEXT_VALUES` upstream.
 CONTEXT_FIELDS: tuple[str, ...] = ("posture", "side", "fasted")
+
+# Which registry tuple checks a writable field. Upstream publishes the tuples on
+# `/vocabulary` but names the field each binds to nowhere on the wire: that pairing is in its
+# model layer's `choices` (`records/models.py`) and, where no model field checks it, in the
+# routers (`measurements.py` for `context`, `injuries.py` for `limits`). Only fields the `*In`
+# write schema accepts are listed: `appointments.status` and `memory.status` are on the
+# model, are not writable, and posting one is a 422. Note the traps a name would get wrong —
+# a measurement's `side` is `SIDE`, an injury's is `BODY_SIDE`, and `conditions.severity` is
+# `SEVERITY`, not `ALLERGY_SEVERITY`.
+WRITE_FIELDS: dict[str, str] = {
+    "goals.direction": "GOAL_DIRECTION",
+    "goals.status": "GOAL_STATUS",
+    "events.kind": "EVENT_KIND",
+    "conditions.since_precision": "DATE_PRECISION",
+    "conditions.status": "CONDITION_STATUS",
+    "conditions.severity": "SEVERITY",
+    "injuries.area": "BODY_AREAS",
+    "injuries.side": "BODY_SIDE",
+    "injuries.since_precision": "DATE_PRECISION",
+    "injuries.status": "INJURY_STATUS",
+    "injuries.limits[].kind": "LIMIT_KIND",
+    "injuries.limits[].pattern": "MOVEMENT_PATTERNS",
+    "doses.status": "DOSE_STATUS",
+    "measurements.context.posture": "POSTURE",
+    "measurements.context.side": "SIDE",
+    "symptoms.interference": "SYMPTOM_INTERFERENCE",
+    "symptoms.body_area": "BODY_AREAS",
+    "symptoms.side": "BODY_SIDE",
+    "memory.kind": "MEMORY_KIND",
+}
 
 
 def configured(settings: Settings) -> bool:
@@ -100,16 +132,23 @@ class RecordsSource:
         return self.cache.refresh(self.cache_namespace)
 
     def _invalidate(self) -> int:
-        """Drop every cached read a create could have changed, but keep the metric registry.
+        """Drop every cached read a create could have changed, but keep what it cannot.
 
-        Append-only upstream and on its own TTL, `/metrics` must not be re-read because a
-        row was written.
+        Append-only upstream, and `/metrics` and `/vocabulary` are the registry document
+        itself rather than rows: a write must not make either be re-read.
         """
-        keep = f"{self._key('metrics', {})}.json"
+        keep = {
+            f"{self._key('metrics', {})}.json",
+            f"{self._key('vocabulary', {})}.json",
+        }
         removed = 0
         for path in self.cache.namespace_dir(self.cache_namespace).iterdir():
-            if path.is_file() and path.name != keep:
-                path.unlink(missing_ok=True)
+            if path.is_file() and path.name not in keep:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    # One file this cannot remove must not leave every other read stale.
+                    continue
                 removed += 1
         self.cache.swept.pop(self.cache_namespace, None)
         return removed
@@ -812,8 +851,42 @@ class RecordsSource:
             )
         return answer
 
+    async def get_vocabulary(self) -> dict[str, Any]:
+        """The closed value sets health-info publishes, in that service's own words.
+
+        `enums` is keyed by registry tuple, never by the field that accepts one, so the
+        answer also carries `write_fields`: the pairing for every enum-typed field a write
+        can send. It is hand-written because that service publishes the tuples on this route
+        and the field each one binds to only inside itself. A field it does not accept, an
+        appointment's `status` among them, is absent by design. `units` is `{display,
+        aliases}` rather than which unit a metric is stored in, which is `/api/v1/metrics`.
+        `context` holds the `posture`, `side` and `fasted` a measurement can record, and
+        `fasted` is a boolean in a body though a string here. `anchors` labels each check-in
+        field's low and high end rather than listing codes to send. Each upstream block is
+        forwarded whole, with the `contract_version` and `registry_version` it was published
+        at.
+        """
+        try:
+            payload = await self._get("vocabulary")
+        except SiblingNotFound:
+            # Not a per-row read, so a 404 here means this health-info predates the route.
+            return self._error(SiblingNotFound("health-info does not serve /api/v1/vocabulary"))
+        except (SiblingError, OSError) as exc:
+            answer = self._error(exc)
+            if not isinstance(exc, SiblingError):
+                # An unusable cache directory is not health-info being unavailable.
+                answer["cache_fault"] = True
+            return answer
+        return {**payload, "source": self.NAME, "write_fields": dict(WRITE_FIELDS)}
+
     def tools(self) -> list[Any]:
-        return [self.get_medicine_logs, self.get_labs, self.get_health_timeline, self.get_memory]
+        return [
+            self.get_medicine_logs,
+            self.get_labs,
+            self.get_health_timeline,
+            self.get_memory,
+            self.get_vocabulary,
+        ]
 
 
 def settings_disabled(settings: Settings) -> bool:
