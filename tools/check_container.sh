@@ -208,7 +208,11 @@ login = urllib.request.Request(
     method="POST",
 )
 try:
-    with opener.open(login, timeout=5) as response:
+    # This POST pays Django's password hash and then the settings page it redirects to,
+    # which builds the account's server on first use. Both are CPU-bound, and one hash
+    # takes 0.2s natively but 5.6s in the emulated arm64 image -- more than the 5 seconds
+    # this step had, which is how the 0.3.6 release failed.
+    with opener.open(login, timeout=30) as response:
         page = response.read()
 except urllib.error.HTTPError as error:
     print(f"FAIL: login answered {error.code}", file=sys.stderr)
@@ -229,7 +233,7 @@ save = urllib.request.Request(
 # ends on is asserted too, because a 200 with the notice straight from the POST would be
 # the resubmission this flow exists to prevent.
 try:
-    with opener.open(save, timeout=5) as response:
+    with opener.open(save, timeout=30) as response:
         saved = response.read()
         saved_url = response.geturl()
 except urllib.error.HTTPError as error:
