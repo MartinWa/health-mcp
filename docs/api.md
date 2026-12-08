@@ -103,8 +103,10 @@ health-info tools (`records` source):
 
 | Tool | Set | Purpose |
 | --- | --- | --- |
-| `get_health_timeline`, `get_memory` | both | The event timeline, and the memory lookup (pinned first, `subject`/`contains`/`kind`/`pinned` filters, cap 25) |
+| `get_health_timeline`, `get_memory` | both | The event timeline, and the memory lookup (pinned first, `subject`/`contains`/`kind`/`status`/`pinned` filters, cap 25) |
 | `get_vocabulary` | both | The closed values health-info publishes: `enums` keyed by registry tuple, `write_fields` pairing each writable enum field to its tuple, `units`, measurement `context`, check-in `anchors` |
+| `health_info_rows` | both | One collection as it stands: every row with its id, newest local day first, so a second programme or appointment row is visible rather than ranked away. A windowed route defaults to 30 days; a collection whose route takes no window says the dates were ignored |
+| `health_info_schema` | both | health-info's own `/api/v1/openapi.json`, digested per collection: the POST body's fields, which of them are required, which collections take `corrects_id`, and whether this install allows a write |
 | `get_medicine_logs` | health-coach | Dose logs per substance, and one row per expected dose with its status |
 | `get_labs` | health-coach | Lab panels as recorded, never interpreted |
 | `get_measurement_trend` | both | One metric's per-day series over the merged resolver, for a metric with no tool of its own (`waist_cm`) |
@@ -271,12 +273,16 @@ changes stored data. It is registered only when `writes.collections` is non-empt
 health-info is configured, and it is exposed to health-coach only. It POSTs one row
 into one health-info collection; it never updates and never deletes.
 
-- `collection` must be on the allow list from
-  [usage](usage.md#writes) (`goals`, `programs`, `events`, `conditions`, `injuries`,
-  `doses`, `measurements`, `symptoms`, `checkins`, `notes`, `appointments`,
-  `memory`); a refusal names the settings page. An unknown name is refused with the
-  allowed list.
+- `collection` is required, with no default: a write that omits it lands nowhere
+  rather than in the one collection reserved for the agent's own conclusions. It must
+  be on the allow list from [usage](usage.md#writes) (`goals`, `programs`, `events`,
+  `conditions`, `injuries`, `allergies`, `medications`, `vaccinations`, `doses`,
+  `measurements`, `symptoms`, `checkins`, `notes`, `appointments`, `memory`); a
+  refusal names the settings page. An unknown name is refused with the whole list
+  health-info accepts, and `enabled` beside it is what this install ticks.
 - `pinned` in a `memory` row is refused: pinning is the owner's own gesture.
+- `health_info_rows` is what is already stored and `health_info_schema` is the body a
+  collection accepts, so a write can be built from the tool surface alone.
 - A value from a closed set is whatever `get_vocabulary` lists for that field, and
   `write_fields` in its answer is the pairing: the tuple is not named after the field
   that uses it, so a measurement's `side` is `SIDE` and an injury's is `BODY_SIDE`.
@@ -290,7 +296,21 @@ into one health-info collection; it never updates and never deletes.
 - A row carrying `corrects_id` names an existing row for health-info to supersede.
   This is the only way data already stored is ever replaced, and it is still a POST —
   the correcting row is appended, the supersession is upstream's
-  ([API in brief](../README.md#api)).
+  ([API in brief](../README.md#api)). health-info accepts the field on `goals`,
+  `programs`, `conditions`, `injuries`, `allergies`, `medications`, `vaccinations`,
+  `doses`, `measurements` and `memory`, and refuses it on `events`, `symptoms`,
+  `checkins`, `notes` and `appointments`; a row carrying it on one of those five is
+  refused here, naming the field, instead of paying a `422`.
+- A failed write answers `error`, `source`, `status` and `code` when upstream sent
+  them, and `outcome`: `refused` means nothing was stored (a `4xx` other than `429`),
+  while `unanswered` means the row may have committed with its answer lost — a
+  connection error, a `5xx`, or a `429` past its retries. There is no
+  `cache_age_hours` in that answer: a write reads no cache.
+- The environment and a domain's standing state are not writable from here at all.
+  `PATCH /environment` (gym access, equipment) and `PUT /state/{domain}` ("no
+  injuries") are the owner's own pages in health-info, and this server keeps its one
+  write verb rather than growing a second; a `memory` row is not a substitute for
+  either.
 - Tool annotations say what a client may assume: `health_info_create` is
   `read_only: false` and non-destructive; `refresh_cache` is `read_only: false`,
   `destructive: true`, idempotent; every other tool is `read_only: true` and

@@ -9,7 +9,7 @@ import json
 import re
 import time
 from collections.abc import Awaitable, Callable
-from datetime import date
+from datetime import date, timedelta
 from typing import Annotated, Any, ClassVar, Literal
 
 from pydantic import Field
@@ -18,8 +18,8 @@ from .. import analysis as A
 from ..config import Settings
 from ..store import CacheStore
 from ..strong_client import StrongDataClient, StrongDataError
-from ..utils import parse_date, today_local, validate_range
-from .base import AGENTS_ALL, DateStr, MaxPoints, PageLimit
+from ..utils import DEFAULT_WINDOW_DAYS, parse_date, today_local, validate_range
+from .base import AGENTS_ALL, DateOrNone, DateStr, MaxPoints, PageLimit
 
 NAME = "strong"
 CACHE_NAMESPACE = "strong"
@@ -98,6 +98,18 @@ def skip_reason(settings: Settings) -> str:
     if not settings.source_enabled(NAME):
         return "turned off on the sources page"
     return "the URL and the token must both be entered on the sources page"
+
+
+def _window(start_date: str | None, end_date: str | None, tz: str) -> tuple[str, str]:
+    """A window, defaulting to the last 30 days ending today in the installation's zone.
+
+    The same default the endpoint itself applies, so a question with no dates in it — "how is
+    my lifting going" — is answered instead of refused for a missing argument.
+    """
+    end = end_date or today_local(tz)
+    start = start_date or (parse_date(end) - timedelta(days=DEFAULT_WINDOW_DAYS - 1)).isoformat()
+    validate_range(start, end)
+    return start, end
 
 
 def _carries_rows(payload: dict[str, Any]) -> bool:
@@ -340,13 +352,17 @@ class StrongSource:
 
     async def get_lifting_summary(
         self,
-        start_date: DateStr,
-        end_date: DateStr,
+        start_date: DateOrNone = None,
+        end_date: DateOrNone = None,
         top_n: Annotated[int, Field(description="Top exercises to list", ge=1, le=50)] = 10,
     ) -> dict[str, Any]:
-        """Lifting totals, top exercises, muscle balance and weekly volume."""
+        """Lifting totals, top exercises, muscle balance and weekly volume.
+
+        No dates answers the last 30 days ending today, so "how is my lifting going" is a
+        question this tool can take; the window it used is in `period`.
+        """
         try:
-            validate_range(start_date, end_date)
+            start_date, end_date = _window(start_date, end_date, self.settings.tz)
             params = {"start": start_date, "end": end_date}
             summary, weekly, exercises, muscle = await asyncio.gather(
                 self._get(

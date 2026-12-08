@@ -90,6 +90,9 @@ WRITE_COLLECTIONS: tuple[str, ...] = (
     "events",
     "conditions",
     "injuries",
+    "allergies",
+    "medications",
+    "vaccinations",
     "doses",
     "measurements",
     "symptoms",
@@ -438,6 +441,25 @@ class SettingsDocument(BaseModel):
     priority: dict[str, list[str]] = Field(default_factory=dict)
     writes: WritesBlock = Field(default_factory=WritesBlock)
     context: ContextBlock = Field(default_factory=ContextBlock)
+    # The account's own day. Blank means the deployment's `TZ`, which is what an install
+    # that never opens this field keeps using.
+    tz: str | None = None
+
+    @field_validator("tz")
+    @classmethod
+    def _valid_zone(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        name = value.strip()
+        if not name:
+            return None
+        try:
+            ZoneInfo(name)
+        except Exception as exc:
+            raise ValueError(
+                f"Unknown timezone {name!r}; use an IANA name such as Europe/Berlin"
+            ) from exc
+        return name
 
     @field_validator("version")
     @classmethod
@@ -567,6 +589,9 @@ class Settings(BaseSettings):
     _document: SettingsDocument = PrivateAttr(default_factory=SettingsDocument)
     # Sources whose stored token exists but this key ring cannot open.
     _unreadable_tokens: frozenset[str] = PrivateAttr(default=frozenset())
+    # Where `tz` came from, and what the environment would have said instead.
+    _tz_source: str = PrivateAttr(default="default")
+    _environment_tz: str | None = PrivateAttr(default=None)
 
     @model_validator(mode="before")
     @classmethod
@@ -608,6 +633,21 @@ class Settings(BaseSettings):
     def source_token_unreadable(self, name: str) -> bool:
         """Whether a token is stored for `name` and this key ring cannot open it."""
         return name in self._unreadable_tokens
+
+    def timezone_note(self) -> dict[str, Any]:
+        """The day this account's tools use, where it came from, and the deployment's own.
+
+        The two can differ, which is why both are worth naming: the document is per account
+        and is the more specific statement, so it wins, while `TZ` stays the deployment's
+        default for everything outside that account's server.
+        """
+        note: dict[str, Any] = {"timezone": self.tz, "timezone_source": self._tz_source}
+        if self._environment_tz is not None and self._environment_tz != self.tz:
+            note["environment_timezone"] = self._environment_tz
+            note["timezone_note"] = (
+                "the settings document sets this account's day; TZ is the deployment default"
+            )
+        return note
 
     def source_enabled(self, name: str) -> bool:
         """A source the document switches off is not built, whatever its credentials."""
@@ -815,7 +855,8 @@ def load_settings(user: Any) -> Settings:
     from its document; nothing else supplies one, so the environment cannot configure a
     source at all — not its url, not its token. `read_setting` is not consulted for a source
     field, so a token's `_FILE` companion is never read either. Every other field uses the
-    environment first.
+    environment first, except `tz`: the account's own zone is the more specific statement,
+    so a document that names one wins and `TZ` is only the default it falls back to.
     """
     document = read_settings(user)
     overrides = _environment_overrides()
@@ -852,6 +893,12 @@ def load_settings(user: Any) -> Settings:
     settings = Settings(**overrides)
     settings._document = document
     settings._unreadable_tokens = frozenset(unreadable)
+    settings._environment_tz = overrides.get("tz")
+    if document.tz:
+        settings.tz = document.tz
+        settings._tz_source = "settings document"
+    elif settings._environment_tz is not None:
+        settings._tz_source = "environment"
     return settings
 
 

@@ -915,3 +915,25 @@ def test_a_long_free_text_field_cannot_take_the_whole_profile_budget(tmp_path):
 
     assert len(out["environment"]["notes"]) == PROFILE_TEXT_LIMIT
     assert len(out["injuries"]["rows"][0]["limits"][0]["pattern"]) == PROFILE_TEXT_LIMIT
+
+
+def test_get_memory_filters_on_the_status_a_row_carries(tmp_path):
+    """`superseded` rows stay in the list, so a filter is the only way to tell them apart."""
+    calls: list[str] = []
+    rows = [
+        {**MEMORY, "id": 1, "status": "active", "pinned": False},
+        {**MEMORY, "id": 2, "status": "superseded", "pinned": False},
+        {**MEMORY, "id": 3, "status": "done", "pinned": False},
+    ]
+    source = records_source(tmp_path, {"memory": watched(calls, "memory", rows)})
+
+    out = run(source.get_memory(status="superseded"))
+
+    assert [row["id"] for row in out["rows"]] == [2]
+    assert out["window_count"] == 3
+    assert [row["id"] for row in run(source.get_memory(status="ACTIVE"))["rows"]] == [1]
+
+    refused = run(source.get_memory(status="archived"))
+
+    assert "Unknown memory status" in refused["error"]
+    assert refused["allowed"] == ["active", "superseded", "done"]

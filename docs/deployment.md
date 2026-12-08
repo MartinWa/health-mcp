@@ -83,7 +83,7 @@ Optional variables:
 | `HEALTH_MCP_DATA_DIR` | `data/` | Where the state lives: `db.sqlite3`, `registry.json` and the cache. Inside the container the default is `/app/data` |
 | `HEALTH_MCP_DB` | `db.sqlite3` in the data directory | The database file itself; wins over the data directory |
 | `HEALTH_MCP_TRUSTED_PROXY` | empty | Set to any non-empty value, other than `*`, to believe the `X-Forwarded-Proto` header. The value is not checked against the sender, so it is not an access control: keep the port reachable only through the proxy. `*` is treated as unset. See [Connecting a reverse proxy](#connecting-a-reverse-proxy) |
-| `TZ` | `UTC` | IANA zone name. Every date crossing the tool boundary is an installation-local calendar date in this zone; set it to the zone the sources record in |
+| `TZ` | `UTC` | IANA zone name: the deployment's day, and the fallback for every account. Every date crossing the tool boundary is a calendar date in the effective zone, which is `TZ` unless the account set its own on `/settings` — a per-account day is the more specific statement, and a document that names one wins. Set `TZ` to the zone the sources record in |
 | `LOG_LEVEL` | `INFO` | Log level. Logs go to stderr in stdio mode — stdout stays the JSON-RPC stream — and to stdout in HTTP mode |
 | `CACHE_DIR` | `data/cache` | The response cache. Disposable; see [Backup and recovery](backup-and-recovery.md) |
 | `HEALTH_MCP_ALLOWED_HOSTS` | `*` | Comma-separated hostnames for Django's Host check. This is not authorization — the bearer token gates `/mcp` and the session gates the pages |

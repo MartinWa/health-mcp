@@ -30,7 +30,12 @@ Instructions for automated agents working in this repository.
   service's transaction from the same token — this code still posts one row and never
   patches one. `health-info` accepts writes from the same token we use, so do not add a
   second write path, and do not add a source whose client can write. Authoring stays in
-  that service's own UI.
+  that service's own UI. That is settled for the two singleton routes rather than left
+  open: `PATCH /environment` (gym access, equipment) and `PUT /state/{domain}` ("no
+  injuries", "no symptoms") are authored on health-info's own pages, no tool here writes
+  them, and no `memory` row stands in for one. A record collection is corrected by
+  appending a row that carries `corrects_id`; a singleton cannot be corrected by
+  appending at all, so it is not ours to write.
 - Accounts, sessions, the login lockout and the user admin are Django's — `contrib.auth`,
   `django-axes` and `django.contrib.admin`, as in the three sibling services. Do not
   hand-roll a password hash, a session cookie, a lockout or a user page beside them.

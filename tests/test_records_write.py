@@ -8,7 +8,7 @@ import httpx
 import pytest
 from helpers import make_settings, owner, records_envelope, records_source, write_settings
 
-from health_mcp.config import load_settings
+from health_mcp.config import WRITE_COLLECTIONS, load_settings
 from health_mcp.server import create_server, health_info_create_tool
 from health_mcp.sibling import SiblingClient
 
@@ -439,8 +439,12 @@ def test_a_collection_the_document_does_not_list_is_refused(tmp_path, monkeypatc
     assert out["allowed"] == ["measurements"]
 
 
-def test_memory_is_the_default_collection(tmp_path, monkeypatch):
-    """The one write tool writes a conclusion unless it is told which collection to fill."""
+def test_there_is_no_default_collection(tmp_path, monkeypatch):
+    """Naming the collection is the caller's job: a write that omits it lands nowhere.
+
+    `memory` is the one collection reserved for the agent's own conclusions, and a default
+    would put a row there that was meant for another collection, with no way back.
+    """
     settings = writing_settings(tmp_path, monkeypatch)
     seen: list[str] = []
 
@@ -455,7 +459,11 @@ def test_memory_is_the_default_collection(tmp_path, monkeypatch):
     )
     tool = health_info_create_tool({"records": source}, settings)
 
-    out = run(tool({"subject": "synthetic", "statement": "a conclusion"}))
+    with pytest.raises(TypeError):
+        run(tool({"subject": "synthetic", "statement": "a conclusion"}))
+    assert seen == []
+
+    out = run(tool({"subject": "synthetic", "statement": "a conclusion"}, "memory"))
 
     assert out["collection"] == "memory"
     assert seen == ["/api/v1/memory"]
@@ -474,7 +482,7 @@ def test_pinned_is_the_owners_gesture_and_is_refused(tmp_path, monkeypatch):
     )
     tool = health_info_create_tool({"records": source}, settings)
 
-    out = run(tool({"statement": "synthetic", "pinned": True}))
+    out = run(tool({"statement": "synthetic", "pinned": True}, "memory"))
 
     assert "pinned" in out["error"]
     assert sent == []
@@ -498,7 +506,7 @@ def test_a_correction_forwards_corrects_id_and_lets_upstream_set_the_kind(tmp_pa
     )
     tool = health_info_create_tool({"records": source}, settings)
 
-    out = run(tool({"statement": "corrected", "corrects_id": 2}))
+    out = run(tool({"statement": "corrected", "corrects_id": 2}, "memory"))
 
     assert written == [{"statement": "corrected", "corrects_id": 2}]
     assert "kind" not in written[0]
@@ -528,7 +536,7 @@ def test_a_locked_target_is_an_error_and_not_a_worked_around_row(tmp_path, monke
     )
     tool = health_info_create_tool({"records": source}, settings)
 
-    out = run(tool({"statement": "synthetic", "corrects_id": 2}))
+    out = run(tool({"statement": "synthetic", "corrects_id": 2}, "memory"))
 
     assert "locked" in out["error"]
     # The 422 is reported, not worked around with a second, un-corrected row.
@@ -551,3 +559,102 @@ def test_the_docstring_no_longer_claims_a_prohibition_the_page_contradicts(tmp_p
 
     assert tool.__doc__
     assert "clinical intent is never authored" not in tool.__doc__
+
+
+def test_a_refused_write_names_the_status_and_the_code_and_no_cache_age(tmp_path):
+    """A refusal is a write's answer, not a read's: nothing was cached, so no age is reported."""
+    source = source_with(
+        tmp_path,
+        {
+            "memory": lambda request: httpx.Response(
+                422,
+                json={
+                    "contract_version": "1.0",
+                    "error": {
+                        "code": "validation_error",
+                        "message": "that row does not validate",
+                        "details": ["claim"],
+                    },
+                },
+            )
+        },
+    )
+
+    out = run(source.create_record("memory", {"cliam": "typo"}))
+
+    assert out["status"] == 422
+    assert out["code"] == "validation_error"
+    assert out["outcome"] == "refused"
+    assert "cache_age_hours" not in out
+    assert "cache_empty" not in out
+
+
+def test_a_write_whose_service_never_answered_says_the_row_may_be_there(tmp_path):
+    """No status is not a refusal: the row may have committed with its answer lost."""
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused")
+
+    source = source_with(tmp_path, {"memory": handler})
+
+    out = run(source.create_record("memory", {"claim": "synthetic"}))
+
+    assert out["outcome"] == "unanswered"
+    assert "status" not in out
+    assert "cache_age_hours" not in out
+
+
+def test_a_corrects_id_on_a_collection_that_refuses_it_is_named_before_anything_is_sent(
+    tmp_path,
+):
+    """health-info's five non-correcting schemas forbid the field: say so, not a bare 422."""
+    sent: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request.url.path)
+        return httpx.Response(201, json=ROW)
+
+    source = source_with(tmp_path, {"appointments": handler})
+
+    out = run(
+        source.create_record("appointments", {"at": "2026-01-05T09:00:00Z", "corrects_id": 3})
+    )
+
+    assert "appointments takes no corrects_id" in out["error"]
+    assert "memory" in out["error"]
+    assert sent == []
+
+
+def test_the_create_description_names_corrects_id_and_the_collections_that_refuse_it(
+    tmp_path, monkeypatch
+):
+    settings = writing_settings(tmp_path, monkeypatch)
+    source = source_with(tmp_path, {"memory": {"item": {"id": 1}}})
+    tool = health_info_create_tool({"records": source}, settings)
+
+    assert tool.__doc__ is not None
+    assert "corrects_id" in tool.__doc__
+    for refused in ("events", "symptoms", "check-ins", "notes", "appointments"):
+        assert refused in tool.__doc__
+
+
+def test_the_three_transcribed_collections_are_writable_once_ticked(tmp_path, monkeypatch):
+    """Medications, vaccinations and allergies are POST routes upstream, so they are choices."""
+    monkeypatch.chdir(tmp_path)
+    write_settings({"writes": {"collections": ["medications", "vaccinations", "allergies"]}})
+    settings = load_settings(owner())
+
+    assert sorted(settings.write_collections()) == ["allergies", "medications", "vaccinations"]
+
+
+def test_an_unknown_collection_lists_every_collection_health_info_takes(tmp_path, monkeypatch):
+    """The answer names the whole surface, not just the subset this install ticks."""
+    settings = writing_settings(tmp_path, monkeypatch)
+    source = source_with(tmp_path, {"memory": {"item": {"id": 1}}})
+    tool = health_info_create_tool({"records": source}, settings)
+
+    out = run(tool({"substance": "synthetic"}, "visits"))
+
+    assert "visits" in out["error"]
+    assert out["allowed"] == list(WRITE_COLLECTIONS)
+    assert out["enabled"] == ["memory", "measurements"]

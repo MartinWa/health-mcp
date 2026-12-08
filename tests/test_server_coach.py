@@ -444,12 +444,37 @@ def test_goal_progress_says_a_programme_without_types_counts_every_type(tmp_path
     assert "no programme is available" not in out["warning"]
 
 
+def test_goal_progress_names_the_programme_row_it_counted(tmp_path):
+    """A second programme row is a duplicate, not a version: the answer names the one used."""
+    second = {**PROGRAM, "id": 9, "name": "Strength block", "started": "2026-06-01"}
+    sources = sources_with_context(tmp_path, routes={"programs": [PROGRAM, second]})
+    sources["openwearables"].workout_count = async_return((10, False))  # type: ignore[method-assign]
+
+    out = run(compose_goal_progress(sources, "2026-11-01", "2026-11-30", "workouts"))
+
+    assert out["programme"] == {
+        "id": 9,
+        "name": "Strength block",
+        "started": "2026-06-01",
+        "rows": 2,
+        "workout_types": ["strength_training"],
+    }
+    assert "holds 2 programme rows" in out["warning"]
+    assert "health_info_rows" in out["warning"]
+    # The feed that counted is named too: Strong's count for the same window is another number.
+    assert out["sources_used"] == ["openwearables"]
+    assert out["timezone"]
+
+
 def test_goal_progress_says_a_window_outside_the_goal_period_does_not_apply(tmp_path):
     sources = sources_with_context(tmp_path)
     sources["openwearables"].workout_count = async_return((671, False))  # type: ignore[method-assign]
     out = run(compose_goal_progress(sources, "2025-01-01", "2025-12-31", "workouts"))
     assert out["target_applies"] is False
     assert "falls outside it" in out["warning"]
+    # 671 sessions against a 20-session year is 3355%: a percentage of another period.
+    assert out["progress_pct"] is None
+    assert "no percentage is reported" in out["progress_withheld"]
 
 
 def test_goal_progress_without_a_matching_goal_explains_itself(tmp_path):

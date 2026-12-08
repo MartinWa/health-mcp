@@ -1131,6 +1131,15 @@ def test_write_fields_pairs_every_writable_enum_field():
         "injuries.status": "INJURY_STATUS",
         "injuries.limits[].kind": "LIMIT_KIND",
         "injuries.limits[].pattern": "MOVEMENT_PATTERNS",
+        "allergies.type": "ALLERGY_TYPE",
+        "allergies.severity": "ALLERGY_SEVERITY",
+        "allergies.criticality": "ALLERGY_CRITICALITY",
+        "medications.kind": "MEDICATION_KIND",
+        "medications.unit": "STRENGTH_UNITS",
+        "medications.route": "ROUTES",
+        "medications.schedule.type": "SCHEDULE_TYPE",
+        "medications.schedule.with_food": "WITH_FOOD",
+        "vaccinations.status": "VACCINATION_STATUS",
         "doses.status": "DOSE_STATUS",
         "measurements.context.posture": "POSTURE",
         "measurements.context.side": "SIDE",
@@ -1240,3 +1249,241 @@ def test_vocabulary_answers_a_cache_fault_without_blaming_health_info(tmp_path):
 
     assert out["cache_fault"] is True
     assert "records" in out["error"]
+
+
+def test_rows_reads_a_windowed_collection_with_the_window_it_was_given(tmp_path):
+    asked: list[httpx.Request] = []
+
+    def symptoms(request):
+        asked.append(request)
+        return [{"id": 3, "name": "synthetic", "onset_at": "2026-01-02T09:00:00Z"}]
+
+    source = local_zone_source(tmp_path, {"symptoms": symptoms})
+
+    out = run(source.health_info_rows("symptoms", "2026-01-01", "2026-01-05"))
+
+    assert out["window"] == {"start": "2026-01-01", "end": "2026-01-05"}
+    assert asked[0].url.params["start"] == "2026-01-01"
+    assert asked[0].url.params["end"] == "2026-01-05"
+    assert out["ids"] == [3]
+    assert out["rows"][0]["name"] == "synthetic"
+    assert "ignored_dates" not in out
+
+
+def test_rows_reads_a_collection_whose_route_takes_no_window_and_says_it_ignored_dates(tmp_path):
+    """/programs takes no window: a duplicate is listed, not ranked to one winner."""
+    asked: list[httpx.Request] = []
+
+    def programs(request):
+        asked.append(request)
+        return [
+            {"id": 4, "name": "Weight lifting", "started": "2026-01-05"},
+            {"id": 9, "name": "Weight lifting", "started": "2026-01-05"},
+        ]
+
+    source = local_zone_source(tmp_path, {"programs": programs})
+
+    out = run(source.health_info_rows("programs", "2026-01-01", "2026-01-31"))
+
+    assert "start" not in asked[0].url.params
+    assert out["window"] is None
+    assert out["ignored_dates"] == {"start_date": "2026-01-01", "end_date": "2026-01-31"}
+    assert out["ids"] == [4, 9]
+    assert out["count"] == 2
+
+
+def test_rows_orders_newest_local_day_first_then_the_id_and_carries_every_id(tmp_path):
+    """East of UTC, 23:30Z on the 1st is the 2nd: the day decides first, the id inside it.
+
+    The ids disagree with that order on purpose: 3 is the newest day and the highest id, and
+    4 is added after 1 on the same day, so an implementation that sorted by id alone, or by
+    nothing, cannot pass.
+    """
+    rows = [
+        {"id": 4, "at": "2026-01-01T23:30:00Z", "name": "same-day, later id"},
+        {"id": 3, "at": "2026-01-03T06:00:00Z", "name": "newest day, highest id"},
+        {"id": 1, "at": "2026-01-01T23:30:00Z", "name": "same-day, earlier id"},
+        {"id": 2, "name": "undated"},
+    ]
+    source = local_zone_source(tmp_path, {"notes": rows})
+
+    out = run(source.health_info_rows("notes", "2026-01-01", "2026-01-05"))
+
+    assert [row["id"] for row in out["rows"]] == [3, 1, 4, 2]
+    assert out["ids"] == [3, 1, 4, 2]
+    assert "Europe/Berlin" in out["order"]
+
+
+def test_rows_refuses_a_sort_key_the_route_does_not_offer(tmp_path):
+    asked: list[httpx.Request] = []
+    source = local_zone_source(tmp_path, {"notes": lambda request: asked.append(request) or []})
+
+    out = run(source.health_info_rows("notes", sort="severity"))
+
+    assert "does not sort on 'severity'" in out["error"]
+    assert "at" in out["sort_keys"]
+    assert asked == []
+
+
+def test_rows_names_the_collections_it_can_read(tmp_path):
+    source = local_zone_source(tmp_path, {})
+
+    out = run(source.health_info_rows("visits"))
+
+    assert "visits" in out["error"]
+    assert {"programs", "appointments", "memory", "medications"} <= set(out["collections"])
+
+
+def test_rows_refuses_a_block_the_settings_page_switched_off(tmp_path):
+    settings = make_settings(
+        tmp_path,
+        records_api_url="https://records.test",
+        records_api_token="records-token",
+    )
+    settings._document = settings._document.model_validate({"context": {"disabled": ["memory"]}})
+    asked: list[httpx.Request] = []
+    source = records_source(
+        tmp_path, {"memory": lambda request: asked.append(request) or []}, settings=settings
+    )
+
+    out = run(source.health_info_rows("memory"))
+
+    assert out["reason"] == "disabled"
+    assert asked == []
+
+
+def test_an_openapi_document_is_digested_into_the_write_surface(tmp_path):
+    """The collection's own POST body: its fields, what is required, and which take a target."""
+    document = {
+        "openapi": "3.1.0",
+        "paths": {
+            "/api/v1/memory": {
+                "get": {"operationId": "list_memory"},
+                "post": {
+                    "requestBody": {
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/MemoryIn"}
+                            }
+                        }
+                    }
+                },
+            },
+            "/api/v1/memory/{id}": {"get": {"operationId": "get_memory"}},
+            "/api/v1/labs": {"get": {"operationId": "list_labs"}},
+        },
+        "components": {
+            "schemas": {
+                "MemoryIn": {
+                    "type": "object",
+                    "required": ["subject", "statement"],
+                    "properties": {
+                        "subject": {"type": "string", "max_length": 64},
+                        "statement": {"type": "string", "max_length": 280},
+                        "importance": {
+                            "anyOf": [{"type": "integer"}, {"type": "null"}],
+                            "default": 3,
+                        },
+                        "corrects_id": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+                    },
+                }
+            }
+        },
+    }
+    source = local_zone_source(
+        tmp_path, {"openapi.json": lambda request: httpx.Response(200, json=document)}
+    )
+
+    out = run(source.health_info_schema())
+
+    assert out["openapi"] == "3.1.0"
+    memory = out["collections"]["memory"]
+    assert memory["path"] == "/api/v1/memory"
+    assert memory["writable"] is True
+    assert memory["methods"] == ["GET", "POST"]
+    assert memory["allowed_here"] is False
+    assert memory["creation"]["required"] == ["subject", "statement"]
+    assert memory["creation"]["accepts_corrects_id"] is True
+    assert memory["creation"]["fields"]["statement"] == {"type": "string", "max_length": 280}
+    assert memory["creation"]["fields"]["importance"]["type"] == "integer | null"
+    assert memory["creation"]["fields"]["importance"]["default"] == 3
+    labs = out["collections"]["labs"]
+    assert labs["writable"] is False
+    assert "creation" not in labs
+    # A detail route is not a collection.
+    assert "memory/{id}" not in out["collections"]
+
+
+def test_the_schema_is_cached_for_the_one_freshness_window(tmp_path):
+    asked = {"count": 0}
+
+    def document(_request):
+        asked["count"] += 1
+        return httpx.Response(200, json={"openapi": "3.1.0", "paths": {}})
+
+    source = local_zone_source(tmp_path, {"openapi.json": document})
+
+    run(source.health_info_schema())
+    run(source.health_info_schema())
+
+    assert asked["count"] == 1
+
+
+def test_a_schema_that_cannot_be_read_answers_no_shape_at_all(tmp_path):
+    """Fail closed: an unread document is an error, never an empty write surface."""
+    source = local_zone_source(
+        tmp_path, {"openapi.json": lambda request: httpx.Response(503, json={})}
+    )
+
+    out = run(source.health_info_schema())
+
+    assert out["available"] is False
+    assert "error" in out
+    assert "collections" not in out
+
+
+def test_a_read_failure_keeps_the_cache_keys_a_write_does_not(tmp_path):
+    """The two shapes are pinned apart: a read says how old its fallback is, a write cannot."""
+    source = local_zone_source(
+        tmp_path, {"vocabulary": lambda request: httpx.Response(503, json={})}
+    )
+
+    out = run(source.get_vocabulary())
+
+    assert "error" in out
+    assert "cache_age_hours" in out
+    assert "cache_empty" in out
+    assert "outcome" not in out
+
+
+def test_a_200_that_carries_no_paths_is_still_an_unreadable_schema(tmp_path):
+    """Fail closed: a proxy's `{}` must not read as a collection-free write surface."""
+    source = local_zone_source(
+        tmp_path, {"openapi.json": lambda request: httpx.Response(200, json={"detail": "moved"})}
+    )
+
+    out = run(source.health_info_schema())
+
+    assert out["available"] is False
+    assert "collections" not in out
+    assert "paths" in out["error"]
+
+
+def test_a_write_does_not_drop_the_cached_schema_or_the_registry_documents(tmp_path):
+    """/openapi.json is a document, not rows: a POST cannot change what it says."""
+    asked = {"count": 0}
+
+    def document(_request):
+        asked["count"] += 1
+        return httpx.Response(200, json={"openapi": "3.1.0", "paths": {}})
+
+    def created(_request):
+        return httpx.Response(201, json=records_envelope(item={"id": 7}))
+
+    source = local_zone_source(tmp_path, {"openapi.json": document, "memory": created})
+
+    run(source.health_info_schema())
+    run(source.create_record("memory", {"claim": "synthetic"}))
+    run(source.health_info_schema())
+
+    assert asked["count"] == 1

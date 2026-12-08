@@ -244,3 +244,56 @@ def test_a_switched_off_source_serves_no_context_block(tmp_path):
 
     assert settings.context_enabled("memory") is False
     assert settings.disabled_blocks() == []
+
+
+def test_a_document_zone_must_be_an_iana_name():
+    from health_mcp.config import SettingsDocument
+
+    assert SettingsDocument().tz is None
+    assert SettingsDocument(tz="Europe/Berlin").tz == "Europe/Berlin"
+    with pytest.raises(ValueError, match="Unknown timezone"):
+        SettingsDocument(tz="Mars/Olympus")
+
+
+@pytest.mark.django_db
+def test_a_stored_zone_is_the_accounts_day_and_tz_is_only_the_fallback(tmp_path, monkeypatch):
+    """One account's day is the more specific statement, so the document wins over TZ."""
+    from helpers import owner, write_settings
+
+    from health_mcp.config import load_settings
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("TZ", "UTC")
+    owner()
+    write_settings({"tz": "Pacific/Auckland"})
+
+    settings = load_settings(owner())
+
+    assert settings.tz == "Pacific/Auckland"
+    assert settings.timezone_note() == {
+        "timezone": "Pacific/Auckland",
+        "timezone_source": "settings document",
+        "environment_timezone": "UTC",
+        "timezone_note": "the settings document sets this account's day; TZ is the deployment "
+        "default",
+    }
+
+
+@pytest.mark.django_db
+def test_a_document_without_a_zone_keeps_the_deployments(tmp_path, monkeypatch):
+    from helpers import owner, write_settings
+
+    from health_mcp.config import load_settings
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("TZ", "Europe/Lisbon")
+    owner()
+    write_settings({"writes": {"collections": []}})
+
+    settings = load_settings(owner())
+
+    assert settings.tz == "Europe/Lisbon"
+    assert settings.timezone_note() == {
+        "timezone": "Europe/Lisbon",
+        "timezone_source": "environment",
+    }

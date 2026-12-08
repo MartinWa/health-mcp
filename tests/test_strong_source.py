@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import timedelta
 
 import httpx
 from helpers import envelope, strong_client, strong_settings
 
 from health_mcp.sources.strong import StrongSource
 from health_mcp.store import CacheStore
+from health_mcp.utils import parse_date, today_local
 
 
 def run(coro):
@@ -443,3 +445,47 @@ def test_a_summary_with_no_sessions_is_not_cached_as_truth(tmp_path):
     assert first["sessions"] == 0
     assert second["sessions"] == 2
     assert calls["n"] == 2
+
+
+def test_a_lifting_summary_with_no_dates_answers_the_last_thirty_days(tmp_path):
+    """The question with no window in it was the one the session could not ask."""
+    asked: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        asked.append(request)
+        path = request.url.path
+        if path.endswith("/summary"):
+            return httpx.Response(200, json=summary_payload())
+        if path.endswith("/series/volume"):
+            return httpx.Response(200, json=series_payload([]))
+        return httpx.Response(200, json=breakdown_payload([]))
+
+    source, client = make_source(tmp_path, handler)
+
+    async def go():
+        try:
+            return await source.get_lifting_summary()
+        finally:
+            await client.aclose()
+
+    out = run(go())
+
+    end = today_local("Europe/Berlin")
+    start = (parse_date(end) - timedelta(days=29)).isoformat()
+    assert out["period"] == {"start": start, "end": end}
+    assert asked[0].url.params["start"] == start
+    assert asked[0].url.params["end"] == end
+
+
+def test_a_lifting_summary_still_refuses_a_range_it_cannot_serve(tmp_path):
+    source, client = make_source(tmp_path, lambda request: httpx.Response(200, json={}))
+
+    async def go():
+        try:
+            return await source.get_lifting_summary("2026-02-01", "2026-01-01")
+        finally:
+            await client.aclose()
+
+    out = run(go())
+
+    assert "is after" in out["error"]

@@ -33,6 +33,8 @@ def test_registry_names_and_exposure():
         "get_health_timeline",
         "get_memory",
         "get_vocabulary",
+        "health_info_rows",
+        "health_info_schema",
         "get_blood_pressure",
         "get_weight_trend",
         "get_measurement_trend",
