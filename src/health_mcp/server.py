@@ -1618,8 +1618,8 @@ def health_info_create_tool(sources: Mapping[str, Source], settings: Settings) -
         `fields` is that collection's row as health-info documents it. An unknown field or
         a mismatched unit comes back as a 422 naming the field, which is worth acting on. A
         value from a closed set — an event kind, an injury status — is whatever
-        `get_vocabulary` lists for that registry tuple; read it rather than guess, and note
-        that the tuple is not named after the field. A `measurements` row is `metric` +
+        `get_vocabulary` lists for that field, through its `write_fields` pairing; read it
+        rather than guess a value and pay a `422`. A `measurements` row is `metric` +
         `value` in the metric's own unit, or a blood-pressure panel: `metric:
         "blood_pressure"` with `components: {systolic, diastolic}`, optional `pulse`, and no
         `value`. A metric code health-info does not list, or one whose use carries neither

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 
 import pytest
-from helpers import FakeSource, make_settings, owner, write_settings
+from helpers import FakeSource, make_settings, owner, records_source, write_settings
 
 from health_mcp import priority
 from health_mcp.config import load_settings
@@ -312,3 +312,21 @@ def test_the_generic_trend_refuses_a_metric_switched_off_on_the_settings_page(
     assert out["reason"] == "disabled"
     assert "waist_cm" in out["error"]
     assert "metrics" not in out
+
+
+def test_a_metric_switched_off_leaves_the_vocabulary_whole(tmp_path, monkeypatch):
+    """`units` is keyed by unit, not by metric, so no filtered name sits in the answer."""
+    settings = disabled(tmp_path, monkeypatch, ["weight"])
+    source = records_source(
+        tmp_path,
+        {
+            "vocabulary": {
+                "enums": {"EVENT_KIND": ["travel"], "GOAL_DIRECTION": ["increase"]},
+                "units": {"display": {"kg": "kg"}, "aliases": {"kilogram": "kg"}},
+                "context": {"posture": ["sitting"], "fasted": ["true", "false"]},
+                "anchors": {"energy": ["drained", "plenty"]},
+            }
+        },
+    )
+
+    assert run(_selection(source.get_vocabulary, settings)()) == run(source.get_vocabulary())
