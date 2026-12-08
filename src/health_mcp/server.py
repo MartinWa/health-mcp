@@ -1348,9 +1348,13 @@ async def compose_goal_progress(
             )
             out["fetch_truncated"] = {"workouts": truncated}
             out["exact"] = not truncated
-            # Which feed counted, named: this is the workouts feed, and Strong's own count for
-            # the same window is a different number that no answer here points at.
+            # Both feeds, named: the sessions are counted off openwearables' workouts, and the
+            # target and the workout types that bound that count come from health-info a few
+            # lines up. Naming one would make the figure look like a single source's answer,
+            # and Strong's own count for the same window is a third number no answer points at.
             out["sources_used"] = ["openwearables"]
+            if records_source is not None:
+                out["sources_used"].append("records")
             if truncated:
                 warnings.append(
                     "the workout fetch hit the page ceiling; the session count is a lower bound"
@@ -1813,7 +1817,14 @@ def create_server(
             Field(description="Explicit target override; the response labels it as an override"),
         ] = None,
     ) -> dict[str, Any]:
-        """Progress toward the health-info goal (or an explicit target) for weight or workouts."""
+        """Progress toward the health-info goal (or an explicit target) for weight or workouts.
+
+        `sources_used` names every source behind the figure: a weight series carries the
+        resolver's provenance, and a workout count names both openwearables, whose workouts
+        were counted, and health-info, whose goal set the target and whose programme set the
+        workout types that bound the count. A percentage is withheld when the window falls
+        outside the period the target applies to.
+        """
         return await compose_goal_progress(built, start_date, end_date, metric, target, settings)
 
     @metric_tool

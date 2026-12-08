@@ -359,7 +359,7 @@ row into one collection; nothing in this server updates or deletes.
 collection reserved for an agent's own conclusions. Two reads make a row buildable
 without guessing: `health_info_schema` digests health-info's own OpenAPI document into
 each collection's POST body — its fields, which are required, and which collections take
-`corrects_id` — and `health_info_rows` lists what is already stored, every id included.
+`corrects_id` — and `health_info_rows` lists what is already stored, ids in hand.
 
 What belongs where: `memory` holds the agent's own conclusions, `symptoms` and
 `checkins` hold events, `measurements` holds numbers, and the rest follow health-info's
@@ -389,9 +389,11 @@ memory; the five above are the ones that declare no such field. Without it, a
 correction is a second row beside the first, and the newest wins on every read.
 
 A refused write answers `status` and `code` when upstream sent them, and `outcome`:
-`refused` means nothing was stored, `unanswered` means the row may have committed with
-its answer lost. The answer carries no `cache_age_hours`, because a write reads no
-cache — that figure belongs to a read.
+`refused` means nothing was stored — every `4xx`, including a `429` past its retries,
+which is rejected before the view runs — and `unanswered` means the row may have
+committed with its answer lost, which is a connection error or a `5xx` and is the case
+that wants a read-back. The answer carries no `cache_age_hours`, because a write reads
+no cache — that figure belongs to a read.
 
 ## From a token
 

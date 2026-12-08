@@ -275,9 +275,10 @@ class RecordsSource:
 
         A write touches no cache, so an age here would describe a file it never read: the
         cache keys belong to the read shape above and stay out of this one. `status` is what
-        tells a refused row from a service that never answered — a `4xx` other than `429`
-        means nothing was stored, and no status at all, a `5xx` or a `429` past its retries
-        means the row may have committed with the answer lost.
+        tells a refused row from a service that never answered. Every `4xx` is a refusal —
+        including a `429` past its retries, since a throttled request is rejected before it
+        reaches the view, so nothing was stored and re-sending cannot duplicate it. No status
+        at all, or a `5xx`, is the case where the row may have committed with its answer lost.
         """
         answer: dict[str, Any] = {"error": str(exc), "source": self.NAME}
         status = exc.status if isinstance(exc, SiblingError) else None
@@ -286,7 +287,7 @@ class RecordsSource:
         code = exc.code if isinstance(exc, SiblingError) else None
         if code is not None:
             answer["code"] = code
-        refused = status is not None and 400 <= status < 500 and status != 429
+        refused = status is not None and 400 <= status < 500
         answer["outcome"] = "refused" if refused else "unanswered"
         return answer
 
@@ -1051,13 +1052,18 @@ class RecordsSource:
         sort: str | None = None,
         limit: int | None = None,
     ) -> dict[str, Any]:
-        """One collection, every row, newest local day first and each id in hand.
+        """One collection as far as this read went, newest local day first, each id in hand.
 
         The dispatch is the `ROWS` table in this module rather than a guess: a collection
         whose route takes no window is read without one however the dates are filled, and a
         sort key that route does not offer is refused by name instead of dropped. Nothing
         here picks a winner among the rows, which is the point — a second programme row
         shows up as a second id, where a tool that ranks rows to one cannot say so.
+
+        What was left out is stated rather than implied: `window` is the window that was
+        read, 30 days ending today when the caller gave no dates, and a route that takes no
+        window reads all it has; `truncated` means this read kept fewer rows than it fetched,
+        and `fetch_truncated` means upstream had more pages than the cap allowed.
         """
         spec = ROWS.get(collection)
         if spec is None:

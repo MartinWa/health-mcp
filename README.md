@@ -45,10 +45,11 @@ bearer token reaches one account's data and no other
   statuses and the rest, keyed by registry tuple, plus `write_fields` pairing each
   enum field a write can send to its tuple — so a write checks a value instead of
   guessing at one ([authored context](docs/usage.md#authored-context))
-- `health_info_rows` lists one collection as it stands — every row with its id,
-  newest local day first — so a duplicate row is visible instead of ranked away, and
-  `health_info_schema` digests health-info's own OpenAPI document into the body each
-  collection accepts ([the write tool](docs/api.md#the-write-tool))
+- `health_info_rows` lists one collection as it stands — a page of rows with their ids,
+  newest local day first, and the window and truncation flags saying what it left out —
+  so a duplicate row is visible instead of ranked away, and `health_info_schema` digests
+  health-info's own OpenAPI document into the body each collection accepts
+  ([the write tool](docs/api.md#the-write-tool))
 - `health_info_create` is the one write tool, aimed at health-info and only
   registered when a collection is allowed; a row carrying `corrects_id` is the
   one way existing data is superseded, and everything is otherwise append-only

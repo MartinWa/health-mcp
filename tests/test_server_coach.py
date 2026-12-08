@@ -461,9 +461,22 @@ def test_goal_progress_names_the_programme_row_it_counted(tmp_path):
     }
     assert "holds 2 programme rows" in out["warning"]
     assert "health_info_rows" in out["warning"]
-    # The feed that counted is named too: Strong's count for the same window is another number.
-    assert out["sources_used"] == ["openwearables"]
+    # Both feeds are named: the count is openwearables', the target and types are health-info's.
+    assert out["sources_used"] == ["openwearables", "records"]
     assert out["timezone"]
+
+
+def test_goal_progress_names_only_the_feed_that_counted_without_health_info(tmp_path):
+    """With an override target and no health-info, one source decided the whole figure."""
+    sources = sources_with_context(tmp_path)
+    del sources["records"]
+    sources["openwearables"].workout_count = async_return((10, False))  # type: ignore[method-assign]
+
+    out = run(compose_goal_progress(sources, "2026-11-01", "2026-11-30", "workouts", 20))
+
+    assert out["sources_used"] == ["openwearables"]
+    assert "programme" not in out
+    assert out["target_source"] == "argument_override"
 
 
 def test_goal_progress_says_a_window_outside_the_goal_period_does_not_apply(tmp_path):

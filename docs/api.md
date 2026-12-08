@@ -105,7 +105,7 @@ health-info tools (`records` source):
 | --- | --- | --- |
 | `get_health_timeline`, `get_memory` | both | The event timeline, and the memory lookup (pinned first, `subject`/`contains`/`kind`/`status`/`pinned` filters, cap 25) |
 | `get_vocabulary` | both | The closed values health-info publishes: `enums` keyed by registry tuple, `write_fields` pairing each writable enum field to its tuple, `units`, measurement `context`, check-in `anchors` |
-| `health_info_rows` | both | One collection as it stands: every row with its id, newest local day first, so a second programme or appointment row is visible rather than ranked away. A windowed route defaults to 30 days; a collection whose route takes no window says the dates were ignored |
+| `health_info_rows` | both | One collection as it stands: a page of rows with their ids, newest local day first, so a second programme or appointment row is visible rather than ranked away. `window`, `truncated` and `fetch_truncated` say what was left out; a windowed route defaults to 30 days, and a collection whose route takes no window says the dates were ignored |
 | `health_info_schema` | both | health-info's own `/api/v1/openapi.json`, digested per collection: the POST body's fields, which of them are required, which collections take `corrects_id`, and whether this install allows a write |
 | `get_medicine_logs` | health-coach | Dose logs per substance, and one row per expected dose with its status |
 | `get_labs` | health-coach | Lab panels as recorded, never interpreted |
@@ -302,10 +302,12 @@ into one health-info collection; it never updates and never deletes.
   `checkins`, `notes` and `appointments`; a row carrying it on one of those five is
   refused here, naming the field, instead of paying a `422`.
 - A failed write answers `error`, `source`, `status` and `code` when upstream sent
-  them, and `outcome`: `refused` means nothing was stored (a `4xx` other than `429`),
-  while `unanswered` means the row may have committed with its answer lost — a
-  connection error, a `5xx`, or a `429` past its retries. There is no
-  `cache_age_hours` in that answer: a write reads no cache.
+  them, and `outcome`: `refused` means nothing was stored, which is every `4xx` — a
+  `429` past its retries included, since a throttled request is rejected before it
+  reaches the view and re-sending cannot duplicate it. `unanswered` is the case that
+  needs a read-back: no status at all, or a `5xx`, where the row may have committed
+  with its answer lost. There is no `cache_age_hours` in that answer: a write reads
+  no cache.
 - The environment and a domain's standing state are not writable from here at all.
   `PATCH /environment` (gym access, equipment) and `PUT /state/{domain}` ("no
   injuries") are the owner's own pages in health-info, and this server keeps its one

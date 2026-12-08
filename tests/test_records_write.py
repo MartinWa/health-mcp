@@ -44,6 +44,16 @@ def writing_settings(tmp_path, monkeypatch, **extra):
     return load_settings(owner())
 
 
+def registered_tool(settings, source):
+    """The one write tool as a client sees it: its parameters and its description."""
+
+    async def go():
+        mcp = create_server(settings, sources={"records": source})
+        return next(tool for tool in await mcp.list_tools() if tool.name == "health_info_create")
+
+    return run(go())
+
+
 def post_client(tmp_path, handler, **kwargs):
     return SiblingClient(
         "records",
@@ -189,6 +199,9 @@ def test_a_persistent_429_is_retried_bounded_and_resends_the_same_body(tmp_path)
     assert "slow down" in out["error"]
     assert len(bodies) == 3
     assert len(set(bodies)) == 1
+    # Throttled before the view: nothing was stored, so re-sending cannot duplicate the row.
+    assert out["outcome"] == "refused"
+    assert out["status"] == 429
 
 
 def test_a_connection_error_on_a_write_is_not_retried(tmp_path):
@@ -440,7 +453,7 @@ def test_a_collection_the_document_does_not_list_is_refused(tmp_path, monkeypatc
 
 
 def test_there_is_no_default_collection(tmp_path, monkeypatch):
-    """Naming the collection is the caller's job: a write that omits it lands nowhere.
+    """Naming the collection is the caller's job: the client sees no default to fall into.
 
     `memory` is the one collection reserved for the agent's own conclusions, and a default
     would put a row there that was meant for another collection, with no way back.
@@ -457,15 +470,15 @@ def test_there_is_no_default_collection(tmp_path, monkeypatch):
         {"metrics": REGISTRY, "memory": handler},
         settings=make_settings(tmp_path),
     )
-    tool = health_info_create_tool({"records": source}, settings)
+    tool = registered_tool(settings, source)
 
-    with pytest.raises(TypeError):
-        run(tool({"subject": "synthetic", "statement": "a conclusion"}))
+    assert tool.parameters["required"] == ["fields", "collection"]
+    assert "default" not in tool.parameters["properties"]["collection"]
     assert seen == []
 
-    out = run(tool({"subject": "synthetic", "statement": "a conclusion"}, "memory"))
+    out = run(tool.run({"fields": {"subject": "synthetic"}, "collection": "memory"}))
 
-    assert out["collection"] == "memory"
+    assert out.structured_content["collection"] == "memory"
     assert seen == ["/api/v1/memory"]
 
 
@@ -625,17 +638,22 @@ def test_a_corrects_id_on_a_collection_that_refuses_it_is_named_before_anything_
     assert sent == []
 
 
-def test_the_create_description_names_corrects_id_and_the_collections_that_refuse_it(
+def test_the_registered_description_names_corrects_id_and_the_collections_that_refuse_it(
     tmp_path, monkeypatch
 ):
+    """The description is what an agent reads: assert what a client is handed, not the source.
+
+    The tool surface hid the only route to fixing a wrong row without a duplicate, so the
+    wording is part of the contract here rather than an implementation detail.
+    """
     settings = writing_settings(tmp_path, monkeypatch)
     source = source_with(tmp_path, {"memory": {"item": {"id": 1}}})
-    tool = health_info_create_tool({"records": source}, settings)
+    tool = registered_tool(settings, source)
 
-    assert tool.__doc__ is not None
-    assert "corrects_id" in tool.__doc__
+    assert tool.description is not None
+    assert "corrects_id" in tool.description
     for refused in ("events", "symptoms", "check-ins", "notes", "appointments"):
-        assert refused in tool.__doc__
+        assert refused in tool.description
 
 
 def test_the_three_transcribed_collections_are_writable_once_ticked(tmp_path, monkeypatch):
