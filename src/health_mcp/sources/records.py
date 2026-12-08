@@ -24,10 +24,17 @@ import pandas as pd
 
 from .. import analysis as A
 from .. import priority
-from ..config import Settings
+from ..config import CONTEXT_BLOCKS, Settings
 from ..sibling import MAX_PAGE_SIZE, SiblingClient, SiblingError, SiblingNotFound, page_count
 from ..store import CacheStore
-from ..utils import local_day_str, parse_date, to_local_dates, today_local, validate_range
+from ..utils import (
+    DEFAULT_WINDOW_DAYS,
+    local_day_str,
+    parse_date,
+    to_local_dates,
+    today_local,
+    validate_range,
+)
 from .base import AGENTS_ALL, DateOrNone, DateStr, PageLimit
 
 NAME = "records"
@@ -40,6 +47,10 @@ EXPOSURE: dict[str, frozenset[str]] = {
     "get_memory": AGENTS_ALL,
     # The enums a write must satisfy, so a caller can check a value before posting one.
     "get_vocabulary": AGENTS_ALL,
+    # The other two halves of a write: what the rows already are, and what the service
+    # publishes as its own write schema.
+    "health_info_rows": AGENTS_ALL,
+    "health_info_schema": AGENTS_ALL,
     # The merged blood-pressure, weight-trend and generic trend tools draw on this source's
     # SERIES, so records alone registers them.
     "get_blood_pressure": AGENTS_ALL,
@@ -56,8 +67,25 @@ SERIES: frozenset[str] = frozenset({"blood_pressure", "body_fat_pct", "body_weig
 # Not `MAX_TOOL_ROWS`: 25 rows at the 280-character statement ceiling is already ~13 KB.
 MEMORY_LIMIT = A.MEMORY_ROWS
 
+# health-info's `MEMORY_STATUS`: a superseded row stays in the list, so a filter is the only
+# way to tell it from a live one without reading every statement.
+MEMORY_STATUS: tuple[str, ...] = ("active", "superseded", "done")
+
 # What health-info records about how a reading was taken; `METRIC_CONTEXT_VALUES` upstream.
 CONTEXT_FIELDS: tuple[str, ...] = ("posture", "side", "fasted")
+
+# The values that can date a row, in the order the collections carry them: a dose has `at`,
+# a memory row `observed_at`, a programme `started`, and everything else `created_at`.
+STAMP_FIELDS: tuple[str, ...] = (
+    "at",
+    "date",
+    "start",
+    "scheduled_for",
+    "observed_at",
+    "started",
+    "collected_at",
+    "created_at",
+)
 
 # Which registry tuple checks a writable field. Upstream publishes the tuples on
 # `/vocabulary` but names the field each binds to nowhere on the wire: that pairing is in its
@@ -80,6 +108,15 @@ WRITE_FIELDS: dict[str, str] = {
     "injuries.status": "INJURY_STATUS",
     "injuries.limits[].kind": "LIMIT_KIND",
     "injuries.limits[].pattern": "MOVEMENT_PATTERNS",
+    "allergies.type": "ALLERGY_TYPE",
+    "allergies.severity": "ALLERGY_SEVERITY",
+    "allergies.criticality": "ALLERGY_CRITICALITY",
+    "medications.kind": "MEDICATION_KIND",
+    "medications.unit": "STRENGTH_UNITS",
+    "medications.route": "ROUTES",
+    "medications.schedule.type": "SCHEDULE_TYPE",
+    "medications.schedule.with_food": "WITH_FOOD",
+    "vaccinations.status": "VACCINATION_STATUS",
     "doses.status": "DOSE_STATUS",
     "measurements.context.posture": "POSTURE",
     "measurements.context.side": "SIDE",
@@ -87,6 +124,75 @@ WRITE_FIELDS: dict[str, str] = {
     "symptoms.body_area": "BODY_AREAS",
     "symptoms.side": "BODY_SIDE",
     "memory.kind": "MEMORY_KIND",
+}
+
+# The collections whose write schema carries `corrects_id`. health-info supersedes the row it
+# names, in that service's own transaction; the five others — events, symptoms, check-ins,
+# notes and appointments — declare no such field and answer a `422` naming it.
+CORRECTING_COLLECTIONS: frozenset[str] = frozenset(
+    {
+        "goals",
+        "programs",
+        "conditions",
+        "injuries",
+        "allergies",
+        "medications",
+        "vaccinations",
+        "doses",
+        "measurements",
+        "memory",
+    }
+)
+
+# The collections a row can be read from, each with what its route accepts. Hand-written
+# because health-info publishes no param schema per collection, and because the two facts a
+# caller needs — whether the route is windowed, and which sort keys it takes — are otherwise
+# only discoverable by paying a 422. The tuple is that route's own `sort_query` keys.
+ROWS: dict[str, tuple[bool, tuple[str, ...]]] = {
+    "goals": (
+        False,
+        (
+            "baseline_on",
+            "by",
+            "created_at",
+            "direction",
+            "id",
+            "metric",
+            "priority",
+            "review_at",
+            "status",
+            "target",
+            "updated_at",
+        ),
+    ),
+    "programs": (
+        False,
+        ("created_at", "ended", "id", "name", "phase", "started", "updated_at"),
+    ),
+    "conditions": (
+        False,
+        ("created_at", "id", "name", "severity", "since", "status", "updated_at"),
+    ),
+    "injuries": (False, ("area", "created_at", "id", "since", "status", "updated_at")),
+    "allergies": (False, ("created_at", "id", "severity", "substance")),
+    "medications": (False, ("created_at", "id", "kind", "started", "stopped", "substance")),
+    "vaccinations": (False, ("at", "created_at", "id", "vaccine")),
+    "labs": (False, ("analyte", "collected_at", "created_at", "id", "panel")),
+    "practitioners": (False, ("created_at", "id", "name")),
+    "doses": (True, ("at", "created_at", "id", "scheduled_for", "status", "updated_at")),
+    "measurements": (True, ("at", "created_at", "id", "metric", "value")),
+    "events": (True, ("created_at", "end", "id", "kind", "start", "updated_at")),
+    "symptoms": (
+        True,
+        ("created_at", "id", "name", "onset_at", "resolved_at", "severity", "updated_at"),
+    ),
+    "checkins": (True, ("at", "created_at", "id")),
+    "notes": (True, ("at", "created_at", "id")),
+    "appointments": (True, ("at", "created_at", "id", "status")),
+    "memory": (
+        True,
+        ("created_at", "due_at", "id", "importance", "kind", "observed_at", "status"),
+    ),
 }
 
 
@@ -140,6 +246,7 @@ class RecordsSource:
         keep = {
             f"{self._key('metrics', {})}.json",
             f"{self._key('vocabulary', {})}.json",
+            f"{self._key('openapi.json', {})}.json",
         }
         removed = 0
         for path in self.cache.namespace_dir(self.cache_namespace).iterdir():
@@ -154,6 +261,7 @@ class RecordsSource:
         return removed
 
     def _error(self, exc: BaseException) -> dict[str, Any]:
+        """A read's failure: the message, the source, and the age of what a cache can serve."""
         age = self.cache.namespace_age_hours(self.cache_namespace)
         return {
             "error": str(exc),
@@ -161,6 +269,27 @@ class RecordsSource:
             "cache_age_hours": age,
             "cache_empty": age is None,
         }
+
+    def _write_error(self, exc: BaseException) -> dict[str, Any]:
+        """A write's failure: what upstream answered with, and whether the row can be there.
+
+        A write touches no cache, so an age here would describe a file it never read: the
+        cache keys belong to the read shape above and stay out of this one. `status` is what
+        tells a refused row from a service that never answered. Every `4xx` is a refusal —
+        including a `429` past its retries, since a throttled request is rejected before it
+        reaches the view, so nothing was stored and re-sending cannot duplicate it. No status
+        at all, or a `5xx`, is the case where the row may have committed with its answer lost.
+        """
+        answer: dict[str, Any] = {"error": str(exc), "source": self.NAME}
+        status = exc.status if isinstance(exc, SiblingError) else None
+        if status is not None:
+            answer["status"] = status
+        code = exc.code if isinstance(exc, SiblingError) else None
+        if code is not None:
+            answer["code"] = code
+        refused = status is not None and 400 <= status < 500
+        answer["outcome"] = "refused" if refused else "unanswered"
+        return answer
 
     def _key(self, path: str, params: dict[str, Any]) -> str:
         """A cache file name scoped to the upstream and the credential that answered.
@@ -208,6 +337,25 @@ class RecordsSource:
                 "registry_version": payload.get("registry_version"),
                 "payload": payload,
             },
+        )
+        return payload
+
+    async def _document(self, path: str) -> dict[str, Any]:
+        """A route that answers the API's own document, cached like every other read.
+
+        `/openapi.json` carries no `contract_version`, so the envelope check is what must
+        not run here; the document is served without a token and with `Cache-Control:
+        public, max-age=300`, which is the same five minutes this cache holds.
+        """
+        key = self._key(path, {})
+        cached = self.cache.read_json(self.cache_namespace, key)
+        if cached is not None and isinstance(cached.get("payload"), dict):
+            return cached["payload"]
+        payload = await self._client.get(path, envelope=False)
+        self.cache.write_json(
+            self.cache_namespace,
+            key,
+            {"fetched_at": time.time(), "payload": payload},
         )
         return payload
 
@@ -443,6 +591,15 @@ class RecordsSource:
 
     async def create_record(self, collection: str, fields: dict[str, Any]) -> dict[str, Any]:
         """Write one row into health-info. A refusal names what is wrong, never a traceback."""
+        if "corrects_id" in fields and collection not in CORRECTING_COLLECTIONS:
+            listed = ", ".join(sorted(CORRECTING_COLLECTIONS))
+            return {
+                "error": (
+                    f"{collection} takes no corrects_id: health-info supersedes a row only "
+                    f"where its write schema declares that field, which is {listed}"
+                ),
+                "source": self.NAME,
+            }
         try:
             body = dict(fields)
             if collection == "measurements":
@@ -452,7 +609,7 @@ class RecordsSource:
                 body = checked
             payload, location = await self._client.post(collection, body)
         except Exception as exc:
-            answer: dict[str, Any] = self._error(exc)
+            answer: dict[str, Any] = self._write_error(exc)
         else:
             answer = {
                 "collection": collection,
@@ -503,9 +660,8 @@ class RecordsSource:
     ) -> tuple[list[tuple[str, float]], bool]:
         """One value per local day for a metric code, as the resolver reads it.
 
-        `/measurements` filters on the window only and refuses any other query key, so the
-        window is read whole and filtered here. One window is one cached read, however many
-        metrics ask for it.
+        `/measurements` takes no metric filter, so the window is read whole and filtered
+        here. One window is one cached read, however many metrics ask for it.
         """
         rows, truncated = await self._collection(
             "measurements", {"start": start, "end": end}, cache_empty=False
@@ -794,6 +950,7 @@ class RecordsSource:
         subject: str | None = None,
         contains: str | None = None,
         kind: str | None = None,
+        status: str | None = None,
         pinned: bool | None = None,
         start_date: DateOrNone = None,
         end_date: DateOrNone = None,
@@ -802,9 +959,10 @@ class RecordsSource:
         """What was already concluded here: pinned first, then open follow-ups, then newest.
 
         The lookup, not a search index: `/memory` has no field filters upstream, so
-        `subject`, `contains`, `kind` and `pinned` filter the rows this read fetched.
-        `subject` matches health-info's normalised slug, `contains` is a case-insensitive
-        substring of the subject or the statement. `window_count` is what the window held
+        `subject`, `contains`, `kind`, `status` and `pinned` filter the rows this read
+        fetched. `subject` matches health-info's normalised slug, `contains` is a
+        case-insensitive substring of the subject or the statement, and `status` is that
+        service's own `active`/`superseded`/`done`. `window_count` is what the window held
         before filtering, so "no rows at all" and "nothing matched" never look alike.
         `fetch_truncated` means upstream had more pages; `truncated` means this read kept
         fewer rows than it matched.
@@ -814,6 +972,11 @@ class RecordsSource:
                 "available": False,
                 "reason": "disabled",
                 "note": "the memory block is switched off on the settings page",
+            }
+        if status is not None and status.strip().casefold() not in MEMORY_STATUS:
+            return {
+                "error": f"Unknown memory status {status!r}",
+                "allowed": list(MEMORY_STATUS),
             }
         try:
             start = parse_date(start_date) if start_date is not None else None
@@ -827,7 +990,9 @@ class RecordsSource:
             rows, more = await self.memory(start_date, end.isoformat())
         except Exception as exc:
             return {**self._error(exc), "available": False, "reason": "unavailable"}
-        matched = [row for row in rows if _memory_matches(row, subject, contains, kind, pinned)]
+        matched = [
+            row for row in rows if _memory_matches(row, subject, contains, kind, status, pinned)
+        ]
         shown = A.memory_order(matched)[:cap]
         answer: dict[str, Any] = {
             "available": True,
@@ -879,6 +1044,135 @@ class RecordsSource:
             return answer
         return {**payload, "source": self.NAME, "write_fields": dict(WRITE_FIELDS)}
 
+    async def health_info_rows(
+        self,
+        collection: str,
+        start_date: DateOrNone = None,
+        end_date: DateOrNone = None,
+        sort: str | None = None,
+        limit: int | None = None,
+    ) -> dict[str, Any]:
+        """One collection as far as this read went, newest local day first, each id in hand.
+
+        The dispatch is the `ROWS` table in this module rather than a guess: a collection
+        whose route takes no window is read without one however the dates are filled, and a
+        sort key that route does not offer is refused by name instead of dropped. Nothing
+        here picks a winner among the rows, which is the point — a second programme row
+        shows up as a second id, where a tool that ranks rows to one cannot say so.
+
+        What was left out is stated rather than implied: `window` is the window that was
+        read, 30 days ending today when the caller gave no dates, and a route that takes no
+        window reads all it has; `truncated` means this read kept fewer rows than it fetched,
+        and `fetch_truncated` means upstream had more pages than the cap allowed.
+        """
+        spec = ROWS.get(collection)
+        if spec is None:
+            return {
+                "error": f"health-info has no collection named {collection!r}",
+                "collections": sorted(ROWS),
+            }
+        if collection in CONTEXT_BLOCKS and not self.settings.context_enabled(collection):
+            return {
+                "available": False,
+                "reason": "disabled",
+                "note": f"the {collection} block is switched off on the settings page",
+            }
+        windowed, keys = spec
+        params: dict[str, Any] = {}
+        window: dict[str, str] | None = None
+        if windowed:
+            try:
+                end = (
+                    parse_date(end_date)
+                    if end_date is not None
+                    else parse_date(today_local(self.tz))
+                )
+                start = (
+                    parse_date(start_date)
+                    if start_date is not None
+                    else end - timedelta(days=DEFAULT_WINDOW_DAYS - 1)
+                )
+                validate_range(start.isoformat(), end.isoformat())
+            except ValueError as exc:
+                return {"error": str(exc)}
+            window = {"start": start.isoformat(), "end": end.isoformat()}
+            params.update(window)
+        if sort is not None:
+            key = sort.lstrip("-")
+            if key not in keys:
+                return {
+                    "error": f"{collection} does not sort on {key!r}",
+                    "sort_keys": list(keys),
+                }
+            params["sort"] = sort
+        cap = page_count(limit, self.settings.default_page_limit)
+        try:
+            # A measurements window is filled by a sync rather than by authoring, so an empty
+            # one may be that sync not having landed yet; every other collection here is
+            # authored, and empty stays empty until someone writes.
+            rows, more = await self._collection(
+                collection, params, cache_empty=collection != "measurements"
+            )
+        except Exception as exc:
+            return {**self._error(exc), "available": False, "reason": "unavailable"}
+        ordered = _by_local_day(rows, self.tz)
+        shown = ordered[:cap]
+        answer: dict[str, Any] = {
+            "available": True,
+            "source": self.NAME,
+            "collection": collection,
+            "rows": shown,
+            "count": len(shown),
+            "ids": [_identifier(row) for row in shown],
+            "window": window,
+            "sorted_by": sort or "the route's own default",
+            "order": (
+                f"newest local day in {self.tz} first, then id ascending; a row with no "
+                "readable stamp keeps its upstream place at the end"
+            ),
+            "truncated": len(ordered) > cap,
+            "fetch_truncated": more,
+        }
+        if not windowed and (start_date is not None or end_date is not None):
+            answer["ignored_dates"] = {"start_date": start_date, "end_date": end_date}
+        if not shown:
+            answer["note"] = f"this account has no {collection} rows"
+        return answer
+
+    async def health_info_schema(self) -> dict[str, Any]:
+        """Every collection health-info routes, and the body its POST route accepts.
+
+        Read from `/api/v1/openapi.json`, which that service serves without a token and
+        pins with its own tests, and cached for the one freshness window. `fields` is the
+        write schema's own property list: the JSON type, the bounds it carries, and whether
+        the field can be left out. A closed set that lives in that service's registry rather
+        than in the schema is not here — `get_vocabulary`'s `write_fields` is the pairing for
+        those. Nothing is guessed: when the document cannot be read this answers an error and
+        no `collections` at all, so a caller cannot mistake an unread shape for a free-form
+        one.
+        """
+        try:
+            document = await self._document("openapi.json")
+            if not isinstance(document.get("paths"), dict):
+                raise SiblingError(
+                    "health-info answered a document with no paths, so its write surface "
+                    "cannot be read"
+                )
+            collections = _collections(document, set(self.settings.write_collections()))
+        except Exception as exc:
+            return {**self._error(exc), "available": False, "reason": "unavailable"}
+        return {
+            "available": True,
+            "source": self.NAME,
+            "openapi": document.get("openapi"),
+            "collections": collections,
+            "note": (
+                "`allowed_here` is this install's writes block; a collection it does not tick "
+                "is refused by health_info_create however writable upstream is. Enum values "
+                "are not in this document: read get_vocabulary's write_fields for those."
+            ),
+        }
+
     def tools(self) -> list[Any]:
         return [
             self.get_medicine_logs,
@@ -886,12 +1180,127 @@ class RecordsSource:
             self.get_health_timeline,
             self.get_memory,
             self.get_vocabulary,
+            self.health_info_rows,
+            self.health_info_schema,
         ]
 
 
 def settings_disabled(settings: Settings) -> bool:
     """Whether the settings page switches the memory block off, so a memory read is refused."""
     return not settings.context_enabled("memory")
+
+
+def _identifier(row: dict[str, Any]) -> int:
+    """A row's id as a number, or 0 where it carries none: only used for ordering and naming."""
+    try:
+        return int(row.get("id") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _stamp(row: dict[str, Any]) -> str:
+    """The one value that dates a row, in the order health-info's collections carry them."""
+    for key in STAMP_FIELDS:
+        value = row.get(key)
+        if value:
+            return str(value)
+    return ""
+
+
+def _by_local_day(rows: list[dict[str, Any]], tz: str) -> list[dict[str, Any]]:
+    """Newest local day first, and the id ascending inside that day.
+
+    Two sorts on purpose: the day has to descend while the id climbs, and one comparison
+    cannot do both. A row whose stamp does not parse has no day, so it sorts after every
+    dated row and keeps the order upstream gave it.
+    """
+    days = local_days([{"at": _stamp(row)} for row in rows], tz)
+    by_id = sorted(zip(rows, days, strict=True), key=lambda pair: _identifier(pair[0]))
+    return [row for row, _day in sorted(by_id, key=lambda pair: pair[1], reverse=True)]
+
+
+def _resolve(spec: Any, document: dict[str, Any]) -> dict[str, Any]:
+    """The schema a `$ref` names, inside this one document, or the schema itself."""
+    if not isinstance(spec, dict):
+        return {}
+    ref = spec.get("$ref")
+    if not isinstance(ref, str) or not ref.startswith("#/"):
+        return spec
+    node: Any = document
+    for part in ref[2:].split("/"):
+        node = node.get(part) if isinstance(node, dict) else None
+    return node if isinstance(node, dict) else {}
+
+
+def _field_shape(spec: dict[str, Any], document: dict[str, Any]) -> dict[str, Any]:
+    """One property as a write needs it: its type, its bounds, and whether it may be absent.
+
+    pydantic renders `int | None` as an `anyOf` of the type and `null`, so the branch that
+    names a type is the one to read; a closed set is either on the schema or inside a branch.
+    """
+    schema = _resolve(spec, document)
+    branches = [branch for branch in schema.get("anyOf") or [] if isinstance(branch, dict)]
+    branches = [_resolve(branch, document) for branch in branches] or [schema]
+    types = [str(branch["type"]) for branch in branches if branch.get("type")]
+    out: dict[str, Any] = {"type": " | ".join(types) or "any"}
+    for source in [schema, *branches]:
+        for key in ("enum", "max_length", "min_length", "maximum", "minimum"):
+            if key in source and key not in out:
+                out[key] = source[key]
+    if "default" in schema:
+        out["default"] = schema["default"]
+    return out
+
+
+def _creation(operation: dict[str, Any], document: dict[str, Any]) -> dict[str, Any]:
+    """The POST body of one route: the fields it takes and the ones it insists on.
+
+    Every step tolerates a body that is not the shape OpenAPI describes, because a document
+    this build only reads must never fail the tool it answers.
+    """
+    body = operation.get("requestBody")
+    content = body.get("content") if isinstance(body, dict) else None
+    media = content.get("application/json") if isinstance(content, dict) else None
+    schema = _resolve(media.get("schema") if isinstance(media, dict) else {}, document)
+    required = [str(name) for name in schema.get("required") or []]
+    properties = schema.get("properties")
+    fields = {
+        str(name): _field_shape(spec, document)
+        for name, spec in (properties.items() if isinstance(properties, dict) else ())
+    }
+    return {
+        "required": required,
+        "fields": fields,
+        "accepts_corrects_id": "corrects_id" in fields,
+    }
+
+
+def _collections(document: dict[str, Any], allowed: set[str]) -> dict[str, Any]:
+    """Every collection root the document routes, with what each one accepts.
+
+    A path with a parameter in it is a detail route and no collection, and the document's
+    own roots are the list: nothing is added here that the service did not publish.
+    """
+    collections: dict[str, Any] = {}
+    paths = document.get("paths")
+    if not isinstance(paths, dict):
+        return collections
+    for path, operations in paths.items():
+        if not isinstance(operations, dict) or "{" in path:
+            continue
+        name = path.rstrip("/").rsplit("/", 1)[-1]
+        methods = sorted(verb.upper() for verb in operations if not verb.startswith("x-"))
+        entry: dict[str, Any] = {
+            "path": path,
+            "methods": methods,
+            "writable": "POST" in methods,
+            "allowed_here": name in allowed,
+        }
+        post = operations.get("post")
+        if isinstance(post, dict):
+            entry["creation"] = _creation(post, document)
+        collections[name] = entry
+    return collections
 
 
 def _slug(value: str) -> str:
@@ -985,9 +1394,10 @@ def _memory_matches(
     subject: str | None,
     contains: str | None,
     kind: str | None,
+    status: str | None,
     pinned: bool | None,
 ) -> bool:
-    """Whether one row answers the lookup: equality on subject, kind and pinned, text by search."""
+    """Whether one row answers the lookup: equality on its fields, text by search."""
     if subject is not None:
         wanted = _slug(subject)
         # A subject with nothing to slug names no row, rather than every row with no subject.
@@ -995,6 +1405,11 @@ def _memory_matches(
             return False
     if kind is not None and str(row.get("kind") or "").casefold() != kind.strip().casefold():
         return False
+    if status is not None:
+        # A row health-info does not stamp reads as `active`, which is its own model default.
+        stored = str(row.get("status") or "active").strip().casefold()
+        if stored != status.strip().casefold():
+            return False
     if pinned is not None and bool(row.get("pinned")) is not pinned:
         return False
     if contains is not None:

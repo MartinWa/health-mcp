@@ -45,10 +45,18 @@ bearer token reaches one account's data and no other
   statuses and the rest, keyed by registry tuple, plus `write_fields` pairing each
   enum field a write can send to its tuple — so a write checks a value instead of
   guessing at one ([authored context](docs/usage.md#authored-context))
+- `health_info_rows` lists one collection as it stands — a page of rows with their ids,
+  newest local day first, and the window and truncation flags saying what it left out —
+  so a duplicate row is visible instead of ranked away, and `health_info_schema` digests
+  health-info's own OpenAPI document into the body each collection accepts
+  ([the write tool](docs/api.md#the-write-tool))
 - `health_info_create` is the one write tool, aimed at health-info and only
   registered when a collection is allowed; a row carrying `corrects_id` is the
   one way existing data is superseded, and everything is otherwise append-only
   ([the write tool](docs/api.md#the-write-tool))
+- An account's own day: `tz` on `/settings` decides what a calendar date means for
+  every source at once, and `TZ` is the deployment's fallback
+  ([settings](docs/usage.md#day))
 - Two exposure sets, `health` and `health-coach`: a client's tool list is its set
   alone, which `uv run python -m health_mcp.tools --names --agent <set>` prints
   ([exposure sets](docs/api.md#exposure-sets))
@@ -95,8 +103,11 @@ subset, and `refresh_cache` — clearing one source's namespace — is the only
 destructive tool. `health_info_create(fields, collection)` writes one health-info
 row when the settings document allows that collection; a `corrects_id` in the
 fields makes health-info supersede the named row, which is the only way stored
-data is ever replaced. The generated tool list, not any table in these pages, is
-authoritative — see [the API](docs/api.md).
+data is ever replaced. The two singleton writes are deliberately not here:
+`PATCH /environment` (gym access, equipment) and `PUT /state/{domain}` ("no
+injuries") are the owner's own pages in health-info, no tool writes them, and a
+`memory` row is not a stand-in for one. The generated tool list, not any table in
+these pages, is authoritative — see [the API](docs/api.md).
 
 ## Documentation
 

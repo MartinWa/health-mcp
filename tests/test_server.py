@@ -41,6 +41,7 @@ from health_mcp.server import (
     tool_annotations,
 )
 from health_mcp.store import CacheStore
+from health_mcp.utils import today_local
 from health_mcp.web.source_config import set_source_config
 
 pytestmark = pytest.mark.django_db
@@ -60,8 +61,8 @@ def test_both_sources_registers_exactly_the_documented_surface(tmp_path):
     assert registered(mcp) == tools_module.names(settings)
 
 
-def test_a_read_only_install_with_every_source_registers_thirty_nine_tools(tmp_path):
-    """Four source modules and the composites: 39 tools, the write tool not among them."""
+def test_a_read_only_install_with_every_source_registers_forty_one_tools(tmp_path):
+    """Four source modules and the composites: 41 tools, the write tool not among them."""
     from helpers import all_settings
 
     settings = all_settings(
@@ -70,12 +71,14 @@ def test_a_read_only_install_with_every_source_registers_thirty_nine_tools(tmp_p
 
     names = registered(create_server(settings))
 
-    assert len(names) == 39
+    assert len(names) == 41
     assert "get_memory" in names
     assert "get_vocabulary" in names
+    assert "health_info_rows" in names
+    assert "health_info_schema" in names
     assert "health_info_create" not in names
     # The generator still counts the write tool unconditionally: the one known gap.
-    assert len(tools_module.names(None, all_sources=True)) == 40
+    assert len(tools_module.names(None, all_sources=True)) == 42
 
 
 def test_strong_only_install_registers_no_openwearables_tools(tmp_path):
@@ -1255,4 +1258,52 @@ def test_the_merged_answer_keeps_the_context_the_panels_carried(tmp_path):
         "postures": {"sitting": 1, "standing": 1},
         "without_context": 0,
         "mixed_posture_days": ["2026-01-01"],
+    }
+
+
+def test_status_names_the_accounts_day_and_where_it_came_from(tmp_path):
+    settings = both_settings(tmp_path, tz="Europe/Berlin")
+    out = run(compose_status({}, CacheStore(tmp_path / "cache"), settings, 3))
+
+    assert out["timezone"] == "Europe/Berlin"
+    assert out["timezone_source"] == "default"
+    assert out["today"] == today_local("Europe/Berlin")
+
+
+def test_status_names_both_zones_when_the_document_and_the_deployment_differ(tmp_path, monkeypatch):
+    """One account's day is its own: the deployment's TZ is named beside it, not silently used."""
+    from helpers import write_settings
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("TZ", "UTC")
+    owner()
+    write_settings({"tz": "Pacific/Auckland"})
+    settings = load_settings(owner())
+
+    out = run(compose_status({}, CacheStore(tmp_path / "cache"), settings, 3))
+
+    assert out["timezone"] == "Pacific/Auckland"
+    assert out["timezone_source"] == "settings document"
+    assert out["environment_timezone"] == "UTC"
+    assert out["today"] == today_local("Pacific/Auckland")
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_reload_carries_the_accounts_day_and_where_it_came_from(tmp_path, monkeypatch):
+    """A save that adds a zone must not leave `get_status` calling it the default."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("TZ", "UTC")
+    settings = make_settings(tmp_path)
+    mcp = create_server(settings)
+    assert settings.timezone_note() == {"timezone": "Europe/Berlin", "timezone_source": "default"}
+
+    write_settings({"tz": "Pacific/Auckland"})
+    run(mcp.reload_sources(owner()))
+
+    assert settings.timezone_note() == {
+        "timezone": "Pacific/Auckland",
+        "timezone_source": "settings document",
+        "environment_timezone": "UTC",
+        "timezone_note": "the settings document sets this account's day; TZ is the deployment "
+        "default",
     }

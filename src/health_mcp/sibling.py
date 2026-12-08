@@ -211,7 +211,14 @@ class SiblingClient:
         params: dict[str, Any] | None = None,
         *,
         deadline: float | None = None,
+        envelope: bool = True,
     ) -> dict[str, Any]:
+        """Read one route. `envelope=False` is for a route that answers a document.
+
+        `/openapi.json` is the API's own schema: it carries no `contract_version`, so the
+        envelope check would refuse the one route that describes every other. Everything
+        else — the retry rule, the deadline, the error shape — is the same read.
+        """
         loop = asyncio.get_running_loop()
         stop = loop.time() + (self.deadline if deadline is None else deadline)
         attempt = 0
@@ -237,7 +244,8 @@ class SiblingClient:
                     ) from exc
                 if not isinstance(payload, dict):
                     raise SiblingError(f"Unexpected response envelope from {self.name}")
-                self.check_envelope(payload)
+                if envelope:
+                    self.check_envelope(payload)
                 return payload
             except httpx.HTTPStatusError as exc:
                 error = self._error(exc.response, "GET", path)

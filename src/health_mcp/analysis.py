@@ -1227,9 +1227,18 @@ def workout_goal_progress(
         "target": target,
         "target_source": target_source,
         "remaining": max(round(target - sessions, 1), 0.0),
-        "progress_pct": round(100 * sessions / target, 1) if target else None,
+        "progress_pct": (
+            round(100 * sessions / target, 1) if target and target_applies is not False else None
+        ),
         "deadline": deadline,
     }
+    if target and target_applies is False:
+        # A percentage of a target the window falls outside measures something else: 749
+        # sessions against a 76-session year reads 985.5 and says nothing about the goal.
+        out["progress_withheld"] = (
+            "the window falls outside the period this target applies to, so no percentage "
+            "is reported; `sessions` and `target` are still the raw figures"
+        )
     if counted_types is not None:
         out["counted_types"] = list(counted_types)
     if target_applies is not None:
@@ -1240,8 +1249,9 @@ def workout_goal_progress(
         "sessions counts the workout types the health-info programme declares "
         "(program.workout_types) when it declares any, and every workout type otherwise; "
         "the target comes from the health-info goal for the workouts metric (or an explicit "
-        "override). target_applies is false when the window falls outside the goal's "
-        "period, so the percentage is not a measure of that goal."
+        "override). target_applies says whether the window sits inside the goal's period, "
+        "and progress_pct is withheld when it does not, so a percentage is never a measure "
+        "of a different period."
     )
     return out
 

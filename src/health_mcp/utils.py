@@ -17,6 +17,9 @@ import pandas as pd
 DATE_FMT = "%Y-%m-%d"
 HARD_MAX_POINTS = 1000
 MAX_RANGE_DAYS = 1830
+# The window a tool answers when the caller gives no dates: the same 30 days the upstream
+# services default to, so a question with no window in it gets one answer everywhere.
+DEFAULT_WINDOW_DAYS = 30
 DEFAULT_TZ = "UTC"
 _DATE_ONLY = r"\d{4}-\d{2}-\d{2}"
 _STRICT_DATE = re.compile(rf"^{_DATE_ONLY}$")

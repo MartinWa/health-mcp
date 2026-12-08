@@ -95,9 +95,18 @@ reason it is skipped shows up in `get_status` under `skipped`.
 
 `/settings` edits the signed-in account's settings document: validated JSON in that
 account's own row, written by this page and by `/sources`, and read whenever the server
-serves that account. The page is one form with four sections — Categories, Context,
-Priority, Writes — and a single *Save changes* button; *Saving applies the change to the
-running server.*
+serves that account. The page is one form with five sections — Categories, Context,
+Priority, Day, Writes — and a single *Save changes* button; *Saving applies the change
+to the running server.*
+
+### Day
+
+The zone every date in this account's answers is a calendar date in. Blank keeps the
+deployment's `TZ`; a stored zone (`tz` in the document) wins over it, because one
+account's day is the more specific statement and `TZ` is only the fallback. It applies
+to every source at once — the cache is already per account, so nothing is left on the
+old day — and `get_status` names both: `timezone`, `timezone_source` and, when they
+differ, `environment_timezone`. A name that is not an IANA zone is refused at save.
 
 ### Categories
 
@@ -164,11 +173,15 @@ installation can serve rather than an empty window — as does a panel metric su
 ### Writes
 
 `writes.collections` is the allow list of health-info collections the write tool may
-fill: goals, programs, events, conditions, injuries, doses, measurements, symptoms,
-checkins, notes, appointments, memory — twelve in all. The list is the switch: an
-empty list means writes are off, and the write tool is not registered at all. There
-is no separate on/off key; a legacy `writes.enabled` in an old document is dropped,
-and an install that had it off keeps zero collections.
+fill: goals, programs, events, conditions, injuries, allergies, medications,
+vaccinations, doses, measurements, symptoms, checkins, notes, appointments, memory —
+fifteen in all. It is exactly the collections that service accepts a POST on: its
+`practitioners` and `labs` are read-only with no write schema at all, and its
+`environment` and domain states are the owner's own pages rather than rows, so no
+amount of work here makes any of those writable. The list is the switch: an empty list
+means writes are off, and the write tool is not registered at all. There is no
+separate on/off key; a legacy `writes.enabled` in an old document is dropped, and an
+install that had it off keeps zero collections.
 
 The write/read conflict rule from the Context section applies here: name a collection
 in both lists and the save is refused.
@@ -246,6 +259,14 @@ subset:
 - `get_profile` — the authored context, below.
 - `get_sleep_training_correlation` — lifting volume against sleep, with the lag in
   days (0-7, default 1).
+- `get_goal_progress` — one goal's progress, and it names what decided the count:
+  `programme` carries the `id`, `name` and `started` of the health-info programme row
+  the workout types came from, plus how many programme rows exist, and `sources_used`
+  names the feed that counted. A second programme row is a duplicate upstream rather
+  than a version, so a count that changed shape between two calls is visible there;
+  `health_info_rows` lists the rows themselves. A window outside the goal's own period
+  reports `target_applies: false` and withholds `progress_pct` rather than printing a
+  percentage of a period it is not measuring.
 
 When data looks stale, call `refresh_cache`. Cached responses are fresh for 5
 minutes — a fixed policy, not a setting — and `refresh_cache` clears one source's
@@ -284,10 +305,12 @@ equipment, work pattern and load, cooking facilities and notes; the substance an
 region fields of the upstream page are deliberately never read.
 
 `get_memory` is the lookup into what was concluded before: pinned rows first, then
-open follow-ups by due date, then newest, filtered by `subject`, `contains`, `kind`
-or `pinned`. It keeps at most 25 rows; `truncated` means this read kept fewer rows
-than it matched and `fetch_truncated` means upstream had more pages, and the two are
-kept apart because one is a filter and the other is a page ceiling.
+open follow-ups by due date, then newest, filtered by `subject`, `contains`, `kind`,
+`status` (`active`, `superseded` or `done`) or `pinned`. A superseded row stays in the
+list upstream, so `status` is how one is told from a live one without reading every
+statement. It keeps at most 25 rows; `truncated` means this read kept fewer rows than
+it matched and `fetch_truncated` means upstream had more pages, and the two are kept
+apart because one is a filter and the other is a page ceiling.
 
 `get_vocabulary` answers the closed values health-info publishes. `enums` is keyed by
 registry tuple, never by the field that accepts one, so the answer carries
@@ -332,12 +355,24 @@ the person reading it.
 when `writes.collections` is non-empty and health-info is configured. It POSTs one
 row into one collection; nothing in this server updates or deletes.
 
+`collection` has no default: a write that omits it lands nowhere rather than in the one
+collection reserved for an agent's own conclusions. Two reads make a row buildable
+without guessing: `health_info_schema` digests health-info's own OpenAPI document into
+each collection's POST body — its fields, which are required, and which collections take
+`corrects_id` — and `health_info_rows` lists what is already stored, ids in hand.
+
 What belongs where: `memory` holds the agent's own conclusions, `symptoms` and
 `checkins` hold events, `measurements` holds numbers, and the rest follow health-info's
-own documentation. Three refusals are worth knowing before the first write:
+own documentation. The environment and a domain's standing state are the owner's own:
+gym access and equipment are edited on health-info's environment page, "no injuries" is
+a domain state set there, and neither has a tool here. A `memory` row is not a stand-in
+for either. Four refusals are worth knowing before the first write:
 
 - A collection the settings document does not allow is refused with an error that
   names the settings page. This is the allow list at work, not a bug.
+- `corrects_id` on a collection whose write schema does not declare it is refused by
+  name, before anything is sent: that is `events`, `symptoms`, `checkins`, `notes` and
+  `appointments`.
 - A `memory` row carrying `pinned` is refused: pinning is the owner's own gesture,
   and the agent does not make it. Write the row without the field.
 - A `measurements` row is validated locally before anything is sent: a metric code
@@ -346,9 +381,19 @@ own documentation. Three refusals are worth knowing before the first write:
   `422` names the field too.
 
 One carve-out lets stored data change: a row carrying `corrects_id` names an existing
-row, and health-info supersedes that row. This is the only way data already written
-is ever replaced, and it is still a POST — the server appends a correcting row and
-lets health-info do the superseding.
+row, and health-info supersedes that row. This is the only way data already written is
+ever replaced, and it is still a POST — the server appends a correcting row and lets
+health-info do the superseding. health-info accepts the field on goals, programs,
+conditions, injuries, allergies, medications, vaccinations, doses, measurements and
+memory; the five above are the ones that declare no such field. Without it, a
+correction is a second row beside the first, and the newest wins on every read.
+
+A refused write answers `status` and `code` when upstream sent them, and `outcome`:
+`refused` means nothing was stored — every `4xx`, including a `429` past its retries,
+which is rejected before the view runs — and `unanswered` means the row may have
+committed with its answer lost, which is a connection error or a `5xx` and is the case
+that wants a read-back. The answer carries no `cache_age_hours`, because a write reads
+no cache — that figure belongs to a read.
 
 ## From a token
 

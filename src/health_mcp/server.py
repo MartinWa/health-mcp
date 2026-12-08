@@ -39,6 +39,7 @@ from .sources.records import RecordsSource
 from .sources.strong import StrongSource
 from .store import CACHE_TTL_MINUTES, CacheStore
 from .utils import (
+    DEFAULT_TZ,
     filter_range,
     instant_or_day,
     local_day_str,
@@ -1252,6 +1253,7 @@ async def compose_goal_progress(
             )
     counted_types: list[str] | None = None
     programme_state = "missing"
+    programme: dict[str, Any] | None = None
     if metric != "weight" and records_source is not None:
         try:
             programs, programs_more = await records_source.programs()
@@ -1273,8 +1275,24 @@ async def compose_goal_progress(
                 declared = program.get("workout_types") if isinstance(program, dict) else None
                 if isinstance(program, dict):
                     programme_state = "read"
+                    programme = {
+                        "id": program.get("id"),
+                        "name": program.get("name"),
+                        "started": program.get("started"),
+                        "rows": len(programs),
+                    }
+                    if len(programs) > 1:
+                        # Append-only upstream, so a second row is a duplicate rather than a
+                        # version: naming the one used is what makes the difference visible.
+                        warnings.append(
+                            f"health-info holds {len(programs)} programme rows; this count uses "
+                            f"the newest started one, id {programme['id']} "
+                            f"({programme['name']!r}) — health_info_rows names the rest"
+                        )
                 if isinstance(declared, list) and declared:
                     counted_types = [str(item) for item in declared]
+                if isinstance(programme, dict) and counted_types:
+                    programme["workout_types"] = list(counted_types)
     try:
         if metric == "weight":
             points, weight_provenance, weight_truncated = await merged_weight(
@@ -1330,6 +1348,13 @@ async def compose_goal_progress(
             )
             out["fetch_truncated"] = {"workouts": truncated}
             out["exact"] = not truncated
+            # Both feeds, named: the sessions are counted off openwearables' workouts, and the
+            # target and the workout types that bound that count come from health-info a few
+            # lines up. Naming one would make the figure look like a single source's answer,
+            # and Strong's own count for the same window is a third number no answer points at.
+            out["sources_used"] = ["openwearables"]
+            if records_source is not None:
+                out["sources_used"].append("records")
             if truncated:
                 warnings.append(
                     "the workout fetch hit the page ceiling; the session count is a lower bound"
@@ -1339,9 +1364,14 @@ async def compose_goal_progress(
     out["goal_metric"] = goal.get("metric") if goal is not None else None
     out["goal_direction"] = goal.get("direction") if goal is not None else None
     out["target_original"] = target_original
+    if programme is not None:
+        out["programme"] = programme
     if target_period is not None:
         out["target_period"] = target_period
         out["target_applies"] = target_applies
+    # The day the window is a window in: a calendar date in the account's own zone, which
+    # the settings document may set, so naming it keeps two accounts' answers comparable.
+    out["timezone"] = settings.tz if settings is not None else DEFAULT_TZ
     out["period"] = {"start": start_date, "end": end_date}
     if warnings:
         out["warning"] = "; ".join(warnings)
@@ -1539,7 +1569,7 @@ async def compose_status(
                 }
     return {
         "today": today_local(settings.tz),
-        "timezone": settings.tz,
+        **settings.timezone_note(),
         "server_version": __version__,
         "tool_count": tool_count,
         "sources": per_source,
@@ -1610,38 +1640,54 @@ def health_info_create_tool(sources: Mapping[str, Source], settings: Settings) -
         ],
         collection: Annotated[
             str,
-            Field(description="health-info collection to write; 'memory' unless told otherwise"),
-        ] = "memory",
+            Field(description="health-info collection to write; there is no default collection"),
+        ],
     ) -> dict[str, Any]:
         """Write one row into health-info and answer what it stored.
 
-        `fields` is that collection's row as health-info documents it. An unknown field or
-        a mismatched unit comes back as a 422 naming the field, which is worth acting on. A
-        value from a closed set — an event kind, an injury status — is whatever
-        `get_vocabulary` lists for that field, through its `write_fields` pairing; read it
-        rather than guess a value and pay a `422`. A `measurements` row is `metric` +
-        `value` in the metric's own unit, or a blood-pressure panel: `metric:
-        "blood_pressure"` with `components: {systolic, diastolic}`, optional `pulse`, and no
-        `value`. A metric code health-info does not list, or one whose use carries neither
-        `log` nor `panel` for the shape you send, is refused here before anything is sent.
+        `fields` is that collection's row as health-info documents it: `health_info_schema`
+        is the body each collection accepts, and `health_info_rows` lists what is already
+        there with every id. An unknown field or a mismatched unit comes back as a 422 naming
+        the field, which is worth acting on. A value from a closed set — an event kind, an
+        injury status — is whatever `get_vocabulary` lists for that field, through its
+        `write_fields` pairing; read it rather than guess a value and pay a `422`. A
+        `measurements` row is `metric` + `value` in the metric's own unit, or a
+        blood-pressure panel: `metric: "blood_pressure"` with `components: {systolic,
+        diastolic}`, optional `pulse`, and no `value`. A metric code health-info does not
+        list, or one whose use carries neither `log` nor `panel` for the shape you send, is
+        refused here before anything is sent.
+
+        `corrects_id` names the row this one supersedes, and it is how a wrong row is fixed:
+        without it a correction is a second row beside the first, and the newest wins on
+        every read. health-info accepts it on goals, programs, conditions, injuries,
+        allergies, medications, vaccinations, doses, measurements and memory; events,
+        symptoms, check-ins, notes and appointments declare no such field, and a row carrying
+        one there is refused here by name rather than by a bare 422.
 
         What belongs here: memory holds the agent's own conclusions, symptoms and check-ins
         hold events, measurements hold numbers. A note is the person's own text, written only
-        if the settings document lists that collection. Nothing is ever deleted.
+        if the settings document lists that collection. Nothing is ever deleted. The
+        environment and a domain's standing state are not writable from here at all: gym
+        access, equipment and an answer such as "no injuries" are the owner's own, authored on
+        health-info's pages, and a memory row standing in for one is a fact in the wrong place.
         """
         records = sources.get("records")
         if not isinstance(records, RecordsSource):
             return {"error": "health-info is not configured", "missing": ["records"]}
         if collection not in settings.write_collections():
-            allowed = list(settings.write_collections())
+            enabled = list(settings.write_collections())
             if collection in WRITE_COLLECTIONS:
                 return {
                     "error": (
                         f"{collection} is not allowed for writes; tick it on the settings page"
                     ),
-                    "allowed": allowed,
+                    "allowed": enabled,
                 }
-            return {"error": f"Unknown collection {collection!r}", "allowed": allowed}
+            return {
+                "error": f"Unknown collection {collection!r}",
+                "allowed": list(WRITE_COLLECTIONS),
+                "enabled": enabled,
+            }
         if collection == "memory" and "pinned" in fields:
             return {
                 "error": (
@@ -1771,7 +1817,14 @@ def create_server(
             Field(description="Explicit target override; the response labels it as an override"),
         ] = None,
     ) -> dict[str, Any]:
-        """Progress toward the health-info goal (or an explicit target) for weight or workouts."""
+        """Progress toward the health-info goal (or an explicit target) for weight or workouts.
+
+        `sources_used` names every source behind the figure: a weight series carries the
+        resolver's provenance, and a workout count names both openwearables, whose workouts
+        were counted, and health-info, whose goal set the target and whose programme set the
+        workout types that bound the count. A percentage is withheld when the window falls
+        outside the period the target applies to.
+        """
         return await compose_goal_progress(built, start_date, end_date, metric, target, settings)
 
     @metric_tool
@@ -1954,6 +2007,10 @@ def create_server(
             setattr(settings, field, getattr(fresh, field))
         settings._document = fresh._document
         settings._unreadable_tokens = fresh._unreadable_tokens
+        # Where the day came from is part of the answer, so it reloads with the zone: a save
+        # that adds a zone must not leave get_status calling it the default.
+        settings._tz_source = fresh._tz_source
+        settings._environment_tz = fresh._environment_tz
         mcp.instructions = instructions_for(sorted(built))
         apply_tools()
         for source in dropped:

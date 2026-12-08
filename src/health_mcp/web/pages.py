@@ -318,6 +318,23 @@ def sources_form(
     return "".join(parts)
 
 
+def _timezone(document: SettingsDocument) -> str:
+    """The account's own day: blank keeps the deployment's `TZ`, which is the fallback."""
+    stored = document.tz or ""
+    return "".join(
+        [
+            '<section class="card" aria-labelledby="tz-h">',
+            '<h2 id="tz-h">Day</h2>',
+            '<div class="field"><label for="tz">Timezone</label>'
+            f'<input id="tz" name="tz" value="{html.escape(stored)}" placeholder="Europe/Berlin" '
+            'autocapitalize="none" spellcheck="false" autocomplete="off"></div>',
+            '<p class="hint">Every date in this account\'s answers is a calendar date in this '
+            "zone. Leave it blank to use the installation's TZ.</p>",
+            "</section>",
+        ]
+    )
+
+
 def _categories(document: SettingsDocument, availability: Mapping[str, str]) -> str:
     parts: list[str] = [
         '<section class="group" aria-labelledby="categories-h">'
@@ -463,11 +480,13 @@ def settings_form(
         '<a class="action" href="#categories-h">Categories</a>'
         '<a class="action" href="#context-h">Context</a>'
         '<a class="action" href="#priority-h">Priority</a>'
+        '<a class="action" href="#tz-h">Day</a>'
         '<a class="action" href="#writes-h">Writes</a>'
         "</nav></div>",
         _categories(document, availability),
         _context(document),
         _priority(document),
+        _timezone(document),
         _writes(document),
         '<div class="actions"><button class="primary" type="submit">Save changes</button>'
         '<span class="hint">Applies on save.</span></div></form>',
@@ -638,6 +657,9 @@ def settings_from_form(form: Any, current: SettingsDocument, user: Any) -> Setti
     raw["writes"] = {"collections": [name for name in WRITE_COLLECTIONS if name in ticked]}
     ticked_blocks = form.getlist("context.block")
     raw["context"] = {"disabled": [name for name in CONTEXT_BLOCKS if name not in ticked_blocks]}
+    # Blank is not "UTC": it is "whatever the installation's TZ says", which is the one
+    # answer an account that never touched this field must keep.
+    raw["tz"] = _text(form.get("tz")) or None
     return SettingsDocument.model_validate(raw)
 
 

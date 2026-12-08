@@ -335,16 +335,17 @@ def test_a_block_both_ticked_for_writing_and_unticked_for_reading_is_refused(tmp
     assert post.text.count('name="context.block"') == len(CONTEXT_BLOCKS)
 
 
-def test_the_four_sections_render_in_order_and_every_jump_link_lands(tmp_path, monkeypatch):
+def test_the_five_sections_render_in_order_and_every_jump_link_lands(tmp_path, monkeypatch):
     app, _ = build(tmp_path, monkeypatch)
 
     page = request(app, "GET", SETTINGS_PATH, headers=session_headers()).text
 
-    headings = ("categories-h", "context-h", "priority-h", "writes-h")
+    headings = ("categories-h", "context-h", "priority-h", "tz-h", "writes-h")
     positions = [page.index(f'id="{name}"') for name in headings]
     assert positions == sorted(positions)
-    # Every jump link lands on one of those four headings.
+    # Every jump link lands on one of those five headings, and the day is editable there.
     assert re.findall(r'href="#([^"]+)"', page) == list(headings)
+    assert 'id="tz" name="tz"' in page
 
 
 def test_one_save_still_submits_every_card(tmp_path, monkeypatch):
@@ -1753,3 +1754,24 @@ def test_a_token_write_that_fails_leaves_the_document_alone(tmp_path, monkeypatc
     assert response.status_code == 500
     assert "database is locked" in response.text
     assert read_settings(account()).sources["strong"].url == "https://strong.test"
+
+
+def test_the_day_is_saved_and_a_zone_that_does_not_exist_is_refused(tmp_path, monkeypatch):
+    """The one editor for the document, so the account's own day is editable here."""
+    app, _ = build(tmp_path, monkeypatch)
+
+    saved, _ = post_and_follow(app, SETTINGS_PATH, categories_form(tz="Pacific/Auckland"))
+
+    assert saved.status_code == 303
+    assert read_settings(account()).tz == "Pacific/Auckland"
+
+    refused, _ = post_and_follow(app, SETTINGS_PATH, categories_form(tz="Mars/Olympus"))
+
+    assert refused.status_code == 400
+    assert "Unknown timezone" in refused.text
+    assert read_settings(account()).tz == "Pacific/Auckland"
+
+    cleared, _ = post_and_follow(app, SETTINGS_PATH, categories_form(tz=""))
+
+    assert cleared.status_code == 303
+    assert read_settings(account()).tz is None
