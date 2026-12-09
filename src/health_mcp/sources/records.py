@@ -174,14 +174,27 @@ CORRECTING_COLLECTIONS: frozenset[str] = frozenset(
 # leaves open. The authority is that service's `validate_schedule`; this table restates it
 # because the OpenAPI union does not carry it yet, and both the schema answer and the probe
 # read it from here. Drop the entry when that document publishes the union.
+#
+# Every type is answered, an empty list included: a probe that names a type and no required
+# field is the false green this table exists to remove.
 WRITE_RULES: dict[str, dict[str, Any]] = {
     "medications": {
         "schedule": {
             "types": ["interval", "weekly", "daily", "cycle", "prn"],
-            "required": {"interval": ["every_days"], "weekly": ["days_of_week"]},
+            "required": {
+                "interval": ["every_days"],
+                "weekly": ["days_of_week"],
+                "cycle": ["on_days", "off_days"],
+                "prn": ["max_per_day"],
+                "daily": [],
+            },
             "bounds": {
                 "every_days": "1..365",
                 "days_of_week": "1..7, Monday is 1, at least one",
+                "on_days": "1..365",
+                "off_days": "0..365",
+                "max_per_day": "1..24",
+                "times": "HH:MM, one per dose slot",
             },
             "optional_on_every_type": ["times", "with_food"],
         },
@@ -677,13 +690,9 @@ class RecordsSource:
             except Exception as exc:
                 return self._write_error(exc, sent=False)
         try:
-            if "corrects_id" in fields and collection not in CORRECTING_COLLECTIONS:
-                listed = ", ".join(sorted(CORRECTING_COLLECTIONS))
-                raise _local_refusal(
-                    f"{collection} takes no corrects_id: health-info supersedes a row only "
-                    f"where its write schema declares that field, which is {listed}"
-                )
             body = dict(fields)
+            if "corrects_id" in body:
+                await self._require_correctable(collection)
             if collection == "measurements":
                 body = await self._measurement_body(body)
         except Exception as exc:
@@ -714,7 +723,8 @@ class RecordsSource:
 
         The field list is health-info's own write schema and the cross-field rules this build
         knows of it, so a probe answers what the document cannot: `every_days` is required of
-        an interval schedule, and nothing in the union says so.
+        an interval schedule and `on_days` with `off_days` of a cycle, and nothing in the union
+        says so.
         """
         document = await self._document("openapi.json")
         if not isinstance(document.get("paths"), dict):
@@ -738,6 +748,33 @@ class RecordsSource:
         if collection == "measurements":
             answer["metric"] = MEASUREMENT_METRIC_NOTE
         return answer
+
+    async def _require_correctable(self, collection: str) -> None:
+        """Refuse `corrects_id` only where that collection's write schema declares none.
+
+        `CORRECTING_COLLECTIONS` is this build's cached answer, so a collection on it costs no
+        read. For one it does not list, the document decides: a collection that gained the
+        field upstream is written rather than refused by a list that went stale. A document
+        that cannot be read falls back to the list, so the refusal is the only answer it can
+        give without inventing a field.
+        """
+        if collection in CORRECTING_COLLECTIONS:
+            return
+        declared = False
+        try:
+            document = await self._document("openapi.json")
+        except Exception:
+            declared = False
+        else:
+            entry = _collections(document, set(self.settings.write_collections())).get(collection)
+            declared = bool(((entry or {}).get("creation") or {}).get("accepts_corrects_id"))
+        if declared:
+            return
+        listed = ", ".join(sorted(CORRECTING_COLLECTIONS))
+        raise _local_refusal(
+            f"{collection} takes no corrects_id: health-info supersedes a row only where its "
+            f"write schema declares that field, which is {listed}"
+        )
 
     async def _measurement_body(self, body: dict[str, Any]) -> dict[str, Any]:
         """The row with its metric code resolved, or a refusal raised rather than sent."""

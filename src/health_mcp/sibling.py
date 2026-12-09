@@ -81,18 +81,24 @@ def _names(value: Any) -> list[str]:
 
 
 def _refusal_fields(detail: dict[str, Any]) -> dict[str, str]:
-    """Per field, why a row was refused, from the split the service already sends.
+    """Per field, why a row was refused, preferring what the service said over what we infer.
 
-    `details` alone names every field in one breath, so a required field and an unknown one
-    read alike; `required` and `unknown` beside it are that split, and a name in `details`
-    alone is a value the schema would not take. Only strings become keys, so a detail that
-    is not a field name cannot answer a field no caller can fix.
+    `error.fields` is that service's own per-field tell, so a wrong type and an out-of-range
+    value stay apart where it sent one. `details` alone names every field in one breath, and
+    `required` and `unknown` beside it are only the missing/unknown half of the split, so those
+    fill in what it did not answer. Only strings become keys, so a detail that is not a field
+    name cannot answer a field no caller can fix.
     """
     fields = {name: "invalid_value" for name in _names(detail.get("details"))}
     for name in _names(detail.get("unknown")):
         fields[name] = "unknown"
     for name in _names(detail.get("required")):
         fields[name] = "missing"
+    sent = detail.get("fields")
+    if isinstance(sent, dict):
+        for name, tell in sent.items():
+            if isinstance(name, str) and isinstance(tell, str):
+                fields[name] = tell
     return fields
 
 

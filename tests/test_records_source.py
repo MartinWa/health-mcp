@@ -1595,6 +1595,9 @@ def test_the_schedule_rules_ride_along_with_the_published_shape(tmp_path):
                         "type": {"type": "string"},
                         "every_days": {"type": "integer"},
                         "days_of_week": {"type": "array", "items": {"type": "integer"}},
+                        "on_days": {"type": "integer"},
+                        "off_days": {"type": "integer"},
+                        "max_per_day": {"type": "integer"},
                         "times": {"type": "array", "items": {"type": "string"}},
                         "with_food": {"type": "string"},
                     },
@@ -1610,9 +1613,11 @@ def test_the_schedule_rules_ride_along_with_the_published_shape(tmp_path):
 
     schedule = out["collections"]["medications"]["creation"]["fields"]["schedule"]
     assert schedule["rules"] == WRITE_RULES["medications"]["schedule"]
+    # Every type is answered, so none can be blessed with no required field named.
+    assert set(schedule["rules"]["required"]) == set(schedule["rules"]["types"])
     # Every rule names a field the published shape carries, so no rule can go stale silently.
-    assert set(schedule["rules"]["required"]["interval"]) <= set(schedule["fields"])
-    assert set(schedule["rules"]["required"]["weekly"]) <= set(schedule["fields"])
+    for required in schedule["rules"]["required"].values():
+        assert set(required) <= set(schedule["fields"])
     assert set(schedule["rules"]["bounds"]) <= set(schedule["fields"])
     assert set(schedule["rules"]["optional_on_every_type"]) <= set(schedule["fields"])
 

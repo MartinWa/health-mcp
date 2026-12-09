@@ -407,8 +407,9 @@ A refused write answers `status` and `code` when upstream sent them, and `outcom
 which is rejected before the view runs, and a `422` with `code: local_validation`, which
 is one this side refused — and `unanswered` means the row may have committed with its
 answer lost, which is the POST answering with no status at all or a `5xx`, and is the
-case that wants a read-back. `fields` splits a refusal per field: `missing`, `unknown`
-or `invalid_value`.
+case that wants a read-back. `fields` splits a refusal per field, in upstream's own
+words where it sent them — a wrong type and an out-of-range value stay apart — and
+`missing`, `unknown` or `invalid_value` otherwise.
 A successful write is `outcome: created` with the row under `created`, and every refusal
 carries `created: null`, so one key answers "did it land". The answer carries no
 `cache_age_hours`, because a write reads no cache — that figure belongs to a read.

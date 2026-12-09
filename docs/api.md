@@ -286,7 +286,11 @@ into one health-info collection; it never updates and never deletes.
 - `fields` of `{"__probe__": true}` asks the shape instead of writing one: the answer
   is that collection's `required` fields, its `fields` and the cross-field `rules` this
   build knows of it, with `outcome: probed` and `created` null. A probe is never
-  forwarded to health-info, which knows no such field, and never posts a row.
+  forwarded to health-info, which knows no such field, and never posts a row. Every
+  schedule type is answered, because that union is enforced in that service's code
+  rather than its document: an `interval` needs `every_days` 1..365, a `weekly` at
+  least one weekday, a `cycle` `on_days` with `off_days`, a `prn` `max_per_day` 1..24,
+  and `daily` asks for nothing.
 - `pinned` in a `memory` row is refused: pinning is the owner's own gesture.
 - `health_info_rows` is what is already stored and `health_info_schema` is the body a
   collection accepts, so a write can be built from the tool surface alone.
@@ -315,9 +319,10 @@ into one health-info collection; it never updates and never deletes.
   with `code: local_validation` is one this side refused, so nothing left it at all.
   `unanswered` is the case that needs a read-back: the POST answered with no status at
   all, or a `5xx`, so the row may have committed with its answer lost. `fields` maps
-  each refused field to `missing`, `unknown` or `invalid_value` when upstream sent the
-  split, so a required field and an unknown one never read alike. There is no
-  `cache_age_hours` in that answer: a write reads no cache.
+  each refused field to why: upstream's own tell where it sent one, so a wrong type and
+  an out-of-range value stay apart, and `missing`, `unknown` or `invalid_value` from the
+  lists beside it otherwise. There is no `cache_age_hours` in that answer: a write reads
+  no cache.
 - The environment and a domain's standing state are not writable from here at all.
   `PATCH /environment` (gym access, equipment) and `PUT /state/{domain}` ("no
   injuries") are the owner's own pages in health-info, and this server keeps its one

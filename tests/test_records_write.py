@@ -766,6 +766,73 @@ def test_a_refusal_says_per_field_whether_it_is_missing_unknown_or_wrong(tmp_pat
     assert "Some fields are invalid" in out["error"]
 
 
+def test_the_services_own_tell_wins_so_a_wrong_type_is_not_an_out_of_range(tmp_path):
+    """`error.fields` is upstream's answer; re-deriving it would flatten the two together."""
+    error = {
+        "code": "validation_error",
+        "message": "Some fields are invalid.",
+        "details": ["unit", "value"],
+        "fields": {"unit": "invalid_value", "value": "wrong_type"},
+    }
+    source = source_with(
+        tmp_path,
+        {
+            "measurements": lambda request: httpx.Response(
+                422, json={"contract_version": "1.0", "error": error}
+            )
+        },
+    )
+
+    out = run(source.create_record("measurements", {"metric": "weight", "value": "eighty"}))
+
+    assert out["fields"] == {"unit": "invalid_value", "value": "wrong_type"}
+
+
+def test_a_corrects_id_the_document_declares_is_written_even_if_the_set_lags(tmp_path):
+    """The literal set is this build's cache; the write schema is the authority."""
+    document = {
+        "openapi": "3.1.0",
+        "paths": {
+            "/api/v1/appointments": {
+                "post": {
+                    "requestBody": {
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/AppointmentIn"}
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "components": {
+            "schemas": {
+                "AppointmentIn": {
+                    "type": "object",
+                    "properties": {
+                        "at": {"type": "string"},
+                        "corrects_id": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+                    },
+                }
+            }
+        },
+    }
+    sent: list[bytes] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request.content)
+        return httpx.Response(201, json=ROW, headers={"location": "x"})
+
+    source = source_with(tmp_path, {"openapi.json": document, "appointments": handler})
+
+    out = run(
+        source.create_record("appointments", {"at": "2026-01-05T09:00:00Z", "corrects_id": 3})
+    )
+
+    assert out["outcome"] == "created"
+    assert len(sent) == 1
+
+
 MEDICATIONS_IN = {
     "openapi": "3.1.0",
     "paths": {
@@ -833,6 +900,24 @@ MEDICATIONS_IN = {
                             {"type": "null"},
                         ]
                     },
+                    "on_days": {
+                        "anyOf": [
+                            {"type": "integer", "maximum": 365, "minimum": 1},
+                            {"type": "null"},
+                        ]
+                    },
+                    "off_days": {
+                        "anyOf": [
+                            {"type": "integer", "maximum": 365, "minimum": 0},
+                            {"type": "null"},
+                        ]
+                    },
+                    "max_per_day": {
+                        "anyOf": [
+                            {"type": "integer", "maximum": 24, "minimum": 1},
+                            {"type": "null"},
+                        ]
+                    },
                     "with_food": {"anyOf": [{"type": "string"}, {"type": "null"}]},
                 },
             },
@@ -878,11 +963,41 @@ def test_a_probe_answers_the_shape_without_sending_a_row(tmp_path, monkeypatch):
     assert out["required"] == ["substance"]
     assert out["fields"]["schedule"]["required"] == ["type"]
     assert out["fields"]["schedule"]["fields"]["every_days"]["maximum"] == 365
-    assert out["rules"]["schedule"]["required"] == {
+    rules = out["fields"]["schedule"]["rules"]
+    assert rules["required"] == {
         "interval": ["every_days"],
         "weekly": ["days_of_week"],
+        "cycle": ["on_days", "off_days"],
+        "prn": ["max_per_day"],
+        "daily": [],
     }
+    assert rules["bounds"]["on_days"] == "1..365"
+    assert rules["bounds"]["off_days"] == "0..365"
+    assert rules["bounds"]["max_per_day"] == "1..24"
+    assert rules["bounds"]["times"].startswith("HH:MM")
+    # The probe's own block is the same table, so one source answers both.
+    assert out["rules"]["schedule"] == rules
     assert sent == []
+
+
+def test_a_probe_of_a_schedule_type_names_the_fields_that_type_needs(tmp_path, monkeypatch):
+    """A probe that blessed a type and named no required field was the false green itself."""
+    monkeypatch.chdir(tmp_path)
+    write_settings({"writes": {"collections": ["medications"]}})
+    settings = load_settings(owner())
+    source = source_with(tmp_path, {"openapi.json": MEDICATIONS_IN})
+
+    out = run(
+        health_info_create_tool({"records": source}, settings)(
+            {"__probe__": True, "schedule": {"type": "cycle"}}, "medications"
+        )
+    )
+
+    schedule = out["fields"]["schedule"]["rules"]
+    assert schedule["types"] == ["interval", "weekly", "daily", "cycle", "prn"]
+    assert schedule["required"]["cycle"] == ["on_days", "off_days"]
+    assert schedule["bounds"]["on_days"] == "1..365"
+    assert schedule["bounds"]["off_days"] == "0..365"
 
 
 def test_a_probe_of_measurements_names_the_metric_code_it_needs(tmp_path, monkeypatch):
