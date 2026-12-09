@@ -417,6 +417,15 @@ A successful write is `outcome: created` with the row under `created`, and every
 carries `created: null`, so one key answers "did it land". The answer carries no
 `cache_age_hours`, because a write reads no cache — that figure belongs to a read.
 
+A write may carry `idempotency_key`, which names one attempt and is what makes a retry
+safe. Resend it and health-info answers the row that attempt already wrote instead of
+appending a second; that answer is still `outcome: created`, with `replayed: true` beside
+it, and nothing was written twice. It is per attempt, so a new attempt needs a new key,
+and it is never derived from the row: a correction is a second row naming the first, and a
+body-derived key would swallow the correction as a duplicate. A blank key, or one longer
+than 64 characters, is refused here rather than silently protecting nothing or being cut
+to a prefix that could answer another attempt's row.
+
 ## From a token
 
 ```sh

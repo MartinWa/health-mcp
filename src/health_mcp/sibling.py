@@ -29,6 +29,10 @@ RETRYABLE = frozenset({429, 500, 502, 503, 504})
 MAX_PAGE_SIZE = 1000
 MAX_TOOL_ROWS = 500
 
+# What health-info keeps of an `Idempotency-Key`: it slices at 64 rather than refusing, so two
+# longer keys sharing a prefix would answer each other's rows. This side refuses them instead.
+IDEMPOTENCY_KEY_MAX = 64
+
 
 class SiblingError(RuntimeError):
     def __init__(
@@ -307,16 +311,22 @@ class SiblingClient:
         body: dict[str, Any],
         *,
         deadline: float | None = None,
-    ) -> tuple[dict[str, Any], str | None]:
-        """Create one row, returning its payload and the `Location` the API set.
+        idempotency_key: str | None = None,
+    ) -> tuple[dict[str, Any], str | None, int]:
+        """Create one row, returning its payload, the `Location` the API set, and the status.
 
-        Only `429` is retried. A read is free to repeat; a write whose first attempt
-        committed and whose answer was lost would become a second row, and only `doses`
-        is idempotent upstream. So a connection error or a `5xx` is reported, not retried.
+        Only `429` is retried, and the same key travels with every attempt, so a retry can
+        never append a row the first attempt already wrote. A caller that sends no key gets
+        one row per attempt and no protection: a connection error or a `5xx` is reported
+        rather than retried, because a write whose first attempt committed and whose answer
+        was lost would otherwise become a second row. With a key, a repeat answers the row
+        that attempt already wrote and writes nothing, which a `200` where a create would be
+        `201` is the caller's only visible sign of.
         """
         loop = asyncio.get_running_loop()
         stop = loop.time() + (self.deadline if deadline is None else deadline)
         attempt = 0
+        headers = {"Idempotency-Key": idempotency_key} if idempotency_key else None
         while True:
             remaining = stop - loop.time()
             if remaining <= 0:
@@ -327,6 +337,7 @@ class SiblingClient:
                 response = await self._client.post(
                     f"/api/v1/{path.lstrip('/')}",
                     json=body,
+                    headers=headers,
                     timeout=min(self.timeout, remaining),
                 )
                 response.raise_for_status()
@@ -351,7 +362,7 @@ class SiblingClient:
             if not isinstance(payload, dict):
                 raise SiblingError(f"Unexpected response envelope from {self.name}")
             self.check_envelope(payload)
-            return payload, response.headers.get("location")
+            return payload, response.headers.get("location"), response.status_code
 
     async def pages(
         self,

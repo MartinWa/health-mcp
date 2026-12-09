@@ -680,13 +680,22 @@ class RecordsSource:
                 }
         return registry
 
-    async def create_record(self, collection: str, fields: dict[str, Any]) -> dict[str, Any]:
+    async def create_record(
+        self,
+        collection: str,
+        fields: dict[str, Any],
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
         """Write one row into health-info. A refusal names what is wrong, never a traceback.
 
         Every answer carries `outcome`: `created` with the row it stored, `refused` when
         nothing was stored, `unanswered` when the row may be there with its answer lost, and
         `probed` for a `__probe__` call, which sends nothing. `created` is null on every one
         but the first, so a caller reads one key instead of inferring success from the rest.
+
+        `idempotency_key` names one attempt, and health-info answers the row that attempt
+        already wrote instead of appending a second. That replay is still `created` — the row
+        is there — with `replayed: true` beside it, so "did it land" never needs a second key.
 
         A `__probe__` in `fields` is answered here rather than forwarded: health-info knows no
         such field, so posting one only proved the field was not the one that failed.
@@ -705,7 +714,9 @@ class RecordsSource:
         except Exception as exc:
             return self._write_error(exc, sent=False)
         try:
-            payload, location = await self._client.post(collection, body)
+            payload, location, status = await self._client.post(
+                collection, body, idempotency_key=idempotency_key
+            )
         except Exception as exc:
             answer: dict[str, Any] = self._write_error(exc)
         else:
@@ -717,6 +728,10 @@ class RecordsSource:
                 "warnings": payload.get("warnings"),
                 "contract_version": payload.get("contract_version"),
             }
+            if status == 200:
+                # A key this owner already used: `created` above is the row that first attempt
+                # wrote, and this one stored nothing.
+                answer["replayed"] = True
         # After an attempted write, not a locally refused row: it may have committed even
         # when the answer was an error, and a cache failure changes nothing.
         try:

@@ -33,6 +33,7 @@ from .config import (
     read_setting,
 )
 from .log import configure_logging
+from .sibling import IDEMPOTENCY_KEY_MAX
 from .sources.base import AGENTS_ALL, DateStr, MaxPoints, SeriesFlag, Source
 from .sources.openwearables import OpenWearablesSource
 from .sources.records import RecordsSource
@@ -1681,6 +1682,18 @@ def health_info_create_tool(sources: Mapping[str, Source], settings: Settings) -
                 json_schema_extra={"enum": list(WRITE_COLLECTIONS)},
             ),
         ],
+        *,
+        idempotency_key: Annotated[
+            str | None,
+            Field(
+                default=None,
+                max_length=IDEMPOTENCY_KEY_MAX,
+                description=(
+                    "Resend the same key to make a retry of the same attempt safe; it must be "
+                    "per attempt, and a new attempt needs a new key."
+                ),
+            ),
+        ] = None,
     ) -> dict[str, Any]:
         """Write one row into health-info and answer what it stored.
 
@@ -1706,6 +1719,13 @@ def health_info_create_tool(sources: Mapping[str, Source], settings: Settings) -
         one collection you mean and read it from that answer. A row carrying it where that
         schema declares no such field is refused here by name rather than by a bare 422, and
         where the schema cannot be read the refusal says so instead of guessing.
+
+        `idempotency_key` names one attempt, so a retry of it cannot leave a second row:
+        health-info answers the row that attempt already wrote, and that answer is
+        `outcome: created` with `replayed: true` and nothing written. Leave it out and a
+        retry is a new row, which is what an append-only surface does by default. It is per
+        attempt and never derived from the row: a correction names its target with
+        `corrects_id` and must not be swallowed as a duplicate of the row it corrects.
 
         What belongs here: memory holds the agent's own conclusions, symptoms and check-ins
         hold events, measurements hold numbers. A note is the person's own text, written only
@@ -1758,7 +1778,30 @@ def health_info_create_tool(sources: Mapping[str, Source], settings: Settings) -
                 "outcome": "refused",
                 "created": None,
             }
-        return await records.create_record(collection, fields)
+        key = (idempotency_key or "").strip()
+        if idempotency_key is not None and not key:
+            return {
+                "error": (
+                    "idempotency_key was given but is empty: a caller who sends a key expects a "
+                    "retry to be safe, and this one would silently protect nothing"
+                ),
+                "status": 422,
+                "code": "local_validation",
+                "outcome": "refused",
+                "created": None,
+            }
+        if len(key) > IDEMPOTENCY_KEY_MAX:
+            return {
+                "error": (
+                    f"idempotency_key is {len(key)} characters; health-info keeps the first "
+                    f"{IDEMPOTENCY_KEY_MAX}, so a longer key would answer another attempt's row"
+                ),
+                "status": 422,
+                "code": "local_validation",
+                "outcome": "refused",
+                "created": None,
+            }
+        return await records.create_record(collection, fields, key or None)
 
     return health_info_create
 

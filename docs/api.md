@@ -305,6 +305,15 @@ into one health-info collection; it never updates and never deletes.
   refused here, naming the field. An upstream `422` names the field too.
 - A successful write answers `outcome: created` with `collection`, `location`,
   `created` and upstream `warnings`, and invalidates the affected cache.
+- `idempotency_key` names one attempt, up to 64 characters, and is what makes a retry
+  safe: resend it and health-info answers the row that attempt already wrote instead of
+  appending a second. That answer is still `outcome: created` — the row is there — with
+  `replayed: true` beside it, and nothing was written. The key is per attempt, so a new
+  attempt needs a new one, and it is never derived from the row: a correction is a second
+  row naming the first, and a body-derived key would swallow it as a duplicate. A key
+  that is blank, or longer than 64 characters, is refused here — the first would
+  silently protect nothing, and health-info keeps only the first 64 characters of the
+  second, so two long keys sharing a prefix would answer each other's rows.
 - A row carrying `corrects_id` names an existing row for health-info to supersede.
   This is the only way data already stored is ever replaced, and it is still a POST —
   the correcting row is appended, the supersession is upstream's

@@ -10,7 +10,7 @@ from helpers import make_settings, owner, records_envelope, records_source, writ
 
 from health_mcp.config import WRITE_COLLECTIONS, load_settings
 from health_mcp.server import create_server, health_info_create_tool
-from health_mcp.sibling import MAX_TOOL_ROWS, SiblingClient
+from health_mcp.sibling import IDEMPOTENCY_KEY_MAX, MAX_TOOL_ROWS, SiblingClient
 from health_mcp.sources.records import MEMORY_LIMIT
 
 pytestmark = pytest.mark.django_db
@@ -86,10 +86,11 @@ def test_a_create_sends_the_row_as_json_and_answers_what_was_stored(tmp_path):
         finally:
             await client.aclose()
 
-    payload, location = run(go())
+    payload, location, status = run(go())
     assert seen == [{"claim": "synthetic"}]
     assert payload["item"] == {"id": 4}
     assert location == "x"
+    assert status == 201
 
 
 def test_a_500_from_a_write_is_not_retried_but_a_429_is(tmp_path):
@@ -1165,3 +1166,110 @@ def test_the_row_and_memory_reads_publish_the_ceiling_they_apply(tmp_path):
 
     assert (rows["minimum"], rows["maximum"]) == (1, MAX_TOOL_ROWS)
     assert (memory["minimum"], memory["maximum"]) == (1, MEMORY_LIMIT)
+
+
+def test_a_key_reaches_the_request_and_an_absent_key_sends_no_header(tmp_path):
+    """One attempt, one key: the header is the only thing that makes a retry safe."""
+    seen: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers.get("idempotency-key"))
+        return httpx.Response(201, json=ROW, headers={"location": "x"})
+
+    source = source_with(tmp_path, {"memory": handler})
+
+    run(source.create_record("memory", {"claim": "synthetic"}, "attempt-1"))
+    run(source.create_record("memory", {"claim": "synthetic"}))
+
+    assert seen == ["attempt-1", None]
+
+
+def test_a_429_retry_reuses_the_key_rather_than_minting_one(tmp_path):
+    """A new key per attempt would protect nothing: the retry is the attempt it repeats."""
+    keys: list[str | None] = []
+
+    def throttled(request: httpx.Request) -> httpx.Response:
+        keys.append(request.headers.get("idempotency-key"))
+        if len(keys) == 1:
+            return httpx.Response(429, json={"error": {"message": "slow down"}})
+        return httpx.Response(201, json=ROW, headers={"location": "x"})
+
+    source = source_with(tmp_path, {"memory": throttled})
+
+    out = run(source.create_record("memory", {"claim": "synthetic"}, "attempt-1"))
+
+    assert keys == ["attempt-1", "attempt-1"]
+    assert out["outcome"] == "created"
+    assert "replayed" not in out
+
+
+def test_a_replay_of_the_same_key_is_created_and_says_it_replayed(tmp_path):
+    """health-info answers 200 with the row the attempt already wrote, and stores nothing."""
+    posts: list[bytes] = []
+    row = {"id": 9, "subject": "synthetic", "statement": "synthetic"}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        posts.append(request.content)
+        return httpx.Response(
+            200, json={"contract_version": "1.0", "item": row}, headers={"location": "/x/9"}
+        )
+
+    source = source_with(tmp_path, {"memory": handler})
+
+    out = run(source.create_record("memory", {"claim": "synthetic"}, "attempt-1"))
+
+    assert out["outcome"] == "created"
+    assert out["replayed"] is True
+    assert out["created"] == row
+    assert len(posts) == 1
+
+
+def test_a_key_that_is_empty_or_too_long_is_refused_before_anything_is_sent(tmp_path, monkeypatch):
+    """A key a caller thinks is protecting them must never be silently dropped or truncated."""
+    settings = writing_settings(tmp_path, monkeypatch)
+    sent: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request.url.path)
+        return httpx.Response(201, json=ROW, headers={"location": "x"})
+
+    source = source_with(tmp_path, {"memory": handler})
+    tool = health_info_create_tool({"records": source}, settings)
+
+    for key in ("   ", "k" * (IDEMPOTENCY_KEY_MAX + 1)):
+        out = run(tool({"claim": "synthetic"}, "memory", idempotency_key=key))
+        assert out["status"] == 422
+        assert out["code"] == "local_validation"
+        assert out["outcome"] == "refused"
+        assert out["created"] is None
+        assert "idempotency_key" in out["error"]
+    assert sent == []
+
+
+def test_the_tool_publishes_the_key_and_its_ceiling_to_a_client(tmp_path, monkeypatch):
+    """A parameter a client cannot see is one a caller cannot send."""
+    settings = writing_settings(tmp_path, monkeypatch)
+    source = source_with(tmp_path, {"health": {"status": "ok"}})
+    tool = registered_tool(settings, source)
+
+    key = tool.parameters["properties"]["idempotency_key"]
+    string = next(item for item in key["anyOf"] if item["type"] == "string")
+    assert string["maxLength"] == IDEMPOTENCY_KEY_MAX
+    assert key["description"]
+    assert "idempotency_key" not in tool.parameters.get("required", [])
+
+
+def test_a_correction_carries_its_key_like_any_other_write(tmp_path):
+    """The key names the attempt, not the row: a correction must never read as a duplicate."""
+    seen: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers.get("idempotency-key"))
+        return httpx.Response(201, json=ROW, headers={"location": "x"})
+
+    source = source_with(tmp_path, {"memory": handler})
+
+    out = run(source.create_record("memory", {"statement": "corrected", "corrects_id": 2}, "fix-1"))
+
+    assert out["outcome"] == "created"
+    assert seen == ["fix-1"]
