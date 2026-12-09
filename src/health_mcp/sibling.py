@@ -31,10 +31,18 @@ MAX_TOOL_ROWS = 500
 
 
 class SiblingError(RuntimeError):
-    def __init__(self, message: str, *, status: int | None = None, code: str | None = None):
+    def __init__(
+        self,
+        message: str,
+        *,
+        status: int | None = None,
+        code: str | None = None,
+        fields: dict[str, str] | None = None,
+    ):
         super().__init__(message)
         self.status = status
         self.code = code
+        self.fields = dict(fields or {})
 
 
 class SiblingAuthError(SiblingError):
@@ -63,6 +71,29 @@ def _param(value: Any) -> str:
 
 def _clean(params: dict[str, Any] | None) -> dict[str, str]:
     return {key: _param(value) for key, value in (params or {}).items() if value is not None}
+
+
+def _names(value: Any) -> list[str]:
+    """The field names in one upstream list: its strings, and nothing invented."""
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, str) and item]
+
+
+def _refusal_fields(detail: dict[str, Any]) -> dict[str, str]:
+    """Per field, why a row was refused, from the split the service already sends.
+
+    `details` alone names every field in one breath, so a required field and an unknown one
+    read alike; `required` and `unknown` beside it are that split, and a name in `details`
+    alone is a value the schema would not take. Only strings become keys, so a detail that
+    is not a field name cannot answer a field no caller can fix.
+    """
+    fields = {name: "invalid_value" for name in _names(detail.get("details"))}
+    for name in _names(detail.get("unknown")):
+        fields[name] = "unknown"
+    for name in _names(detail.get("required")):
+        fields[name] = "missing"
+    return fields
 
 
 def parse_major_minor(version: str) -> tuple[int, int]:
@@ -185,10 +216,13 @@ class SiblingClient:
             return SiblingNotFound(message, status=status, code=code)
         if status in {400, 422}:
             details = detail.get("details")
-            names = [str(item) for item in details] if isinstance(details, list) else []
+            names = _names(details)
             described = f"{message}: {', '.join(names)}" if names else message
             return SiblingValidationError(
-                f"{described} ({code})" if code else described, status=status, code=code
+                f"{described} ({code})" if code else described,
+                status=status,
+                code=code,
+                fields=_refusal_fields(detail),
             )
         if status == 405:
             return SiblingError(

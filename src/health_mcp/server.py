@@ -233,6 +233,13 @@ def _summary_block(payload: dict[str, Any]) -> dict[str, Any]:
     return inner if isinstance(inner, dict) else dict(payload)
 
 
+def _account_timezone(bundle: dict[str, Any]) -> str | None:
+    """The zone health-info keeps for this account, which its dose grid renders in."""
+    person = bundle.get("person")
+    zone = person.get("timezone") if isinstance(person, dict) else None
+    return zone if isinstance(zone, str) and zone else None
+
+
 def _clip(value: Any) -> Any:
     """Cut every free-text field of a profile answer at `PROFILE_TEXT_LIMIT` characters."""
     if isinstance(value, str):
@@ -307,6 +314,17 @@ async def merged_series(
     setting from a real gap.
     """
     order = settings.priority_order(metric) if settings else priority.ORDER.get(metric, ())
+    if not order:
+        # No order names this metric, so there is no rank to apply: every source that declares
+        # it can answer, taken in sorted order so two calls agree. `ORDER` remains the one place
+        # a real choice between sources is written down.
+        order = tuple(
+            sorted(
+                name
+                for name, source in sources.items()
+                if metric in getattr(source, "SERIES", frozenset())
+            )
+        )
     considered = [name for name in order if name in sources]
     series, capped, failed = await _metric_series(sources, metric, start_date, end_date)
     series = {
@@ -396,7 +414,9 @@ def weight_block(
 PANEL_METRICS: dict[str, str] = {"body_weight": "kg", "body_fat_pct": "%"}
 # The unit the merged trend states for a series the resolver answers directly. Wider than
 # PANEL_METRICS on purpose: a metric here is not a body-panel metric the panel must replace.
-SERIES_UNITS: dict[str, str] = {**PANEL_METRICS, "waist_cm": "cm"}
+# `pulse` is the one health-info logs as a reading of its own, so a cuff's pulse belongs to
+# the blood-pressure panel while a logged one is a series.
+SERIES_UNITS: dict[str, str] = {**PANEL_METRICS, "waist_cm": "cm", "pulse": "/min"}
 
 
 async def merged_panel_metric(
@@ -1539,6 +1559,7 @@ async def compose_status(
     settings: Settings,
     tool_count: int,
     skipped: Mapping[str, str] | None = None,
+    tool_names: Sequence[str] = (),
 ) -> dict[str, Any]:
     statuses = await asyncio.gather(
         *[source.status() for source in sources.values()], return_exceptions=True
@@ -1550,6 +1571,7 @@ async def compose_status(
         else:
             per_source[name] = result
     context: dict[str, Any] | None = None
+    account_timezone: str | None = None
     records = sources.get("records")
     if isinstance(records, RecordsSource):
         status = per_source.get("records") or {}
@@ -1562,23 +1584,37 @@ async def compose_status(
                 context = {"available": False, "error": str(exc)}
             else:
                 block = _summary_block(bundle)
+                account_timezone = _account_timezone(block)
                 context = {
                     "available": True,
                     "missing": block.get("missing"),
                     "registry_version": bundle.get("registry_version"),
                 }
-    return {
+    answer: dict[str, Any] = {
         "today": today_local(settings.tz),
         **settings.timezone_note(),
         "server_version": __version__,
         "tool_count": tool_count,
+        "tool_names": sorted(tool_names),
         "sources": per_source,
         "skipped": dict(skipped or {}),
         "disabled_categories": settings.disabled_categories(),
         "disabled_blocks": settings.disabled_blocks(),
+        "writes_enabled": settings.writes_enabled(),
+        "write_collections": list(settings.write_collections()),
         "cache": cache.info(),
         "context": context,
     }
+    if account_timezone is not None:
+        answer["account_timezone"] = account_timezone
+        if account_timezone != settings.tz:
+            zone_note = (
+                f"health-info keeps this account's days in {account_timezone} and renders its "
+                f"dose grid there; this server buckets reads in {settings.tz}"
+            )
+            existing = answer.get("timezone_note")
+            answer["timezone_note"] = f"{existing} {zone_note}" if existing else zone_note
+    return answer
 
 
 def compose_data_quality(
@@ -1640,14 +1676,20 @@ def health_info_create_tool(sources: Mapping[str, Source], settings: Settings) -
         ],
         collection: Annotated[
             str,
-            Field(description="health-info collection to write; there is no default collection"),
+            Field(
+                description="health-info collection to write; there is no default collection",
+                json_schema_extra={"enum": list(WRITE_COLLECTIONS)},
+            ),
         ],
     ) -> dict[str, Any]:
         """Write one row into health-info and answer what it stored.
 
         `fields` is that collection's row as health-info documents it: `health_info_schema`
         is the body each collection accepts, and `health_info_rows` lists what is already
-        there with every id. An unknown field or a mismatched unit comes back as a 422 naming
+        there with every id. A probe costs no write and no guessed field: send `fields` as
+        `{"__probe__": true}` and the answer is that collection's `required` fields, its
+        `fields` and the cross-field `rules` this build knows of it, with `outcome: probed`
+        and `created` null. An unknown field or a mismatched unit comes back as a 422 naming
         the field, which is worth acting on. A value from a closed set — an event kind, an
         injury status — is whatever `get_vocabulary` lists for that field, through its
         `write_fields` pairing; read it rather than guess a value and pay a `422`. A
@@ -1673,7 +1715,14 @@ def health_info_create_tool(sources: Mapping[str, Source], settings: Settings) -
         """
         records = sources.get("records")
         if not isinstance(records, RecordsSource):
-            return {"error": "health-info is not configured", "missing": ["records"]}
+            return {
+                "error": "health-info is not configured",
+                "missing": ["records"],
+                "status": 422,
+                "code": "local_validation",
+                "outcome": "refused",
+                "created": None,
+            }
         if collection not in settings.write_collections():
             enabled = list(settings.write_collections())
             if collection in WRITE_COLLECTIONS:
@@ -1682,11 +1731,19 @@ def health_info_create_tool(sources: Mapping[str, Source], settings: Settings) -
                         f"{collection} is not allowed for writes; tick it on the settings page"
                     ),
                     "allowed": enabled,
+                    "status": 422,
+                    "code": "local_validation",
+                    "outcome": "refused",
+                    "created": None,
                 }
             return {
                 "error": f"Unknown collection {collection!r}",
                 "allowed": list(WRITE_COLLECTIONS),
                 "enabled": enabled,
+                "status": 422,
+                "code": "local_validation",
+                "outcome": "refused",
+                "created": None,
             }
         if collection == "memory" and "pinned" in fields:
             return {
@@ -1695,6 +1752,10 @@ def health_info_create_tool(sources: Mapping[str, Source], settings: Settings) -
                     "without it"
                 ),
                 "source": "records",
+                "status": 422,
+                "code": "local_validation",
+                "outcome": "refused",
+                "created": None,
             }
         return await records.create_record(collection, fields)
 
@@ -1849,9 +1910,18 @@ def create_server(
 
     @metric_tool
     async def get_status() -> dict[str, Any]:
-        """Server status: today, enabled and skipped sources, cache age, context gaps."""
+        """Server status: today, timezone, sources, cache age, context gaps, write surface.
+
+        `tool_names` is the live registry's own list, so a client whose catalogue is shorter
+        can name what it is missing instead of treating a registered tool as absent.
+        `account_timezone` is the zone health-info keeps for this account, which its dose grid
+        renders in; where it differs from `timezone`, `timezone_note` says which is which.
+        `writes_enabled` and `write_collections` are the settings document's own answer to
+        "which collections may I write", so no caller has to probe for it.
+        """
+        tools = await mcp.list_tools()
         return await compose_status(
-            built, cache_store, settings, len(await mcp.list_tools()), skipped
+            built, cache_store, settings, len(tools), skipped, [tool.name for tool in tools]
         )
 
     @metric_tool

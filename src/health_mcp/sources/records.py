@@ -18,14 +18,22 @@ import re
 import time
 from collections.abc import Sequence
 from datetime import timedelta
-from typing import Any, ClassVar
+from typing import Annotated, Any, ClassVar
 
 import pandas as pd
+from pydantic import Field
 
 from .. import analysis as A
 from .. import priority
 from ..config import CONTEXT_BLOCKS, Settings
-from ..sibling import MAX_PAGE_SIZE, SiblingClient, SiblingError, SiblingNotFound, page_count
+from ..sibling import (
+    MAX_PAGE_SIZE,
+    SiblingClient,
+    SiblingError,
+    SiblingNotFound,
+    SiblingValidationError,
+    page_count,
+)
 from ..store import CacheStore
 from ..utils import (
     DEFAULT_WINDOW_DAYS,
@@ -61,11 +69,29 @@ EXPOSURE: dict[str, frozenset[str]] = {
 # Logged measurements, which is what the composites resolve against omron-data: a blood
 # pressure row carries its components, so this source can own a day's reading outright.
 # `waist_cm` is here because health-info is the only source that stores it, and the generic
-# trend tool is registered off this set.
-SERIES: frozenset[str] = frozenset({"blood_pressure", "body_fat_pct", "body_weight", "waist_cm"})
+# trend tool is registered off this set. `pulse` is logged here as a reading of its own; a
+# cuff's pulse is a component of a blood-pressure panel and is not this metric.
+SERIES: frozenset[str] = frozenset(
+    {"blood_pressure", "body_fat_pct", "body_weight", "pulse", "waist_cm"}
+)
 
 # Not `MAX_TOOL_ROWS`: 25 rows at the 280-character statement ceiling is already ~13 KB.
 MEMORY_LIMIT = A.MEMORY_ROWS
+
+# The bound this read publishes, which is the one it applies: 25 rows by default, and no
+# more than that however large a limit a caller sends.
+MemoryLimit = Annotated[
+    int | None,
+    Field(
+        description=f"Max rows to return; a memory read keeps at most {MEMORY_LIMIT}",
+        ge=1,
+        le=MEMORY_LIMIT,
+    ),
+]
+
+# How deep the published write schema is walked: a field, and an object field's own fields.
+# `medications.schedule` is the one that needs the second level, and nothing reaches a third.
+SCHEMA_DEPTH = 2
 
 # health-info's `MEMORY_STATUS`: a superseded row stays in the list, so a filter is the only
 # way to tell it from a live one without reading every statement.
@@ -143,6 +169,37 @@ CORRECTING_COLLECTIONS: frozenset[str] = frozenset(
         "memory",
     }
 )
+
+# The cross-field rules health-info enforces in code, for the fields its published document
+# leaves open. The authority is that service's `validate_schedule`; this table restates it
+# because the OpenAPI union does not carry it yet, and both the schema answer and the probe
+# read it from here. Drop the entry when that document publishes the union.
+WRITE_RULES: dict[str, dict[str, Any]] = {
+    "medications": {
+        "schedule": {
+            "types": ["interval", "weekly", "daily", "cycle", "prn"],
+            "required": {"interval": ["every_days"], "weekly": ["days_of_week"]},
+            "bounds": {
+                "every_days": "1..365",
+                "days_of_week": "1..7, Monday is 1, at least one",
+            },
+            "optional_on_every_type": ["times", "with_food"],
+        },
+    },
+}
+
+# What a `measurements` row must carry, said once: the probe answers it instead of a field
+# list alone, and the local refusal before a POST is the same sentence.
+MEASUREMENT_METRIC_NOTE = (
+    "measurements requires a metric code: one of get_vocabulary's `metrics`, with `value` in "
+    "that metric's own unit or `components` for a panel such as blood_pressure"
+)
+
+
+def _local_refusal(message: str) -> SiblingValidationError:
+    """A row this side will not send, as a `422` whose code says the refusal is ours."""
+    return SiblingValidationError(message, status=422, code="local_validation")
+
 
 # The collections a row can be read from, each with what its route accepts. Hand-written
 # because health-info publishes no param schema per collection, and because the two facts a
@@ -270,15 +327,22 @@ class RecordsSource:
             "cache_empty": age is None,
         }
 
-    def _write_error(self, exc: BaseException) -> dict[str, Any]:
+    def _write_error(self, exc: BaseException, *, sent: bool = True) -> dict[str, Any]:
         """A write's failure: what upstream answered with, and whether the row can be there.
 
         A write touches no cache, so an age here would describe a file it never read: the
-        cache keys belong to the read shape above and stay out of this one. `status` is what
-        tells a refused row from a service that never answered. Every `4xx` is a refusal —
-        including a `429` past its retries, since a throttled request is rejected before it
-        reaches the view, so nothing was stored and re-sending cannot duplicate it. No status
-        at all, or a `5xx`, is the case where the row may have committed with its answer lost.
+        cache keys belong to the read shape above and stay out of this one. `status` and
+        `code` are whatever answered, write or the registry read before it. `outcome` is the
+        one to branch on: every `4xx` is a refusal — including a `429` past its retries,
+        since a throttled request is rejected before it reaches the view, so nothing was
+        stored and re-sending cannot duplicate it — and so is anything raised before the row
+        was sent, whatever status it carries, because the row cannot be anywhere. No status
+        at all, or a `5xx` on the POST, is the case where it may have committed with its
+        answer lost.
+
+        `created` is null on every refusal, so a caller reads `outcome` rather than inferring
+        success from which keys are present, and `fields` is upstream's own per-field tell
+        wherever it sent one.
         """
         answer: dict[str, Any] = {"error": str(exc), "source": self.NAME}
         status = exc.status if isinstance(exc, SiblingError) else None
@@ -287,8 +351,11 @@ class RecordsSource:
         code = exc.code if isinstance(exc, SiblingError) else None
         if code is not None:
             answer["code"] = code
-        refused = status is not None and 400 <= status < 500
+        if isinstance(exc, SiblingError) and exc.fields:
+            answer["fields"] = dict(exc.fields)
+        refused = not sent or (status is not None and 400 <= status < 500)
         answer["outcome"] = "refused" if refused else "unanswered"
+        answer["created"] = None
         return answer
 
     def _key(self, path: str, params: dict[str, Any]) -> str:
@@ -576,12 +643,16 @@ class RecordsSource:
         """Not windowed upstream: this collection takes no `start`/`end`."""
         return await self._collection("vaccinations", {})
 
+    async def metric_registry(self) -> list[dict[str, Any]]:
+        """health-info's metric registry rows, as that service publishes them."""
+        payload = await self._get("metrics")
+        return [item for item in payload.get("metrics") or [] if isinstance(item, dict)]
+
     async def metrics(self) -> dict[str, dict[str, Any]]:
         """health-info's metric registry: code to its unit and the `use` it accepts."""
-        payload = await self._get("metrics")
         registry: dict[str, dict[str, Any]] = {}
-        for item in payload.get("metrics") or []:
-            if isinstance(item, dict) and item.get("code"):
+        for item in await self.metric_registry():
+            if item.get("code"):
                 use = item.get("use")
                 registry[str(item["code"])] = {
                     "unit": item.get("unit"),
@@ -590,28 +661,40 @@ class RecordsSource:
         return registry
 
     async def create_record(self, collection: str, fields: dict[str, Any]) -> dict[str, Any]:
-        """Write one row into health-info. A refusal names what is wrong, never a traceback."""
-        if "corrects_id" in fields and collection not in CORRECTING_COLLECTIONS:
-            listed = ", ".join(sorted(CORRECTING_COLLECTIONS))
-            return {
-                "error": (
+        """Write one row into health-info. A refusal names what is wrong, never a traceback.
+
+        Every answer carries `outcome`: `created` with the row it stored, `refused` when
+        nothing was stored, `unanswered` when the row may be there with its answer lost, and
+        `probed` for a `__probe__` call, which sends nothing. `created` is null on every one
+        but the first, so a caller reads one key instead of inferring success from the rest.
+
+        A `__probe__` in `fields` is answered here rather than forwarded: health-info knows no
+        such field, so posting one only proved the field was not the one that failed.
+        """
+        if fields.get("__probe__"):
+            try:
+                return await self._probe(collection)
+            except Exception as exc:
+                return self._write_error(exc, sent=False)
+        try:
+            if "corrects_id" in fields and collection not in CORRECTING_COLLECTIONS:
+                listed = ", ".join(sorted(CORRECTING_COLLECTIONS))
+                raise _local_refusal(
                     f"{collection} takes no corrects_id: health-info supersedes a row only "
                     f"where its write schema declares that field, which is {listed}"
-                ),
-                "source": self.NAME,
-            }
-        try:
+                )
             body = dict(fields)
             if collection == "measurements":
-                checked = await self._measurement_body(body)
-                if isinstance(checked, str):
-                    return {"error": checked, "source": self.NAME}
-                body = checked
+                body = await self._measurement_body(body)
+        except Exception as exc:
+            return self._write_error(exc, sent=False)
+        try:
             payload, location = await self._client.post(collection, body)
         except Exception as exc:
             answer: dict[str, Any] = self._write_error(exc)
         else:
             answer = {
+                "outcome": "created",
                 "collection": collection,
                 "location": location,
                 "created": payload.get("item") or payload,
@@ -626,30 +709,68 @@ class RecordsSource:
             pass
         return answer
 
-    async def _measurement_body(self, body: dict[str, Any]) -> dict[str, Any] | str:
-        """The row with its metric code resolved, or the sentence saying why it cannot go."""
+    async def _probe(self, collection: str) -> dict[str, Any]:
+        """What one collection accepts, without sending a row to find out.
+
+        The field list is health-info's own write schema and the cross-field rules this build
+        knows of it, so a probe answers what the document cannot: `every_days` is required of
+        an interval schedule, and nothing in the union says so.
+        """
+        document = await self._document("openapi.json")
+        if not isinstance(document.get("paths"), dict):
+            raise SiblingError(
+                "health-info answered a document with no paths, so its write surface cannot be read"
+            )
+        entry = _collections(document, set(self.settings.write_collections())).get(collection) or {}
+        creation = entry.get("creation") or {}
+        answer: dict[str, Any] = {
+            "outcome": "probed",
+            "collection": collection,
+            "source": self.NAME,
+            "created": None,
+            "readable": collection in ROWS,
+            "writable": bool(entry.get("writable")),
+            "allowed_here": bool(entry.get("allowed_here")),
+            "required": creation.get("required"),
+            "fields": creation.get("fields"),
+            "rules": WRITE_RULES.get(collection),
+        }
+        if collection == "measurements":
+            answer["metric"] = MEASUREMENT_METRIC_NOTE
+        return answer
+
+    async def _measurement_body(self, body: dict[str, Any]) -> dict[str, Any]:
+        """The row with its metric code resolved, or a refusal raised rather than sent."""
         raw = str(body.get("metric") or "").strip()
         if not raw:
-            return "measurements requires a metric code"
+            raise _local_refusal(MEASUREMENT_METRIC_NOTE)
         code = priority.normalise(raw) or raw.casefold()
         try:
             registry = await self.metrics()
-        except SiblingNotFound:
-            return (
+        except SiblingNotFound as exc:
+            raise SiblingNotFound(
                 "health-info does not serve /api/v1/metrics, so a measurements code cannot be "
-                "checked against its registry; the other collections still accept writes"
-            )
+                "checked against its registry; the other collections still accept writes",
+                status=exc.status,
+                code=exc.code,
+            ) from exc
         except SiblingError as exc:
-            return f"the health-info metric registry could not be read: {exc}"
+            raise SiblingError(
+                f"the health-info metric registry could not be read: {exc}",
+                status=exc.status,
+                code=exc.code,
+            ) from exc
         entry = registry.get(code)
         if entry is None:
             listed = ", ".join(sorted(registry)) or "none"
-            return f"health-info does not list the metric {code!r}; it lists {listed}"
+            raise _local_refusal(
+                f"health-info does not list the metric {code!r}; it lists {listed}"
+            )
         use = entry.get("use") or ()
         needed = "panel" if "components" in body else "log"
         if needed not in use:
             accepts = ", ".join(use) or "no use"
-            return (
+            raise _local_refusal(
                 f"{code} accepts {accepts} upstream, not {needed}, so it cannot be written to "
                 "measurements"
             )
@@ -954,7 +1075,7 @@ class RecordsSource:
         pinned: bool | None = None,
         start_date: DateOrNone = None,
         end_date: DateOrNone = None,
-        limit: int | None = None,
+        limit: MemoryLimit = None,
     ) -> dict[str, Any]:
         """What was already concluded here: pinned first, then open follow-ups, then newest.
 
@@ -1027,9 +1148,11 @@ class RecordsSource:
         aliases}` rather than which unit a metric is stored in, which is `/api/v1/metrics`.
         `context` holds the `posture`, `side` and `fasted` a measurement can record, and
         `fasted` is a boolean in a body though a string here. `anchors` labels each check-in
-        field's low and high end rather than listing codes to send. Each upstream block is
-        forwarded whole, with the `contract_version` and `registry_version` it was published
-        at.
+        field's low and high end rather than listing codes to send. `metrics` is the code list
+        a `measurements` row must pick from — the code, its unit and the `use` this service
+        allows it — which is the one closed set that service publishes elsewhere. Each
+        upstream block is forwarded whole, with the `contract_version` and
+        `registry_version` it was published at.
         """
         try:
             payload = await self._get("vocabulary")
@@ -1042,7 +1165,20 @@ class RecordsSource:
                 # An unusable cache directory is not health-info being unavailable.
                 answer["cache_fault"] = True
             return answer
-        return {**payload, "source": self.NAME, "write_fields": dict(WRITE_FIELDS)}
+        answer: dict[str, Any] = {
+            **payload,
+            "source": self.NAME,
+            "write_fields": dict(WRITE_FIELDS),
+        }
+        try:
+            codes = await self.metric_registry()
+        except SiblingNotFound:
+            answer["metrics"] = {"available": False, "route": "/api/v1/metrics"}
+        except (SiblingError, OSError) as exc:
+            answer["metrics"] = {"available": False, "error": str(exc)}
+        else:
+            answer["metrics"] = {"available": True, "codes": codes}
+        return answer
 
     async def health_info_rows(
         self,
@@ -1050,7 +1186,7 @@ class RecordsSource:
         start_date: DateOrNone = None,
         end_date: DateOrNone = None,
         sort: str | None = None,
-        limit: int | None = None,
+        limit: PageLimit = None,
     ) -> dict[str, Any]:
         """One collection as far as this read went, newest local day first, each id in hand.
 
@@ -1232,11 +1368,13 @@ def _resolve(spec: Any, document: dict[str, Any]) -> dict[str, Any]:
     return node if isinstance(node, dict) else {}
 
 
-def _field_shape(spec: dict[str, Any], document: dict[str, Any]) -> dict[str, Any]:
-    """One property as a write needs it: its type, its bounds, and whether it may be absent.
+def _field_shape(spec: dict[str, Any], document: dict[str, Any], depth: int = 1) -> dict[str, Any]:
+    """One property as a write needs it: its type, its bounds, and what it nests.
 
     pydantic renders `int | None` as an `anyOf` of the type and `null`, so the branch that
     names a type is the one to read; a closed set is either on the schema or inside a branch.
+    An object field keeps one level of its own `properties`, because `schedule` answering
+    `{"type": "object"}` is a shape no caller can fill in.
     """
     schema = _resolve(spec, document)
     branches = [branch for branch in schema.get("anyOf") or [] if isinstance(branch, dict)]
@@ -1249,14 +1387,34 @@ def _field_shape(spec: dict[str, Any], document: dict[str, Any]) -> dict[str, An
                 out[key] = source[key]
     if "default" in schema:
         out["default"] = schema["default"]
+    objects = [
+        source
+        for source in [schema, *branches]
+        if isinstance(source.get("properties"), dict) or "additionalProperties" in source
+    ]
+    if objects and depth < SCHEMA_DEPTH:
+        nested = objects[0]
+        properties = nested.get("properties")
+        if isinstance(properties, dict):
+            out["fields"] = {
+                str(name): _field_shape(item, document, depth + 1)
+                for name, item in properties.items()
+            }
+        if nested.get("required"):
+            out["required"] = [str(name) for name in nested["required"]]
+        if "additionalProperties" in nested:
+            out["additionalProperties"] = nested["additionalProperties"]
     return out
 
 
-def _creation(operation: dict[str, Any], document: dict[str, Any]) -> dict[str, Any]:
+def _creation(
+    operation: dict[str, Any], document: dict[str, Any], collection: str | None = None
+) -> dict[str, Any]:
     """The POST body of one route: the fields it takes and the ones it insists on.
 
     Every step tolerates a body that is not the shape OpenAPI describes, because a document
-    this build only reads must never fail the tool it answers.
+    this build only reads must never fail the tool it answers. A field carrying a rule this
+    build knows of it — `medications.schedule` today — says so under its own `rules`.
     """
     body = operation.get("requestBody")
     content = body.get("content") if isinstance(body, dict) else None
@@ -1268,6 +1426,9 @@ def _creation(operation: dict[str, Any], document: dict[str, Any]) -> dict[str, 
         str(name): _field_shape(spec, document)
         for name, spec in (properties.items() if isinstance(properties, dict) else ())
     }
+    for name, rule in (WRITE_RULES.get(collection or "") or {}).items():
+        if name in fields:
+            fields[name]["rules"] = rule
     return {
         "required": required,
         "fields": fields,
@@ -1298,7 +1459,7 @@ def _collections(document: dict[str, Any], allowed: set[str]) -> dict[str, Any]:
         }
         post = operations.get("post")
         if isinstance(post, dict):
-            entry["creation"] = _creation(post, document)
+            entry["creation"] = _creation(post, document, name)
         collections[name] = entry
     return collections
 

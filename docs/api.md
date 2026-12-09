@@ -74,7 +74,7 @@ Composites, always registered and answering `missing` for whatever is not config
 | `get_readiness` | health-coach | Per day: recovery, sleep, prior-day lifting volume, subjective 1-5 answers |
 | `get_workload` | health-coach | Weekly lifting volume against its 4-week baseline (ACWR) |
 | `get_medicine_impact` | health-coach | Dose days vs other days for sleep efficiency, recovery and resting HR |
-| `get_status` | both | Today, timezone, version, tool count, per-source status, `skipped`, disabled categories and blocks, cache info, context gaps |
+| `get_status` | both | Today, the account's zone, version, `tool_names` and their count, per-source status, `skipped`, disabled categories and blocks, `writes_enabled` and `write_collections`, cache info, context gaps |
 | `get_data_quality` | both | Per source: cache entries, newest entry age against the TTL, and why a skipped source is skipped |
 | `refresh_cache` | both | Clear one source's cache namespace (`"all"` clears all of the caller's account); the one destructive tool |
 
@@ -270,16 +270,23 @@ upstream page are deliberately never read.
 
 `health_info_create(fields, collection)` is the one write tool and the only path that
 changes stored data. It is registered only when `writes.collections` is non-empty and
-health-info is configured, and it is exposed to health-coach only. It POSTs one row
+health-info is configured. It belongs to the `health-coach` set. That label is
+metadata, like every other one, and not a filter: a client given this tool can call it,
+so who *should* have it is the client's selection, not the server's. It POSTs one row
 into one health-info collection; it never updates and never deletes.
 
 - `collection` is required, with no default: a write that omits it lands nowhere
-  rather than in the one collection reserved for the agent's own conclusions. It must
-  be on the allow list from [usage](usage.md#writes) (`goals`, `programs`, `events`,
-  `conditions`, `injuries`, `allergies`, `medications`, `vaccinations`, `doses`,
-  `measurements`, `symptoms`, `checkins`, `notes`, `appointments`, `memory`); a
-  refusal names the settings page. An unknown name is refused with the whole list
-  health-info accepts, and `enabled` beside it is what this install ticks.
+  rather than in the one collection reserved for the agent's own conclusions. The
+  tool's schema lists the whole set this build knows as an `enum`, and
+  `get_status.write_collections` is the subset this install ticks — the settings page's
+  own list, [usage](usage.md#writes). A collection it does not tick is refused naming
+  the settings page, and an unknown name is refused with the whole list health-info
+  accepts, with `enabled` beside it. The `enum` documents the set rather than replacing
+  that answer: the refusal names the field and the list, which a schema error cannot.
+- `fields` of `{"__probe__": true}` asks the shape instead of writing one: the answer
+  is that collection's `required` fields, its `fields` and the cross-field `rules` this
+  build knows of it, with `outcome: probed` and `created` null. A probe is never
+  forwarded to health-info, which knows no such field, and never posts a row.
 - `pinned` in a `memory` row is refused: pinning is the owner's own gesture.
 - `health_info_rows` is what is already stored and `health_info_schema` is the body a
   collection accepts, so a write can be built from the tool surface alone.
@@ -288,11 +295,11 @@ into one health-info collection; it never updates and never deletes.
   that uses it, so a measurement's `side` is `SIDE` and an injury's is `BODY_SIDE`.
   Read it first; a guessed value costs a `422`.
 - A `measurements` row is validated locally against health-info's metric registry
-  before anything is sent: an unknown code, or a shape (`log` vs `panel`) the
-  registry does not allow for that code, is refused here, naming the field. An
-  upstream `422` names the field too.
-- A successful write answers `collection`, `location`, `created` and upstream
-  `warnings`, and invalidates the affected cache.
+  before anything is sent: the codes are `get_vocabulary`'s `metrics`, and an unknown
+  code, or a shape (`log` vs `panel`) the registry does not allow for that code, is
+  refused here, naming the field. An upstream `422` names the field too.
+- A successful write answers `outcome: created` with `collection`, `location`,
+  `created` and upstream `warnings`, and invalidates the affected cache.
 - A row carrying `corrects_id` names an existing row for health-info to supersede.
   This is the only way data already stored is ever replaced, and it is still a POST —
   the correcting row is appended, the supersession is upstream's
@@ -302,12 +309,15 @@ into one health-info collection; it never updates and never deletes.
   `checkins`, `notes` and `appointments`; a row carrying it on one of those five is
   refused here, naming the field, instead of paying a `422`.
 - A failed write answers `error`, `source`, `status` and `code` when upstream sent
-  them, and `outcome`: `refused` means nothing was stored, which is every `4xx` — a
-  `429` past its retries included, since a throttled request is rejected before it
-  reaches the view and re-sending cannot duplicate it. `unanswered` is the case that
-  needs a read-back: no status at all, or a `5xx`, where the row may have committed
-  with its answer lost. There is no `cache_age_hours` in that answer: a write reads
-  no cache.
+  them, `created: null`, and `outcome`: `refused` means nothing was stored, which is
+  every `4xx` — a `429` past its retries included, since a throttled request is
+  rejected before it reaches the view and re-sending cannot duplicate it — and `422`
+  with `code: local_validation` is one this side refused, so nothing left it at all.
+  `unanswered` is the case that needs a read-back: the POST answered with no status at
+  all, or a `5xx`, so the row may have committed with its answer lost. `fields` maps
+  each refused field to `missing`, `unknown` or `invalid_value` when upstream sent the
+  split, so a required field and an unknown one never read alike. There is no
+  `cache_age_hours` in that answer: a write reads no cache.
 - The environment and a domain's standing state are not writable from here at all.
   `PATCH /environment` (gym access, equipment) and `PUT /state/{domain}` ("no
   injuries") are the owner's own pages in health-info, and this server keeps its one

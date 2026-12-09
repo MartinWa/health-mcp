@@ -108,6 +108,11 @@ to every source at once — the cache is already per account, so nothing is left
 old day — and `get_status` names both: `timezone`, `timezone_source` and, when they
 differ, `environment_timezone`. A name that is not an IANA zone is refused at save.
 
+health-info keeps a zone of its own per account, and its expected-dose grid renders in
+it, so `get_status` names that one too: `account_timezone`, with `timezone_note` saying
+which day is used for what when the two disagree. Bucketing a dose into our day while
+the grid says another is the mistake it exists to prevent.
+
 ### Categories
 
 Categories are the kinds of data this account serves. Sixteen codes exist; the
@@ -165,7 +170,8 @@ the page offers; a rank left empty or a source ranked twice is refused at save.
 
 Two resolver tools read the whole vocabulary rather than one metric: `get_weight_trend`
 is the weight series, and `get_measurement_trend(metric, ...)` answers any per-day
-metric the built sources declare — `waist_cm` is the one with no tool of its own. Both
+metric the built sources declare — `waist_cm` and a logged `pulse` are the ones with no
+tool of their own. Both
 carry the same provenance, and an unknown metric comes back with the codes this
 installation can serve rather than an empty window — as does a panel metric such as
 `blood_pressure`, which has its own tool because its rows carry no single value.
@@ -173,15 +179,16 @@ installation can serve rather than an empty window — as does a panel metric su
 ### Writes
 
 `writes.collections` is the allow list of health-info collections the write tool may
-fill: goals, programs, events, conditions, injuries, allergies, medications,
-vaccinations, doses, measurements, symptoms, checkins, notes, appointments, memory —
-fifteen in all. It is exactly the collections that service accepts a POST on: its
-`practitioners` and `labs` are read-only with no write schema at all, and its
-`environment` and domain states are the owner's own pages rather than rows, so no
-amount of work here makes any of those writable. The list is the switch: an empty list
-means writes are off, and the write tool is not registered at all. There is no
-separate on/off key; a legacy `writes.enabled` in an old document is dropped, and an
-install that had it off keeps zero collections.
+fill. It is exactly the collections that service accepts a POST on, and the names are
+in one place: `get_status.write_collections` is what this install ticks, and the write
+tool's own schema lists the same closed set as an `enum`, so neither page repeats them
+([API](api.md#the-write-tool)). health-info's `practitioners` and `labs` are read-only
+with no write schema at all, and its `environment` and domain states are the owner's own
+pages rather than rows, so no amount of work here makes any of those writable. The list
+is the switch: an empty list means writes are off — `get_status.writes_enabled` says so
+— and the write tool is not registered at all. There is no separate on/off key; a legacy
+`writes.enabled` in an old document is dropped, and an install that had it off keeps
+zero collections.
 
 The write/read conflict rule from the Context section applies here: name a collection
 in both lists and the save is refused.
@@ -356,10 +363,16 @@ when `writes.collections` is non-empty and health-info is configured. It POSTs o
 row into one collection; nothing in this server updates or deletes.
 
 `collection` has no default: a write that omits it lands nowhere rather than in the one
-collection reserved for an agent's own conclusions. Two reads make a row buildable
-without guessing: `health_info_schema` digests health-info's own OpenAPI document into
-each collection's POST body — its fields, which are required, and which collections take
-`corrects_id` — and `health_info_rows` lists what is already stored, ids in hand.
+collection reserved for an agent's own conclusions. Three reads make a row buildable
+without guessing: the tool's schema lists every collection this build knows as an
+`enum`, `get_status.write_collections` is the subset this install ticks, and
+`health_info_schema` digests health-info's own OpenAPI document into each collection's
+POST body — its fields, which are required, which nests what, and which collections take
+`corrects_id` — while `health_info_rows` lists what is already stored, ids in hand.
+
+A probe is the cheap version of the same question: `fields` of `{"__probe__": true}`
+answers one collection's shape and the cross-field rules this build knows of it without
+posting anything.
 
 What belongs where: `memory` holds the agent's own conclusions, `symptoms` and
 `checkins` hold events, `measurements` holds numbers, and the rest follow health-info's
@@ -377,7 +390,8 @@ for either. Four refusals are worth knowing before the first write:
   and the agent does not make it. Write the row without the field.
 - A `measurements` row is validated locally before anything is sent: a metric code
   health-info does not list, or a shape the registry does not allow for that code,
-  comes back as a refusal naming the field, not as an upstream traceback. An upstream
+  comes back as a refusal naming the field, not as an upstream traceback. The codes are
+  `get_vocabulary`'s `metrics`, each with its unit and the `use` it accepts. An upstream
   `422` names the field too.
 
 One carve-out lets stored data change: a row carrying `corrects_id` names an existing
@@ -390,10 +404,14 @@ correction is a second row beside the first, and the newest wins on every read.
 
 A refused write answers `status` and `code` when upstream sent them, and `outcome`:
 `refused` means nothing was stored — every `4xx`, including a `429` past its retries,
-which is rejected before the view runs — and `unanswered` means the row may have
-committed with its answer lost, which is a connection error or a `5xx` and is the case
-that wants a read-back. The answer carries no `cache_age_hours`, because a write reads
-no cache — that figure belongs to a read.
+which is rejected before the view runs, and a `422` with `code: local_validation`, which
+is one this side refused — and `unanswered` means the row may have committed with its
+answer lost, which is the POST answering with no status at all or a `5xx`, and is the
+case that wants a read-back. `fields` splits a refusal per field: `missing`, `unknown`
+or `invalid_value`.
+A successful write is `outcome: created` with the row under `created`, and every refusal
+carries `created: null`, so one key answers "did it land". The answer carries no
+`cache_age_hours`, because a write reads no cache — that figure belongs to a read.
 
 ## From a token
 
