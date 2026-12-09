@@ -175,17 +175,19 @@ CORRECTING_COLLECTIONS: frozenset[str] = frozenset(
 # because the OpenAPI union does not carry it yet, and both the schema answer and the probe
 # read it from here. Drop the entry when that document publishes the union.
 #
-# Nothing here can check the numbers: that registry is not importable from this side, so a
-# bound changed upstream is invisible to every test below, which pin only that each type is
-# answered and each named field is one the document publishes. A shared contract test has to
-# live where both tables do.
+# The types and bounds are that registry's `SCHEDULE_TYPE`, `INTERVAL_DAYS`, `WEEKDAYS`,
+# `CYCLE_ON_DAYS`, `CYCLE_OFF_DAYS` and `PRN_PER_DAY`, in its own order, so the two can be read
+# side by side. Nothing here can check them: that registry is not importable from this side, so
+# a bound changed upstream is invisible to every test below, which pin only that each type is
+# answered and each named field is one the document publishes. Diff those six constants when
+# that service's write contract moves; a shared contract test has to live where both tables do.
 #
 # Every type is answered, an empty list included: a probe that names a type and no required
 # field is the false green this table exists to remove.
 WRITE_RULES: dict[str, dict[str, Any]] = {
     "medications": {
         "schedule": {
-            "types": ["interval", "weekly", "daily", "cycle", "prn"],
+            "types": ["daily", "interval", "weekly", "cycle", "prn"],
             "required": {
                 "interval": ["every_days"],
                 "weekly": ["days_of_week"],
@@ -199,7 +201,7 @@ WRITE_RULES: dict[str, dict[str, Any]] = {
                 "on_days": "1..365",
                 "off_days": "0..365",
                 "max_per_day": "1..24",
-                "times": "HH:MM, one per dose slot",
+                "times": "HH:MM, 24-hour",
             },
             "optional_on_every_type": ["times", "with_food"],
         },

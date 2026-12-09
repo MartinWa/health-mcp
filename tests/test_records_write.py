@@ -1058,7 +1058,7 @@ def test_a_probe_of_a_schedule_type_names_the_fields_that_type_needs(tmp_path, m
     )
 
     schedule = out["fields"]["schedule"]["rules"]
-    assert schedule["types"] == ["interval", "weekly", "daily", "cycle", "prn"]
+    assert schedule["types"] == ["daily", "interval", "weekly", "cycle", "prn"]
     assert schedule["required"]["cycle"] == ["on_days", "off_days"]
     assert schedule["bounds"]["on_days"] == "1..365"
     assert schedule["bounds"]["off_days"] == "0..365"
