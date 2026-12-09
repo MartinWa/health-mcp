@@ -175,6 +175,11 @@ CORRECTING_COLLECTIONS: frozenset[str] = frozenset(
 # because the OpenAPI union does not carry it yet, and both the schema answer and the probe
 # read it from here. Drop the entry when that document publishes the union.
 #
+# Nothing here can check the numbers: that registry is not importable from this side, so a
+# bound changed upstream is invisible to every test below, which pin only that each type is
+# answered and each named field is one the document publishes. A shared contract test has to
+# live where both tables do.
+#
 # Every type is answered, an empty list included: a probe that names a type and no required
 # field is the false green this table exists to remove.
 WRITE_RULES: dict[str, dict[str, Any]] = {
@@ -755,22 +760,24 @@ class RecordsSource:
         `CORRECTING_COLLECTIONS` is this build's cached answer, so a collection on it costs no
         read. For one it does not list, the document decides: a collection that gained the
         field upstream is written rather than refused by a list that went stale. A document
-        that cannot be read falls back to the list, so the refusal is the only answer it can
-        give without inventing a field.
+        that cannot be read still refuses, because a field that may not exist should not be
+        sent, but it says only what it checked — that this build cannot vouch for the field —
+        rather than claiming a schema it never saw.
         """
+        listed = ", ".join(sorted(CORRECTING_COLLECTIONS))
         if collection in CORRECTING_COLLECTIONS:
             return
-        declared = False
         try:
             document = await self._document("openapi.json")
-        except Exception:
-            declared = False
-        else:
-            entry = _collections(document, set(self.settings.write_collections())).get(collection)
-            declared = bool(((entry or {}).get("creation") or {}).get("accepts_corrects_id"))
-        if declared:
+        except Exception as exc:
+            raise _local_refusal(
+                f"corrects_id on {collection} was not sent: this build knows only {listed} to "
+                f"declare the field, and health-info's write schema could not be read to check "
+                f"({exc})"
+            ) from exc
+        entry = _collections(document, set(self.settings.write_collections())).get(collection)
+        if bool(((entry or {}).get("creation") or {}).get("accepts_corrects_id")):
             return
-        listed = ", ".join(sorted(CORRECTING_COLLECTIONS))
         raise _local_refusal(
             f"{collection} takes no corrects_id: health-info supersedes a row only where its "
             f"write schema declares that field, which is {listed}"

@@ -385,7 +385,9 @@ for either. Four refusals are worth knowing before the first write:
   names the settings page. This is the allow list at work, not a bug.
 - `corrects_id` on a collection whose write schema does not declare it is refused by
   name, before anything is sent: that is `events`, `symptoms`, `checkins`, `notes` and
-  `appointments`.
+  `appointments`. A collection that has since gained the field is written, and where the
+  schema cannot be read the refusal says it could not be checked rather than claiming
+  the field is undeclared.
 - A `memory` row carrying `pinned` is refused: pinning is the owner's own gesture,
   and the agent does not make it. Write the row without the field.
 - A `measurements` row is validated locally before anything is sent: a metric code

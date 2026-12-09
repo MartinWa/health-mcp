@@ -630,7 +630,31 @@ def test_a_corrects_id_on_a_collection_that_refuses_it_is_named_before_anything_
         sent.append(request.url.path)
         return httpx.Response(201, json=ROW)
 
-    source = source_with(tmp_path, {"appointments": handler})
+    document = {
+        "openapi": "3.1.0",
+        "paths": {
+            "/api/v1/appointments": {
+                "post": {
+                    "requestBody": {
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/AppointmentIn"}
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "components": {
+            "schemas": {
+                "AppointmentIn": {
+                    "type": "object",
+                    "properties": {"at": {"type": "string"}},
+                }
+            }
+        },
+    }
+    source = source_with(tmp_path, {"openapi.json": document, "appointments": handler})
 
     out = run(
         source.create_record("appointments", {"at": "2026-01-05T09:00:00Z", "corrects_id": 3})
@@ -638,6 +662,27 @@ def test_a_corrects_id_on_a_collection_that_refuses_it_is_named_before_anything_
 
     assert "appointments takes no corrects_id" in out["error"]
     assert "memory" in out["error"]
+    assert sent == []
+
+
+def test_an_unreadable_write_schema_refuses_without_claiming_it_checked(tmp_path):
+    """Nothing was consulted, so the sentence must not say the schema declares no such field."""
+    sent: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request.url.path)
+        return httpx.Response(201, json=ROW)
+
+    source = source_with(tmp_path, {"appointments": handler})
+
+    out = run(
+        source.create_record("appointments", {"at": "2026-01-05T09:00:00Z", "corrects_id": 3})
+    )
+
+    assert "takes no corrects_id" not in out["error"]
+    assert "could not be read to check" in out["error"]
+    assert "memory" in out["error"]
+    assert out["outcome"] == "refused"
     assert sent == []
 
 

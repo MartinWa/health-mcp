@@ -309,9 +309,12 @@ into one health-info collection; it never updates and never deletes.
   the correcting row is appended, the supersession is upstream's
   ([API in brief](../README.md#api)). health-info accepts the field on `goals`,
   `programs`, `conditions`, `injuries`, `allergies`, `medications`, `vaccinations`,
-  `doses`, `measurements` and `memory`, and refuses it on `events`, `symptoms`,
+  `doses`, `measurements` and `memory`, and carries none on `events`, `symptoms`,
   `checkins`, `notes` and `appointments`; a row carrying it on one of those five is
-  refused here, naming the field, instead of paying a `422`.
+  refused here instead of paying a `422`. That list is this build's cached answer and
+  the write schema decides: a collection that has since gained the field is written,
+  and where the schema cannot be read the refusal says it could not be checked rather
+  than claiming the field is undeclared.
 - A failed write answers `error`, `source`, `status` and `code` when upstream sent
   them, `created: null`, and `outcome`: `refused` means nothing was stored, which is
   every `4xx` — a `429` past its retries included, since a throttled request is

@@ -1565,7 +1565,11 @@ def test_a_nested_write_object_keeps_its_own_fields_and_required_list(tmp_path):
 
 
 def test_the_schedule_rules_ride_along_with_the_published_shape(tmp_path):
-    """The one field whose rules live in health-info's code rather than its document."""
+    """The one field whose rules live in health-info's code rather than its document.
+
+    Pins the answer's shape, not the numbers: a bound changed in that service's registry is
+    invisible from here, so only a contract test beside both tables can catch it.
+    """
     document = {
         "openapi": "3.1.0",
         "paths": {
