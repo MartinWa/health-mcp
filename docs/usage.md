@@ -383,11 +383,12 @@ for either. Four refusals are worth knowing before the first write:
 
 - A collection the settings document does not allow is refused with an error that
   names the settings page. This is the allow list at work, not a bug.
-- `corrects_id` on a collection whose write schema does not declare it is refused by
-  name, before anything is sent: that is `events`, `symptoms`, `checkins`, `notes` and
-  `appointments`. A collection that has since gained the field is written, and where the
-  schema cannot be read the refusal says it could not be checked rather than claiming
-  the field is undeclared.
+- `corrects_id` where that collection's write schema does not declare it is refused by
+  name, before anything is sent. Which collections those are is the document's answer,
+  not a list to memorise: `health_info_schema` reports `accepts_corrects_id` per
+  collection, and a probe reports the same for one, so a collection that has since
+  gained the field is written. Where the schema cannot be read the refusal says it could
+  not be checked rather than claiming the field is undeclared.
 - A `memory` row carrying `pinned` is refused: pinning is the owner's own gesture,
   and the agent does not make it. Write the row without the field.
 - A `measurements` row is validated locally before anything is sent: a metric code
@@ -399,10 +400,10 @@ for either. Four refusals are worth knowing before the first write:
 One carve-out lets stored data change: a row carrying `corrects_id` names an existing
 row, and health-info supersedes that row. This is the only way data already written is
 ever replaced, and it is still a POST — the server appends a correcting row and lets
-health-info do the superseding. health-info accepts the field on goals, programs,
-conditions, injuries, allergies, medications, vaccinations, doses, measurements and
-memory; the five above are the ones that declare no such field. Without it, a
-correction is a second row beside the first, and the newest wins on every read.
+health-info do the superseding. Which collections take the field is that service's own
+write schema: `accepts_corrects_id` in `health_info_schema`, or in a probe of the one
+collection, is the answer to read. Without it, a correction is a second row beside the
+first, and the newest wins on every read.
 
 A refused write answers `status` and `code` when upstream sent them, and `outcome`:
 `refused` means nothing was stored — every `4xx`, including a `429` past its retries,

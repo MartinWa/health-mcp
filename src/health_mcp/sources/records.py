@@ -152,9 +152,9 @@ WRITE_FIELDS: dict[str, str] = {
     "memory.kind": "MEMORY_KIND",
 }
 
-# The collections whose write schema carries `corrects_id`. health-info supersedes the row it
-# names, in that service's own transaction; the five others — events, symptoms, check-ins,
-# notes and appointments — declare no such field and answer a `422` naming it.
+# The collections whose write schema carried `corrects_id` when this build was written. A cache
+# rather than the rule: `_require_correctable` asks the document about any collection missing
+# here, so one that gains the field upstream is written without this list changing.
 CORRECTING_COLLECTIONS: frozenset[str] = frozenset(
     {
         "goals",
@@ -748,6 +748,7 @@ class RecordsSource:
             "allowed_here": bool(entry.get("allowed_here")),
             "required": creation.get("required"),
             "fields": creation.get("fields"),
+            "accepts_corrects_id": bool(creation.get("accepts_corrects_id")),
             "rules": WRITE_RULES.get(collection),
         }
         if collection == "measurements":

@@ -1701,10 +1701,11 @@ def health_info_create_tool(sources: Mapping[str, Source], settings: Settings) -
 
         `corrects_id` names the row this one supersedes, and it is how a wrong row is fixed:
         without it a correction is a second row beside the first, and the newest wins on
-        every read. health-info accepts it on goals, programs, conditions, injuries,
-        allergies, medications, vaccinations, doses, measurements and memory; events,
-        symptoms, check-ins, notes and appointments declare no such field, and a row carrying
-        one there is refused here by name rather than by a bare 422.
+        every read. Which collections take the field is health-info's own write schema rather
+        than a list here: read `accepts_corrects_id` from `health_info_schema`, or probe the
+        one collection you mean and read it from that answer. A row carrying it where that
+        schema declares no such field is refused here by name rather than by a bare 422, and
+        where the schema cannot be read the refusal says so instead of guessing.
 
         What belongs here: memory holds the agent's own conclusions, symptoms and check-ins
         hold events, measurements hold numbers. A note is the person's own text, written only

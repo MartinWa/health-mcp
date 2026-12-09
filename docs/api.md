@@ -284,8 +284,9 @@ into one health-info collection; it never updates and never deletes.
   accepts, with `enabled` beside it. The `enum` documents the set rather than replacing
   that answer: the refusal names the field and the list, which a schema error cannot.
 - `fields` of `{"__probe__": true}` asks the shape instead of writing one: the answer
-  is that collection's `required` fields, its `fields` and the cross-field `rules` this
-  build knows of it, with `outcome: probed` and `created` null. A probe is never
+  is that collection's `required` fields, its `fields`, whether it takes `corrects_id`
+  and the cross-field `rules` this build knows of it, with `outcome: probed` and
+  `created` null. A probe is never
   forwarded to health-info, which knows no such field, and never posts a row. Every
   schedule type is answered, because that union is enforced in that service's code
   rather than its document: an `interval` needs `every_days` 1..365, a `weekly` at
@@ -307,14 +308,12 @@ into one health-info collection; it never updates and never deletes.
 - A row carrying `corrects_id` names an existing row for health-info to supersede.
   This is the only way data already stored is ever replaced, and it is still a POST —
   the correcting row is appended, the supersession is upstream's
-  ([API in brief](../README.md#api)). health-info accepts the field on `goals`,
-  `programs`, `conditions`, `injuries`, `allergies`, `medications`, `vaccinations`,
-  `doses`, `measurements` and `memory`, and carries none on `events`, `symptoms`,
-  `checkins`, `notes` and `appointments`; a row carrying it on one of those five is
-  refused here instead of paying a `422`. That list is this build's cached answer and
-  the write schema decides: a collection that has since gained the field is written,
-  and where the schema cannot be read the refusal says it could not be checked rather
-  than claiming the field is undeclared.
+  ([API in brief](../README.md#api)). Which collections take the field is that
+  service's write schema, not a list kept here: `health_info_schema` answers
+  `accepts_corrects_id` per collection, and a probe of one collection answers the same,
+  so read it rather than assume. A row carrying it where the schema declares none is
+  refused here by name instead of paying a `422`, and where that schema cannot be read
+  the refusal says it could not be checked rather than claiming the field is undeclared.
 - A failed write answers `error`, `source`, `status` and `code` when upstream sent
   them, `created: null`, and `outcome`: `refused` means nothing was stored, which is
   every `4xx` — a `429` past its retries included, since a throttled request is

@@ -686,13 +686,14 @@ def test_an_unreadable_write_schema_refuses_without_claiming_it_checked(tmp_path
     assert sent == []
 
 
-def test_the_registered_description_names_corrects_id_and_the_collections_that_refuse_it(
+def test_the_registered_description_sends_a_caller_to_the_schema_for_corrects_id(
     tmp_path, monkeypatch
 ):
     """The description is what an agent reads: assert what a client is handed, not the source.
 
-    The tool surface hid the only route to fixing a wrong row without a duplicate, so the
-    wording is part of the contract here rather than an implementation detail.
+    It names no collection as refusing the field: that list is health-info's document, and a
+    copy here goes stale the day one of them gains it, contradicting the write this side then
+    allows.
     """
     settings = writing_settings(tmp_path, monkeypatch)
     source = source_with(tmp_path, {"memory": {"item": {"id": 1}}})
@@ -700,8 +701,9 @@ def test_the_registered_description_names_corrects_id_and_the_collections_that_r
 
     assert tool.description is not None
     assert "corrects_id" in tool.description
-    for refused in ("events", "symptoms", "check-ins", "notes", "appointments"):
-        assert refused in tool.description
+    assert "accepts_corrects_id" in tool.description
+    assert "health_info_schema" in tool.description
+    assert "declare no such field" not in tool.description
 
 
 def test_the_three_transcribed_collections_are_writable_once_ticked(tmp_path, monkeypatch):
@@ -833,42 +835,44 @@ def test_the_services_own_tell_wins_so_a_wrong_type_is_not_an_out_of_range(tmp_p
     assert out["fields"] == {"unit": "invalid_value", "value": "wrong_type"}
 
 
-def test_a_corrects_id_the_document_declares_is_written_even_if_the_set_lags(tmp_path):
-    """The literal set is this build's cache; the write schema is the authority."""
-    document = {
-        "openapi": "3.1.0",
-        "paths": {
-            "/api/v1/appointments": {
-                "post": {
-                    "requestBody": {
-                        "content": {
-                            "application/json": {
-                                "schema": {"$ref": "#/components/schemas/AppointmentIn"}
-                            }
+APPOINTMENTS_IN = {
+    "openapi": "3.1.0",
+    "paths": {
+        "/api/v1/appointments": {
+            "post": {
+                "requestBody": {
+                    "content": {
+                        "application/json": {
+                            "schema": {"$ref": "#/components/schemas/AppointmentIn"}
                         }
                     }
                 }
             }
-        },
-        "components": {
-            "schemas": {
-                "AppointmentIn": {
-                    "type": "object",
-                    "properties": {
-                        "at": {"type": "string"},
-                        "corrects_id": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
-                    },
-                }
+        }
+    },
+    "components": {
+        "schemas": {
+            "AppointmentIn": {
+                "type": "object",
+                "properties": {
+                    "at": {"type": "string"},
+                    "corrects_id": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+                },
             }
-        },
-    }
+        }
+    },
+}
+
+
+def test_a_corrects_id_the_document_declares_is_written_even_if_the_set_lags(tmp_path):
+    """The literal set is this build's cache; the write schema is the authority."""
     sent: list[bytes] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         sent.append(request.content)
         return httpx.Response(201, json=ROW, headers={"location": "x"})
 
-    source = source_with(tmp_path, {"openapi.json": document, "appointments": handler})
+    source = source_with(tmp_path, {"openapi.json": APPOINTMENTS_IN, "appointments": handler})
 
     out = run(
         source.create_record("appointments", {"at": "2026-01-05T09:00:00Z", "corrects_id": 3})
@@ -876,6 +880,20 @@ def test_a_corrects_id_the_document_declares_is_written_even_if_the_set_lags(tmp
 
     assert out["outcome"] == "created"
     assert len(sent) == 1
+
+
+def test_a_probe_answers_whether_that_collection_takes_corrects_id(tmp_path, monkeypatch):
+    """The answer a caller is sent to, rather than a list of five that goes stale."""
+    monkeypatch.chdir(tmp_path)
+    write_settings({"writes": {"collections": ["appointments"]}})
+    settings = load_settings(owner())
+    source = source_with(tmp_path, {"openapi.json": APPOINTMENTS_IN})
+
+    out = run(
+        health_info_create_tool({"records": source}, settings)({"__probe__": True}, "appointments")
+    )
+
+    assert out["accepts_corrects_id"] is True
 
 
 MEDICATIONS_IN = {
@@ -1006,6 +1024,7 @@ def test_a_probe_answers_the_shape_without_sending_a_row(tmp_path, monkeypatch):
     assert out["outcome"] == "probed"
     assert out["created"] is None
     assert out["required"] == ["substance"]
+    assert out["accepts_corrects_id"] is False
     assert out["fields"]["schedule"]["required"] == ["type"]
     assert out["fields"]["schedule"]["fields"]["every_days"]["maximum"] == 365
     rules = out["fields"]["schedule"]["rules"]
