@@ -108,10 +108,13 @@ to every source at once — the cache is already per account, so nothing is left
 old day — and `get_status` names both: `timezone`, `timezone_source` and, when they
 differ, `environment_timezone`. A name that is not an IANA zone is refused at save.
 
-health-info keeps a zone of its own per account, and its expected-dose grid renders in
-it, so `get_status` names that one too: `account_timezone`, with `timezone_note` saying
-which day is used for what when the two disagree. Bucketing a dose into our day while
-the grid says another is the mistake it exists to prevent.
+health-info keeps a zone of its own per account, and its expected-dose grid and its
+adherence render in it, so `get_status` names that one too: `account_timezone`, with
+`timezone_note` saying which answer is bucketed in which zone when the two disagree. The
+two answers are not on one boundary: `get_medicine_logs` carries that account's grid and,
+from the same call, an `unlogged_today` counted by this server's day, and the note names
+both zones rather than implying the one. Bucketing a dose into our day while the grid
+says another is the mistake it exists to prevent.
 
 ### Categories
 
@@ -372,7 +375,10 @@ POST body — its fields, which are required, which nests what, and which collec
 
 A probe is the cheap version of the same question: `fields` of `{"__probe__": true}`
 answers one collection's shape and the cross-field rules this build knows of it without
-posting anything.
+posting anything. Send the row you mean to write beside it and a supplied `schedule` is
+checked against those rules rather than blessed: a type health-info does not publish
+comes back as `{"schedule": "member"}`, and a `cycle` with no `on_days` as
+`{"schedule.on_days": "required"}`. Any other key beside the probe is informational.
 
 What belongs where: `memory` holds the agent's own conclusions, `symptoms` and
 `checkins` hold events, `measurements` holds numbers, and the rest follow health-info's
@@ -409,10 +415,17 @@ A refused write answers `status` and `code` when upstream sent them, and `outcom
 `refused` means nothing was stored — every `4xx`, including a `429` past its retries,
 which is rejected before the view runs, and a `422` with `code: local_validation`, which
 is one this side refused — and `unanswered` means the row may have committed with its
-answer lost, which is the POST answering with no status at all or a `5xx`, and is the
-case that wants a read-back. `fields` splits a refusal per field, in upstream's own
-words where it sent them — a wrong type and an out-of-range value stay apart — and
-`missing`, `unknown` or `invalid_value` otherwise.
+answer lost, which is the POST answering with no status at all or a `5xx`. A read-back
+after `unanswered` says what landed; it does not make a re-send safe, because with no key
+a retry is a new row. The safe retry is one carrying the same `idempotency_key` the first
+attempt sent, and this side mints none: a key nobody sent would protect an attempt nobody
+named. `fields` splits a refusal per field, in health-info's own words where it sent
+them — a wrong type and an out-of-range value stay apart — and otherwise `invalid` for a
+field its `details` names, `unknown` for its `unknown` list, `required` for its
+`required` list. Those are the eleven words it emits — `required`, `unknown`, `type`,
+`member`, `range`, `format`, `precision`, `timezone`, `too_long`, `too_short`, `invalid`
+— and no word here is invented; an unmapped pydantic kind can still arrive verbatim, as
+`finite_number` does for an infinity.
 A successful write is `outcome: created` with the row under `created`, and every refusal
 carries `created: null`, so one key answers "did it land". The answer carries no
 `cache_age_hours`, because a write reads no cache — that figure belongs to a read.
@@ -420,11 +433,13 @@ carries `created: null`, so one key answers "did it land". The answer carries no
 A write may carry `idempotency_key`, which names one attempt and is what makes a retry
 safe. Resend it and health-info answers the row that attempt already wrote instead of
 appending a second; that answer is still `outcome: created`, with `replayed: true` beside
-it, and nothing was written twice. It is per attempt, so a new attempt needs a new key,
-and it is never derived from the row: a correction is a second row naming the first, and a
-body-derived key would swallow the correction as a duplicate. A blank key, or one longer
-than 64 characters, is refused here rather than silently protecting nothing or being cut
-to a prefix that could answer another attempt's row.
+it, and nothing was written twice. A `200` with no key says no such thing, and carries no
+`replayed`. It is per attempt, so a new attempt needs a new key, and it is never derived
+from the row: a correction is a second row naming the first, and a body-derived key would
+swallow the correction as a duplicate. A blank key is refused here, because it would
+silently protect nothing. One longer than 64 characters is refused here too — health-info
+would answer it with a `422` whose `fields` says `{"Idempotency-Key": "too_long"}`, and
+would never shorten it, so refusing first only saves a round trip for the same answer.
 
 ## From a token
 

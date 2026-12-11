@@ -352,7 +352,7 @@ def test_status_names_every_tool_the_server_registers(tmp_path):
 
 
 def test_status_names_health_infos_own_account_zone_where_it_disagrees(tmp_path):
-    """The dose grid renders in that zone, so bucketing by ours needs to be a visible choice."""
+    """Two answers in one call carry two day boundaries, so the note names both zones."""
     settings = make_settings(tmp_path)
     source = records_source(
         tmp_path,
@@ -366,7 +366,12 @@ def test_status_names_health_infos_own_account_zone_where_it_disagrees(tmp_path)
 
     assert out["timezone"] == "Europe/Berlin"
     assert out["account_timezone"] == "Pacific/Auckland"
-    assert "Pacific/Auckland" in out["timezone_note"]
+    note = out["timezone_note"]
+    assert "Pacific/Auckland" in note
+    assert "Europe/Berlin" in note
+    # The grid and adherence are that account's; `unlogged_today` counts by our own day.
+    assert "dose grid" in note
+    assert "unlogged_today" in note
 
 
 def test_status_states_no_second_zone_when_health_info_keeps_the_same_day(tmp_path):

@@ -220,8 +220,12 @@ text of the stamp: `/expected-doses` writes the installation offset and `/doses`
 `Z`, so the same dose is `2026-11-02T08:00:00+01:00` on one side and
 `2026-11-02T07:00:00Z` on the other.
 
-`unlogged_today` is the count of `unlogged` slots on the installation's current day,
-for a client that only reads scalars. A health-info that does not serve the route
+`unlogged_today` is the count of `unlogged` slots on the installation's current day, for
+a client that only reads scalars. The day boundaries in one answer are not one boundary:
+the grid and the `adherence` block are health-info's, bucketed in that account's own
+zone, while this count is this server's local day — `get_status` names both zones in
+`timezone_note` when they differ, so a slot owed across a zone's midnight is read with
+that in view rather than as a contradiction. A health-info that does not serve the route
 answers `slots: []` with `slots_unavailable` naming the error, and every other key of
 the answer is unchanged. `truncated.expected_doses` means the grid read hit the page
 ceiling, so `unlogged` is a lower bound.
@@ -287,11 +291,20 @@ into one health-info collection; it never updates and never deletes.
   is that collection's `required` fields, its `fields`, whether it takes `corrects_id`
   and the cross-field `rules` this build knows of it, with `outcome: probed` and
   `created` null. A probe is never
-  forwarded to health-info, which knows no such field, and never posts a row. Every
-  schedule type is answered, because that union is enforced in that service's code
-  rather than its document: an `interval` needs `every_days` 1..365, a `weekly` at
-  least one weekday, a `cycle` `on_days` with `off_days`, a `prn` `max_per_day` 1..24,
-  and `daily` asks for nothing.
+  forwarded to health-info, which knows no such field, and never posts a row. The
+  schedule union, its required fields and its bounds are in health-info's published
+  document — `components.schemas.ScheduleDaily` and its siblings — so the probe's
+  `fields` is that shape as served: an `interval` needs `every_days` 1..365, a `weekly`
+  at least one weekday, a `cycle` `on_days` with `off_days`, a `prn` `max_per_day`
+  1..24, and `daily` asks for nothing. The `rules` block beside it is this build's own
+  reading of the same union, and its numbers are the one thing no test here can check:
+  that registry is not importable from this side, so diff it against that service's
+  write contract when the two move apart.
+- A probe may carry the row it means to send as well: a supplied `schedule` is checked
+  against those rules and refused here by name — `{"schedule": "member"}` for a type
+  health-info does not publish, `{"schedule.on_days": "required"}` for a shape missing
+  one of its required fields — rather than blessed. Every other key beside the probe is
+  informational only.
 - `pinned` in a `memory` row is refused: pinning is the owner's own gesture.
 - `health_info_rows` is what is already stored and `health_info_schema` is the body a
   collection accepts, so a write can be built from the tool surface alone.
@@ -308,12 +321,15 @@ into one health-info collection; it never updates and never deletes.
 - `idempotency_key` names one attempt, up to 64 characters, and is what makes a retry
   safe: resend it and health-info answers the row that attempt already wrote instead of
   appending a second. That answer is still `outcome: created` — the row is there — with
-  `replayed: true` beside it, and nothing was written. The key is per attempt, so a new
-  attempt needs a new one, and it is never derived from the row: a correction is a second
-  row naming the first, and a body-derived key would swallow it as a duplicate. A key
-  that is blank, or longer than 64 characters, is refused here — the first would
-  silently protect nothing, and health-info keeps only the first 64 characters of the
-  second, so two long keys sharing a prefix would answer each other's rows.
+  `replayed: true` beside it, and nothing was written. A `200` with no key carries no
+  `replayed`, because a keyless `200` says nothing about a replay. The key is per
+  attempt, so a new attempt needs a new one, and it is never derived from the row: a
+  correction is a second row naming the first, and a body-derived key would swallow it
+  as a duplicate. A key that is blank, or longer than 64 characters, is refused here —
+  the first would silently protect nothing, and health-info refuses the second with a
+  `422` whose `fields` says `{"Idempotency-Key": "too_long"}`. It never shortens a key,
+  so no two attempts can share a prefix; this side refuses first only so the caller gets
+  this build's envelope instead of paying a round trip for the same answer.
 - A row carrying `corrects_id` names an existing row for health-info to supersede.
   This is the only way data already stored is ever replaced, and it is still a POST —
   the correcting row is appended, the supersession is upstream's
@@ -328,12 +344,20 @@ into one health-info collection; it never updates and never deletes.
   every `4xx` — a `429` past its retries included, since a throttled request is
   rejected before it reaches the view and re-sending cannot duplicate it — and `422`
   with `code: local_validation` is one this side refused, so nothing left it at all.
-  `unanswered` is the case that needs a read-back: the POST answered with no status at
-  all, or a `5xx`, so the row may have committed with its answer lost. `fields` maps
-  each refused field to why: upstream's own tell where it sent one, so a wrong type and
-  an out-of-range value stay apart, and `missing`, `unknown` or `invalid_value` from the
-  lists beside it otherwise. There is no `cache_age_hours` in that answer: a write reads
-  no cache.
+  `unanswered` is the case that may have committed with its answer lost: the POST
+  answered with no status at all, or a `5xx`. A read-back then says what landed, but it
+  cannot make a re-send safe — with no key a retry is a new row — so the safe retry is
+  one carrying the same `idempotency_key` the first attempt sent. This side mints no key
+  of its own: one the caller never sent would protect an attempt nobody named. `fields`
+  maps each refused field to why, in health-info's own words: its `fields` map wherever
+  it sent one, so a wrong type and an out-of-range value stay apart, and otherwise
+  `invalid` for a field its `details` names, `unknown` for one of its `unknown` list and
+  `required` for one of its `required` list. Those are the eleven words it emits —
+  `required`, `unknown`, `type`, `member`, `range`, `format`, `precision`, `timezone`,
+  `too_long`, `too_short`, `invalid` — and this build adds none of its own. That map is
+  built from a pydantic table, so an unmapped kind can still arrive verbatim, as
+  `finite_number` does for an infinity. There is no `cache_age_hours` in that answer: a
+  write reads no cache.
 - The environment and a domain's standing state are not writable from here at all.
   `PATCH /environment` (gym access, equipment) and `PUT /state/{domain}` ("no
   injuries") are the owner's own pages in health-info, and this server keeps its one

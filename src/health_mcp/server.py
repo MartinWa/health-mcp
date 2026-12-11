@@ -1610,8 +1610,10 @@ async def compose_status(
         answer["account_timezone"] = account_timezone
         if account_timezone != settings.tz:
             zone_note = (
-                f"health-info keeps this account's days in {account_timezone} and renders its "
-                f"dose grid there; this server buckets reads in {settings.tz}"
+                f"the dose grid and adherence are health-info's, bucketed in this account's "
+                f"zone {account_timezone}; unlogged_today counts the same grid's unanswered "
+                f"slots by this server's day in {settings.tz}, so the two answers do not share "
+                "one day boundary"
             )
             existing = answer.get("timezone_note")
             answer["timezone_note"] = f"{existing} {zone_note}" if existing else zone_note
@@ -1690,8 +1692,8 @@ def health_info_create_tool(sources: Mapping[str, Source], settings: Settings) -
                 description=(
                     "Resend the same key to make a retry of the same attempt safe; it must be "
                     "per attempt, and a new attempt needs a new key; at most "
-                    f"{IDEMPOTENCY_KEY_MAX} characters, since health-info keeps only the first "
-                    f"{IDEMPOTENCY_KEY_MAX}"
+                    f"{IDEMPOTENCY_KEY_MAX} characters, which is health-info's own ceiling: a "
+                    "longer one is refused there with a 422 saying too_long, never shortened"
                 ),
             ),
         ] = None,
@@ -1703,11 +1705,13 @@ def health_info_create_tool(sources: Mapping[str, Source], settings: Settings) -
         there with every id. A probe costs no write and no guessed field: send `fields` as
         `{"__probe__": true}` and the answer is that collection's `required` fields, its
         `fields` and the cross-field `rules` this build knows of it, with `outcome: probed`
-        and `created` null. An unknown field or a mismatched unit comes back as a 422 naming
-        the field, which is worth acting on. A value from a closed set — an event kind, an
-        injury status — is whatever `get_vocabulary` lists for that field, through its
-        `write_fields` pairing; read it rather than guess a value and pay a `422`. A
-        `measurements` row is `metric` + `value` in the metric's own unit, or a
+        and `created` null. Send the row you mean to write beside the probe and a supplied
+        `schedule` is checked against those rules rather than blessed: a type health-info does
+        not publish is refused here, naming the field. An unknown field or a mismatched unit
+        comes back as a 422 naming the field, which is worth acting on. A value from a closed
+        set — an event kind, an injury status — is whatever `get_vocabulary` lists for that
+        field, through its `write_fields` pairing; read it rather than guess a value and pay a
+        `422`. A `measurements` row is `metric` + `value` in the metric's own unit, or a
         blood-pressure panel: `metric: "blood_pressure"` with `components: {systolic,
         diastolic}`, optional `pulse`, and no `value`. A metric code health-info does not
         list, or one whose use carries neither `log` nor `panel` for the shape you send, is
@@ -1724,8 +1728,11 @@ def health_info_create_tool(sources: Mapping[str, Source], settings: Settings) -
         `idempotency_key` names one attempt, so a retry of it cannot leave a second row:
         health-info answers the row that attempt already wrote, and that answer is
         `outcome: created` with `replayed: true` and nothing written. Leave it out and a
-        retry is a new row, which is what an append-only surface does by default. It is per
-        attempt and never derived from the row: a correction names its target with
+        retry is a new row, which is what an append-only surface does by default. An
+        `outcome: unanswered` write — a `5xx`, or no status at all — is where that matters
+        most: a read-back says what landed but cannot make a re-send safe, so the only safe
+        retry of it carries the same key the first attempt sent, and without one it appends.
+        It is per attempt and never derived from the row: a correction names its target with
         `corrects_id` and must not be swallowed as a duplicate of the row it corrects.
 
         What belongs here: memory holds the agent's own conclusions, symptoms and check-ins
@@ -1794,8 +1801,10 @@ def health_info_create_tool(sources: Mapping[str, Source], settings: Settings) -
         if len(key) > IDEMPOTENCY_KEY_MAX:
             return {
                 "error": (
-                    f"idempotency_key is {len(key)} characters; health-info keeps the first "
-                    f"{IDEMPOTENCY_KEY_MAX}, so a longer key would answer another attempt's row"
+                    f"idempotency_key is {len(key)} characters; health-info accepts at most "
+                    f"{IDEMPOTENCY_KEY_MAX} and refuses a longer one with a 422 rather than "
+                    "shortening it, so this one is refused here instead of costing a round "
+                    "trip for the same answer"
                 ),
                 "status": 422,
                 "code": "local_validation",

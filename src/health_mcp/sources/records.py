@@ -170,20 +170,26 @@ CORRECTING_COLLECTIONS: frozenset[str] = frozenset(
     }
 )
 
-# The cross-field rules health-info enforces in code, for the fields its published document
-# leaves open. The authority is that service's `validate_schedule`; this table restates it
-# because the OpenAPI union does not carry it yet, and both the schema answer and the probe
-# read it from here. Drop the entry when that document publishes the union.
+# The cross-field rules of one nested field, as this build holds them for the two answers the
+# published document does not give on its own.
 #
-# The types and bounds are that registry's `SCHEDULE_TYPE`, `INTERVAL_DAYS`, `WEEKDAYS`,
+# health-info publishes the union itself: `components.schemas.ScheduleDaily` and its siblings
+# carry the type discriminator, the `every_days` 1..365 bound and the rest, wired onto its write
+# schema and pinned by its own contract tests. That document is the authority, and no write here
+# depends on this table being right. What this table supplies is the `rules` a probe reports
+# beside the published shape, and the check a schedule sent with a probe is judged by: a probe
+# that blessed a shape health-info refuses would be the false green it exists to remove.
+#
+# The types and bounds are that service's `SCHEDULE_TYPE`, `INTERVAL_DAYS`, `WEEKDAYS`,
 # `CYCLE_ON_DAYS`, `CYCLE_OFF_DAYS` and `PRN_PER_DAY`, in its own order, so the two can be read
 # side by side. Nothing here can check them: that registry is not importable from this side, so
 # a bound changed upstream is invisible to every test below, which pin only that each type is
 # answered and each named field is one the document publishes. Diff those six constants when
 # that service's write contract moves; a shared contract test has to live where both tables do.
 #
-# Every type is answered, an empty list included: a probe that names a type and no required
-# field is the false green this table exists to remove.
+# Every type is answered, an empty list included: a rule that named no required field would
+# bless a shape health-info refuses. A probe that carries a schedule is checked against this
+# table for the same reason, and refused by name where it does not fit.
 WRITE_RULES: dict[str, dict[str, Any]] = {
     "medications": {
         "schedule": {
@@ -216,9 +222,44 @@ MEASUREMENT_METRIC_NOTE = (
 )
 
 
-def _local_refusal(message: str) -> SiblingValidationError:
-    """A row this side will not send, as a `422` whose code says the refusal is ours."""
-    return SiblingValidationError(message, status=422, code="local_validation")
+def _local_refusal(message: str, fields: dict[str, str] | None = None) -> SiblingValidationError:
+    """A row this side will not send, as a `422` whose code says the refusal is ours.
+
+    `fields` says per field why, in health-info's own words, so a refusal raised here reads like
+    one that service sent: a caller's loop over `fields` does not branch on who answered.
+    """
+    return SiblingValidationError(message, status=422, code="local_validation", fields=fields)
+
+
+def _schedule_refusal(collection: str, fields: dict[str, Any]) -> SiblingValidationError | None:
+    """A supplied schedule these rules refuse, or None where there is nothing to check.
+
+    Only a `schedule` that is an object is checked: `{"type": "hourly"}` is a type health-info
+    does not publish, and a `cycle` with no `on_days` is a shape it answers with a `422` of its
+    own. Both are refused here instead, in that service's own per-field words — `member` and
+    `required` — so a probe that would have blessed either costs no round trip to find out.
+    """
+    rule = (WRITE_RULES.get(collection) or {}).get("schedule")
+    schedule = fields.get("schedule")
+    if not isinstance(rule, dict) or not isinstance(schedule, dict):
+        return None
+    kind = schedule.get("type")
+    types = [str(name) for name in rule.get("types") or []]
+    if kind not in types:
+        return _local_refusal(
+            f"the schedule type {kind!r} is not one health-info accepts; it accepts "
+            f"{', '.join(types)}",
+            fields={"schedule": "member"},
+        )
+    needed = (rule.get("required") or {}).get(str(kind)) or []
+    missing = [str(name) for name in needed if name not in schedule]
+    if missing:
+        return _local_refusal(
+            f"a {kind} schedule needs {', '.join(missing)}, which health-info publishes as "
+            "required of that type",
+            fields={f"schedule.{name}": "required" for name in missing},
+        )
+    return None
 
 
 # The collections a row can be read from, each with what its route accepts. Hand-written
@@ -359,6 +400,13 @@ class RecordsSource:
         was sent, whatever status it carries, because the row cannot be anywhere. No status
         at all, or a `5xx` on the POST, is the case where it may have committed with its
         answer lost.
+
+        `unanswered` is not a verdict on the row, so what follows it decides whether the
+        surface stays append-only. A read-back says what landed; it cannot make a re-send
+        safe. Without a key a retry is a new row, so the only safe retry of an unanswered
+        attempt is one carrying the same `idempotency_key` the first attempt sent — with no
+        key, health-info has nothing to recognise the attempt by, and this side mints none on
+        the caller's behalf, because a key nobody sent would protect an attempt nobody named.
 
         `created` is null on every refusal, so a caller reads `outcome` rather than inferring
         success from which keys are present, and `fields` is upstream's own per-field tell
@@ -696,13 +744,14 @@ class RecordsSource:
         `idempotency_key` names one attempt, and health-info answers the row that attempt
         already wrote instead of appending a second. That replay is still `created` — the row
         is there — with `replayed: true` beside it, so "did it land" never needs a second key.
+        A `200` without a key proves nothing about a replay and answers no `replayed` key.
 
         A `__probe__` in `fields` is answered here rather than forwarded: health-info knows no
         such field, so posting one only proved the field was not the one that failed.
         """
-        if fields.get("__probe__"):
+        if fields.get("__probe__") is True:
             try:
-                return await self._probe(collection)
+                return await self._probe(collection, fields)
             except Exception as exc:
                 return self._write_error(exc, sent=False)
         try:
@@ -728,9 +777,9 @@ class RecordsSource:
                 "warnings": payload.get("warnings"),
                 "contract_version": payload.get("contract_version"),
             }
-            if status == 200:
+            if status == 200 and idempotency_key:
                 # A key this owner already used: `created` above is the row that first attempt
-                # wrote, and this one stored nothing.
+                # wrote, and this one stored nothing. Keyless, a `200` says nothing of the sort.
                 answer["replayed"] = True
         # After an attempted write, not a locally refused row: it may have committed even
         # when the answer was an error, and a cache failure changes nothing.
@@ -740,20 +789,27 @@ class RecordsSource:
             pass
         return answer
 
-    async def _probe(self, collection: str) -> dict[str, Any]:
+    async def _probe(self, collection: str, fields: dict[str, Any] | None = None) -> dict[str, Any]:
         """What one collection accepts, without sending a row to find out.
 
         The field list is health-info's own write schema and the cross-field rules this build
-        knows of it, so a probe answers what the document cannot: `every_days` is required of
-        an interval schedule and `on_days` with `off_days` of a cycle, and nothing in the union
-        says so.
+        knows of it, so a probe answers what the published document alone leaves open: the
+        `rules` block names `every_days` as required of an interval schedule and `on_days` with
+        `off_days` of a cycle.
+
+        `fields` is the probe call's own body apart from `__probe__`, and only a supplied
+        `schedule` is read: it is checked against those rules and refused by name rather than
+        blessed, which is what a probe is for. Every other key is informational — answering it
+        would mean restating each collection's schema here — and a probe that carries none
+        answers the shape alone.
         """
+        refusal = _schedule_refusal(collection, fields or {})
+        if refusal is not None:
+            raise refusal
         document = await self._document("openapi.json")
-        if not isinstance(document.get("paths"), dict):
-            raise SiblingError(
-                "health-info answered a document with no paths, so its write surface cannot be read"
-            )
-        entry = _collections(document, set(self.settings.write_collections())).get(collection) or {}
+        entry = (
+            _write_surface(document, set(self.settings.write_collections())).get(collection) or {}
+        )
         creation = entry.get("creation") or {}
         answer: dict[str, Any] = {
             "outcome": "probed",
@@ -778,29 +834,24 @@ class RecordsSource:
         `CORRECTING_COLLECTIONS` is this build's cached answer, so a collection on it costs no
         read. For one it does not list, the document decides: a collection that gained the
         field upstream is written rather than refused by a list that went stale. A document
-        that cannot be read — an error, or a `200` whose body carries no `paths` — still
-        refuses, because a field that may not exist should not be sent, but it says only what
-        it checked — that this build cannot vouch for the field — rather than claiming a schema
-        it never saw.
+        that cannot be read — an error, or a `200` whose body carries no `paths`, carries
+        something else there, or carries an empty `paths` — still refuses, because a field that
+        may not exist should not be sent, but it says only what it checked — that this build
+        cannot vouch for the field — rather than claiming a schema it never saw.
         """
         listed = ", ".join(sorted(CORRECTING_COLLECTIONS))
         if collection in CORRECTING_COLLECTIONS:
             return
         try:
             document = await self._document("openapi.json")
+            collections = _write_surface(document, set(self.settings.write_collections()))
         except Exception as exc:
             raise _local_refusal(
                 f"corrects_id on {collection} was not sent: this build knows only {listed} to "
                 f"declare the field, and health-info's write schema could not be read to check "
-                f"({exc})"
+                f"it ({exc}), so this build cannot vouch for it"
             ) from exc
-        if not isinstance(document.get("paths"), dict):
-            raise _local_refusal(
-                f"corrects_id on {collection} was not sent: health-info answered a document "
-                f"with no paths, so its write schema could not be read to check the field, and "
-                f"this build cannot vouch for it"
-            )
-        entry = _collections(document, set(self.settings.write_collections())).get(collection)
+        entry = collections.get(collection)
         if bool(((entry or {}).get("creation") or {}).get("accepts_corrects_id")):
             return
         raise _local_refusal(
@@ -1358,12 +1409,7 @@ class RecordsSource:
         """
         try:
             document = await self._document("openapi.json")
-            if not isinstance(document.get("paths"), dict):
-                raise SiblingError(
-                    "health-info answered a document with no paths, so its write surface "
-                    "cannot be read"
-                )
-            collections = _collections(document, set(self.settings.write_collections()))
+            collections = _write_surface(document, set(self.settings.write_collections()))
         except Exception as exc:
             return {**self._error(exc), "available": False, "reason": "unavailable"}
         return {
@@ -1503,6 +1549,23 @@ def _creation(
         "fields": fields,
         "accepts_corrects_id": "corrects_id" in fields,
     }
+
+
+def _write_surface(document: dict[str, Any], allowed: set[str]) -> dict[str, Any]:
+    """The collections one document routes, or the error that says it names none.
+
+    A `200` carrying a proxy's answer, a `paths` that is not an object and an empty
+    `{"paths": {}}` are three documents no write surface can be read from. Each of them used to
+    fall through to an answer about whether a collection declares `corrects_id`, which is a
+    claim about a schema that was never read. One guard here is the guard at all three call
+    sites.
+    """
+    paths = document.get("paths")
+    if not isinstance(paths, dict) or not paths:
+        raise SiblingError(
+            "health-info answered a document with no paths, so its write surface cannot be read"
+        )
+    return _collections(document, allowed)
 
 
 def _collections(document: dict[str, Any], allowed: set[str]) -> dict[str, Any]:

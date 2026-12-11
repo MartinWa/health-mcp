@@ -29,8 +29,11 @@ RETRYABLE = frozenset({429, 500, 502, 503, 504})
 MAX_PAGE_SIZE = 1000
 MAX_TOOL_ROWS = 500
 
-# What health-info keeps of an `Idempotency-Key`: it slices at 64 rather than refusing, so two
-# longer keys sharing a prefix would answer each other's rows. This side refuses them instead.
+# What health-info accepts of an `Idempotency-Key`: one longer than this is refused upstream with
+# a `422` whose `fields` says `{"Idempotency-Key": "too_long"}`. It never slices, so no second
+# attempt can collide with a prefix of a longer key. This side refuses it first all the same, so
+# a caller reads this build's envelope — the same `422`, `local_validation`, `outcome: refused` —
+# without paying a round trip for an answer it already has.
 IDEMPOTENCY_KEY_MAX = 64
 
 
@@ -85,19 +88,24 @@ def _names(value: Any) -> list[str]:
 
 
 def _refusal_fields(detail: dict[str, Any]) -> dict[str, str]:
-    """Per field, why a row was refused, preferring what the service said over what we infer.
+    """Per field, why a row was refused, in health-info's own words wherever it sent them.
 
-    `error.fields` is that service's own per-field tell, so a wrong type and an out-of-range
-    value stay apart where it sent one. `details` alone names every field in one breath, and
-    `required` and `unknown` beside it are only the missing/unknown half of the split, so those
-    fill in what it did not answer. Only strings become keys, so a detail that is not a field
-    name cannot answer a field no caller can fix.
+    `error.fields` is that service's per-field tell, so a wrong type and an out-of-range value
+    stay apart where it sent one, and it wins over anything inferred here. `details` alone names
+    every refused field in one breath, so those read `invalid`; `unknown` and `required` beside it
+    are the other two words that service emits, and they fill in what it did not answer. The
+    vocabulary is its own, never this build's: `missing`, `invalid_value` and the rest of the
+    older spellings are gone, because a caller branching on a word upstream never sends is
+    branching on nothing. That map is built from a pydantic table, so an unmapped kind can still
+    arrive verbatim, `finite_number` for an infinity among them: a word unrecognised here is
+    still upstream's answer and is passed on rather than translated. Only strings become keys,
+    so a detail that is not a field name cannot answer a field no caller can fix.
     """
-    fields = {name: "invalid_value" for name in _names(detail.get("details"))}
+    fields = {name: "invalid" for name in _names(detail.get("details"))}
     for name in _names(detail.get("unknown")):
         fields[name] = "unknown"
     for name in _names(detail.get("required")):
-        fields[name] = "missing"
+        fields[name] = "required"
     sent = detail.get("fields")
     if isinstance(sent, dict):
         for name, tell in sent.items():
