@@ -778,9 +778,10 @@ class RecordsSource:
         `CORRECTING_COLLECTIONS` is this build's cached answer, so a collection on it costs no
         read. For one it does not list, the document decides: a collection that gained the
         field upstream is written rather than refused by a list that went stale. A document
-        that cannot be read still refuses, because a field that may not exist should not be
-        sent, but it says only what it checked — that this build cannot vouch for the field —
-        rather than claiming a schema it never saw.
+        that cannot be read — an error, or a `200` whose body carries no `paths` — still
+        refuses, because a field that may not exist should not be sent, but it says only what
+        it checked — that this build cannot vouch for the field — rather than claiming a schema
+        it never saw.
         """
         listed = ", ".join(sorted(CORRECTING_COLLECTIONS))
         if collection in CORRECTING_COLLECTIONS:
@@ -793,6 +794,12 @@ class RecordsSource:
                 f"declare the field, and health-info's write schema could not be read to check "
                 f"({exc})"
             ) from exc
+        if not isinstance(document.get("paths"), dict):
+            raise _local_refusal(
+                f"corrects_id on {collection} was not sent: health-info answered a document "
+                f"with no paths, so its write schema could not be read to check the field, and "
+                f"this build cannot vouch for it"
+            )
         entry = _collections(document, set(self.settings.write_collections())).get(collection)
         if bool(((entry or {}).get("creation") or {}).get("accepts_corrects_id")):
             return

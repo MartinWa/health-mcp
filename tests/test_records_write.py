@@ -687,6 +687,34 @@ def test_an_unreadable_write_schema_refuses_without_claiming_it_checked(tmp_path
     assert sent == []
 
 
+@pytest.mark.parametrize("answer", [{}, {"detail": "upstream timeout"}])
+def test_a_200_that_is_not_an_openapi_document_refuses_without_claiming_it_checked(
+    tmp_path, answer
+):
+    """A proxy answer is not an exception, so the paths guard is what says nothing was read."""
+    sent: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request.url.path)
+        return httpx.Response(201, json=ROW)
+
+    source = source_with(tmp_path, {"openapi.json": answer, "appointments": handler})
+
+    out = run(
+        source.create_record("appointments", {"at": "2026-01-05T09:00:00Z", "corrects_id": 3})
+    )
+
+    assert "takes no corrects_id" not in out["error"]
+    assert "which is memory" not in out["error"]
+    assert "could not be read to check" in out["error"]
+    assert "cannot vouch for it" in out["error"]
+    assert out["status"] == 422
+    assert out["code"] == "local_validation"
+    assert out["outcome"] == "refused"
+    assert out["created"] is None
+    assert sent == []
+
+
 def test_the_registered_description_sends_a_caller_to_the_schema_for_corrects_id(
     tmp_path, monkeypatch
 ):
@@ -1247,16 +1275,56 @@ def test_a_key_that_is_empty_or_too_long_is_refused_before_anything_is_sent(tmp_
 
 
 def test_the_tool_publishes_the_key_and_its_ceiling_to_a_client(tmp_path, monkeypatch):
-    """A parameter a client cannot see is one a caller cannot send."""
+    """A parameter a client cannot see is one a caller cannot send.
+
+    The ceiling is in the description rather than a `maxLength`: the adapter would enforce
+    one before the body ran, and the refusal that answers `outcome` could never be reached.
+    """
     settings = writing_settings(tmp_path, monkeypatch)
     source = source_with(tmp_path, {"health": {"status": "ok"}})
     tool = registered_tool(settings, source)
 
     key = tool.parameters["properties"]["idempotency_key"]
     string = next(item for item in key["anyOf"] if item["type"] == "string")
-    assert string["maxLength"] == IDEMPOTENCY_KEY_MAX
-    assert key["description"]
+    assert "maxLength" not in string
+    assert str(IDEMPOTENCY_KEY_MAX) in key["description"]
     assert "idempotency_key" not in tool.parameters.get("required", [])
+
+
+def test_a_long_key_is_refused_by_the_registered_tool_rather_than_by_the_adapter(
+    tmp_path, monkeypatch
+):
+    """A client branching on `outcome` must reach the refusal, not an adapter error."""
+    settings = writing_settings(tmp_path, monkeypatch)
+    sent: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request.url.path)
+        return httpx.Response(201, json=ROW)
+
+    source = source_with(tmp_path, {"memory": handler})
+
+    async def go():
+        from fastmcp import Client
+
+        async with Client(create_server(settings, sources={"records": source})) as client:
+            return await client.call_tool(
+                "health_info_create",
+                {
+                    "fields": {"claim": "synthetic"},
+                    "collection": "memory",
+                    "idempotency_key": "k" * (IDEMPOTENCY_KEY_MAX + 1),
+                },
+            )
+
+    out = run(go()).data
+
+    assert out["status"] == 422
+    assert out["code"] == "local_validation"
+    assert out["outcome"] == "refused"
+    assert out["created"] is None
+    assert "idempotency_key" in out["error"]
+    assert sent == []
 
 
 def test_a_correction_carries_its_key_like_any_other_write(tmp_path):

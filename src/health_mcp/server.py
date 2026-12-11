@@ -1687,10 +1687,11 @@ def health_info_create_tool(sources: Mapping[str, Source], settings: Settings) -
             str | None,
             Field(
                 default=None,
-                max_length=IDEMPOTENCY_KEY_MAX,
                 description=(
                     "Resend the same key to make a retry of the same attempt safe; it must be "
-                    "per attempt, and a new attempt needs a new key."
+                    "per attempt, and a new attempt needs a new key; at most "
+                    f"{IDEMPOTENCY_KEY_MAX} characters, since health-info keeps only the first "
+                    f"{IDEMPOTENCY_KEY_MAX}"
                 ),
             ),
         ] = None,
