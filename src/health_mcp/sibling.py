@@ -29,12 +29,27 @@ RETRYABLE = frozenset({429, 500, 502, 503, 504})
 MAX_PAGE_SIZE = 1000
 MAX_TOOL_ROWS = 500
 
+# What health-info accepts of an `Idempotency-Key`: one longer than this is refused upstream with
+# a `422` whose `fields` says `{"Idempotency-Key": "too_long"}`. It never slices, so no second
+# attempt can collide with a prefix of a longer key. This side refuses it first all the same, so
+# a caller reads this build's envelope — the same `422`, `local_validation`, `outcome: refused` —
+# without paying a round trip for an answer it already has.
+IDEMPOTENCY_KEY_MAX = 64
+
 
 class SiblingError(RuntimeError):
-    def __init__(self, message: str, *, status: int | None = None, code: str | None = None):
+    def __init__(
+        self,
+        message: str,
+        *,
+        status: int | None = None,
+        code: str | None = None,
+        fields: dict[str, str] | None = None,
+    ):
         super().__init__(message)
         self.status = status
         self.code = code
+        self.fields = dict(fields or {})
 
 
 class SiblingAuthError(SiblingError):
@@ -63,6 +78,40 @@ def _param(value: Any) -> str:
 
 def _clean(params: dict[str, Any] | None) -> dict[str, str]:
     return {key: _param(value) for key, value in (params or {}).items() if value is not None}
+
+
+def _names(value: Any) -> list[str]:
+    """The field names in one upstream list: its strings, and nothing invented."""
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, str) and item]
+
+
+def _refusal_fields(detail: dict[str, Any]) -> dict[str, str]:
+    """Per field, why a row was refused, in health-info's own words wherever it sent them.
+
+    `error.fields` is that service's per-field tell, so a wrong type and an out-of-range value
+    stay apart where it sent one, and it wins over anything inferred here. `details` alone names
+    every refused field in one breath, so those read `invalid`; `unknown` and `required` beside it
+    are the other two words that service emits, and they fill in what it did not answer. The
+    vocabulary is its own, never this build's: `missing`, `invalid_value` and the rest of the
+    older spellings are gone, because a caller branching on a word upstream never sends is
+    branching on nothing. That map is built from a pydantic table, so an unmapped kind can still
+    arrive verbatim, `finite_number` for an infinity among them: a word unrecognised here is
+    still upstream's answer and is passed on rather than translated. Only strings become keys,
+    so a detail that is not a field name cannot answer a field no caller can fix.
+    """
+    fields = {name: "invalid" for name in _names(detail.get("details"))}
+    for name in _names(detail.get("unknown")):
+        fields[name] = "unknown"
+    for name in _names(detail.get("required")):
+        fields[name] = "required"
+    sent = detail.get("fields")
+    if isinstance(sent, dict):
+        for name, tell in sent.items():
+            if isinstance(name, str) and isinstance(tell, str):
+                fields[name] = tell
+    return fields
 
 
 def parse_major_minor(version: str) -> tuple[int, int]:
@@ -185,10 +234,13 @@ class SiblingClient:
             return SiblingNotFound(message, status=status, code=code)
         if status in {400, 422}:
             details = detail.get("details")
-            names = [str(item) for item in details] if isinstance(details, list) else []
+            names = _names(details)
             described = f"{message}: {', '.join(names)}" if names else message
             return SiblingValidationError(
-                f"{described} ({code})" if code else described, status=status, code=code
+                f"{described} ({code})" if code else described,
+                status=status,
+                code=code,
+                fields=_refusal_fields(detail),
             )
         if status == 405:
             return SiblingError(
@@ -267,16 +319,22 @@ class SiblingClient:
         body: dict[str, Any],
         *,
         deadline: float | None = None,
-    ) -> tuple[dict[str, Any], str | None]:
-        """Create one row, returning its payload and the `Location` the API set.
+        idempotency_key: str | None = None,
+    ) -> tuple[dict[str, Any], str | None, int]:
+        """Create one row, returning its payload, the `Location` the API set, and the status.
 
-        Only `429` is retried. A read is free to repeat; a write whose first attempt
-        committed and whose answer was lost would become a second row, and only `doses`
-        is idempotent upstream. So a connection error or a `5xx` is reported, not retried.
+        Only `429` is retried, and the same key travels with every attempt, so a retry can
+        never append a row the first attempt already wrote. A caller that sends no key gets
+        one row per attempt and no protection: a connection error or a `5xx` is reported
+        rather than retried, because a write whose first attempt committed and whose answer
+        was lost would otherwise become a second row. With a key, a repeat answers the row
+        that attempt already wrote and writes nothing, which a `200` where a create would be
+        `201` is the caller's only visible sign of.
         """
         loop = asyncio.get_running_loop()
         stop = loop.time() + (self.deadline if deadline is None else deadline)
         attempt = 0
+        headers = {"Idempotency-Key": idempotency_key} if idempotency_key else None
         while True:
             remaining = stop - loop.time()
             if remaining <= 0:
@@ -287,6 +345,7 @@ class SiblingClient:
                 response = await self._client.post(
                     f"/api/v1/{path.lstrip('/')}",
                     json=body,
+                    headers=headers,
                     timeout=min(self.timeout, remaining),
                 )
                 response.raise_for_status()
@@ -311,7 +370,7 @@ class SiblingClient:
             if not isinstance(payload, dict):
                 raise SiblingError(f"Unexpected response envelope from {self.name}")
             self.check_envelope(payload)
-            return payload, response.headers.get("location")
+            return payload, response.headers.get("location"), response.status_code
 
     async def pages(
         self,

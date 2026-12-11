@@ -10,7 +10,9 @@ from helpers import make_settings, owner, records_envelope, records_source, writ
 
 from health_mcp.config import WRITE_COLLECTIONS, load_settings
 from health_mcp.server import create_server, health_info_create_tool
-from health_mcp.sibling import SiblingClient
+from health_mcp.sibling import IDEMPOTENCY_KEY_MAX, MAX_TOOL_ROWS, SiblingClient
+from health_mcp.sources.records import MEMORY_LIMIT, RecordsSource
+from health_mcp.store import CacheStore
 
 pytestmark = pytest.mark.django_db
 
@@ -85,10 +87,11 @@ def test_a_create_sends_the_row_as_json_and_answers_what_was_stored(tmp_path):
         finally:
             await client.aclose()
 
-    payload, location = run(go())
+    payload, location, status = run(go())
     assert seen == [{"claim": "synthetic"}]
     assert payload["item"] == {"id": 4}
     assert location == "x"
+    assert status == 201
 
 
 def test_a_500_from_a_write_is_not_retried_but_a_429_is(tmp_path):
@@ -386,6 +389,8 @@ def test_a_registry_read_error_answers_the_tool_instead_of_raising(tmp_path, mon
     out = run(source.create_record("measurements", {"metric": "weight", "value": 80.0}))
     assert out["error"] == "the cache file is unreadable"
     assert out["source"] == "records"
+    # The row never left this side, so it cannot be anywhere whatever the fault was.
+    assert out["outcome"] == "refused"
 
 
 def test_metric_points_are_cached_until_the_cache_is_dropped(tmp_path):
@@ -627,7 +632,31 @@ def test_a_corrects_id_on_a_collection_that_refuses_it_is_named_before_anything_
         sent.append(request.url.path)
         return httpx.Response(201, json=ROW)
 
-    source = source_with(tmp_path, {"appointments": handler})
+    document = {
+        "openapi": "3.1.0",
+        "paths": {
+            "/api/v1/appointments": {
+                "post": {
+                    "requestBody": {
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/AppointmentIn"}
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "components": {
+            "schemas": {
+                "AppointmentIn": {
+                    "type": "object",
+                    "properties": {"at": {"type": "string"}},
+                }
+            }
+        },
+    }
+    source = source_with(tmp_path, {"openapi.json": document, "appointments": handler})
 
     out = run(
         source.create_record("appointments", {"at": "2026-01-05T09:00:00Z", "corrects_id": 3})
@@ -638,13 +667,90 @@ def test_a_corrects_id_on_a_collection_that_refuses_it_is_named_before_anything_
     assert sent == []
 
 
-def test_the_registered_description_names_corrects_id_and_the_collections_that_refuse_it(
+def test_an_unreadable_write_schema_refuses_without_claiming_it_checked(tmp_path):
+    """Nothing was consulted, so the sentence must not say the schema declares no such field."""
+    sent: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request.url.path)
+        return httpx.Response(201, json=ROW)
+
+    source = source_with(tmp_path, {"appointments": handler})
+
+    out = run(
+        source.create_record("appointments", {"at": "2026-01-05T09:00:00Z", "corrects_id": 3})
+    )
+
+    assert "takes no corrects_id" not in out["error"]
+    assert "could not be read to check" in out["error"]
+    assert "memory" in out["error"]
+    assert out["outcome"] == "refused"
+    assert sent == []
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {},
+        {"detail": "upstream timeout"},
+        {"paths": []},
+        {"paths": {}},
+        {"paths": None},
+    ],
+)
+def test_a_200_that_is_not_an_openapi_document_refuses_without_claiming_it_checked(
+    tmp_path, answer
+):
+    """A proxy answer, a `paths` that is not an object and an empty one read no surface at all."""
+    sent: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request.url.path)
+        return httpx.Response(201, json=ROW)
+
+    source = source_with(tmp_path, {"openapi.json": answer, "appointments": handler})
+
+    out = run(
+        source.create_record("appointments", {"at": "2026-01-05T09:00:00Z", "corrects_id": 3})
+    )
+
+    assert "takes no corrects_id" not in out["error"]
+    assert "which is memory" not in out["error"]
+    assert "could not be read to check" in out["error"]
+    assert "cannot vouch for it" in out["error"]
+    assert out["status"] == 422
+    assert out["code"] == "local_validation"
+    assert out["outcome"] == "refused"
+    assert out["created"] is None
+    assert sent == []
+
+
+@pytest.mark.parametrize("answer", [{}, {"paths": []}, {"paths": {}}])
+def test_a_document_with_no_readable_paths_is_not_probed_as_if_it_were_one(tmp_path, answer):
+    """A probe and a schema read answer the same three shapes the same way: nothing was read."""
+    source = source_with(tmp_path, {"openapi.json": answer})
+
+    probe = run(source.create_record("medications", {"__probe__": True}))
+    schema = run(source.health_info_schema())
+
+    assert probe["outcome"] == "refused"
+    assert probe["created"] is None
+    assert probe["status"] == 422
+    assert probe["code"] == "local_validation"
+    assert "write surface cannot be read" in probe["error"]
+    assert schema["available"] is False
+    assert schema["reason"] == "unavailable"
+    assert "write surface cannot be read" in schema["error"]
+
+
+def test_the_registered_description_sends_a_caller_to_the_schema_for_corrects_id(
     tmp_path, monkeypatch
 ):
     """The description is what an agent reads: assert what a client is handed, not the source.
 
-    The tool surface hid the only route to fixing a wrong row without a duplicate, so the
-    wording is part of the contract here rather than an implementation detail.
+    It names no collection as refusing the field: that list is health-info's document, and a
+    copy here goes stale the day one of them gains it, contradicting the write this side then
+    allows.
     """
     settings = writing_settings(tmp_path, monkeypatch)
     source = source_with(tmp_path, {"memory": {"item": {"id": 1}}})
@@ -652,8 +758,9 @@ def test_the_registered_description_names_corrects_id_and_the_collections_that_r
 
     assert tool.description is not None
     assert "corrects_id" in tool.description
-    for refused in ("events", "symptoms", "check-ins", "notes", "appointments"):
-        assert refused in tool.description
+    assert "accepts_corrects_id" in tool.description
+    assert "health_info_schema" in tool.description
+    assert "declare no such field" not in tool.description
 
 
 def test_the_three_transcribed_collections_are_writable_once_ticked(tmp_path, monkeypatch):
@@ -676,3 +783,774 @@ def test_an_unknown_collection_lists_every_collection_health_info_takes(tmp_path
     assert "visits" in out["error"]
     assert out["allowed"] == list(WRITE_COLLECTIONS)
     assert out["enabled"] == ["memory", "measurements"]
+
+
+def test_a_successful_write_says_created_rather_than_leaving_it_to_the_keys(tmp_path):
+    """`outcome` is the one key a loop can branch on, success included."""
+    source = source_with(tmp_path, {"memory": {"item": {"id": 4}}})
+
+    out = run(source.create_record("memory", {"claim": "synthetic"}))
+
+    assert out["outcome"] == "created"
+    assert out["created"] == {"id": 4}
+
+
+def test_every_refusal_answers_outcome_and_a_null_created(tmp_path, monkeypatch):
+    """Five refusals swallowed in one loop is why the shape has to be the same one."""
+    settings = writing_settings(tmp_path, monkeypatch)
+    source = source_with(
+        tmp_path,
+        {
+            "memory": lambda request: httpx.Response(
+                422,
+                json={
+                    "contract_version": "1.0",
+                    "error": {
+                        "code": "validation_error",
+                        "message": "Some fields are invalid.",
+                        "details": ["claim"],
+                    },
+                },
+            )
+        },
+    )
+    tool = health_info_create_tool({"records": source}, settings)
+
+    answers = [
+        run(health_info_create_tool({}, settings)({"statement": "synthetic"}, "memory")),
+        run(tool({"substance": "synthetic"}, "visits")),
+        run(tool({"statement": "synthetic"}, "notes")),
+        run(tool({"statement": "synthetic", "pinned": True}, "memory")),
+        run(tool({"cliam": "typo"}, "memory")),
+        run(source.create_record("appointments", {"at": "2026-01-05T09:00:00Z", "corrects_id": 3})),
+    ]
+
+    assert [answer["outcome"] for answer in answers] == ["refused"] * len(answers)
+    assert all(answer["created"] is None for answer in answers)
+    assert all("error" in answer for answer in answers)
+
+
+def test_a_local_refusal_is_a_422_whose_code_says_it_never_left_this_side(tmp_path):
+    source = source_with(tmp_path, {"appointments": {"item": {"id": 1}}})
+
+    out = run(
+        source.create_record("appointments", {"at": "2026-01-05T09:00:00Z", "corrects_id": 3})
+    )
+
+    assert out["status"] == 422
+    assert out["code"] == "local_validation"
+    assert out["outcome"] == "refused"
+
+
+def test_a_refusal_says_per_field_whether_it_is_required_unknown_or_invalid(tmp_path):
+    """One sentence for humans, one map for code: the split health-info already sends."""
+    error = {
+        "code": "validation_error",
+        "message": "Some fields are invalid.",
+        "details": ["claim", "__probe__"],
+        "required": ["statement"],
+        "unknown": ["__probe__"],
+    }
+    source = source_with(
+        tmp_path,
+        {
+            "memory": lambda request: httpx.Response(
+                422, json={"contract_version": "1.0", "error": error}
+            )
+        },
+    )
+
+    out = run(source.create_record("memory", {"cliam": "typo"}))
+
+    assert out["fields"] == {
+        "claim": "invalid",
+        "__probe__": "unknown",
+        "statement": "required",
+    }
+    assert "Some fields are invalid" in out["error"]
+
+
+def test_the_services_own_tell_wins_so_a_wrong_type_is_not_an_out_of_range(tmp_path):
+    """`error.fields` is upstream's answer; re-deriving it would flatten the two together."""
+    error = {
+        "code": "validation_error",
+        "message": "Some fields are invalid.",
+        "details": ["unit", "value"],
+        "fields": {"unit": "range", "value": "type"},
+    }
+    source = source_with(
+        tmp_path,
+        {
+            "measurements": lambda request: httpx.Response(
+                422, json={"contract_version": "1.0", "error": error}
+            )
+        },
+    )
+
+    out = run(source.create_record("measurements", {"metric": "weight", "value": "eighty"}))
+
+    assert out["fields"] == {"unit": "range", "value": "type"}
+
+
+def test_a_word_health_info_sent_reaches_the_caller_unchanged(tmp_path):
+    """The map is that service's vocabulary: a caller branches on its words, not on ours."""
+    error = {
+        "code": "validation_error",
+        "message": "Some fields are invalid.",
+        "details": ["Idempotency-Key", "schedule"],
+        "fields": {
+            "Idempotency-Key": "too_long",
+            "schedule": "member",
+            "schedule.interval.every_days": "required",
+        },
+    }
+    source = source_with(
+        tmp_path,
+        {
+            "medications": lambda request: httpx.Response(
+                422, json={"contract_version": "1.0", "error": error}
+            )
+        },
+    )
+
+    out = run(source.create_record("medications", {"substance": "synthetic"}))
+
+    assert out["fields"] == {
+        "Idempotency-Key": "too_long",
+        "schedule": "member",
+        "schedule.interval.every_days": "required",
+    }
+
+
+def test_no_word_this_build_used_to_invent_survives_where_upstream_sent_its_own(tmp_path):
+    """`missing` and `invalid_value` were ours: upstream sends neither, so neither may answer."""
+    error = {
+        "code": "validation_error",
+        "message": "Some fields are invalid.",
+        "details": ["substance"],
+        "fields": {"Idempotency-Key": "too_long", "schedule": "member"},
+    }
+    source = source_with(
+        tmp_path,
+        {
+            "medications": lambda request: httpx.Response(
+                422, json={"contract_version": "1.0", "error": error}
+            )
+        },
+    )
+
+    out = run(source.create_record("medications", {"substance": "synthetic"}))
+
+    assert out["fields"] == {
+        "substance": "invalid",
+        "Idempotency-Key": "too_long",
+        "schedule": "member",
+    }
+    assert "invalid_value" not in str(out)
+    assert "missing" not in str(out)
+
+
+APPOINTMENTS_IN = {
+    "openapi": "3.1.0",
+    "paths": {
+        "/api/v1/appointments": {
+            "post": {
+                "requestBody": {
+                    "content": {
+                        "application/json": {
+                            "schema": {"$ref": "#/components/schemas/AppointmentIn"}
+                        }
+                    }
+                }
+            }
+        }
+    },
+    "components": {
+        "schemas": {
+            "AppointmentIn": {
+                "type": "object",
+                "properties": {
+                    "at": {"type": "string"},
+                    "corrects_id": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+                },
+            }
+        }
+    },
+}
+
+
+def test_a_corrects_id_the_document_declares_is_written_even_if_the_set_lags(tmp_path):
+    """The literal set is this build's cache; the write schema is the authority."""
+    sent: list[bytes] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request.content)
+        return httpx.Response(201, json=ROW, headers={"location": "x"})
+
+    source = source_with(tmp_path, {"openapi.json": APPOINTMENTS_IN, "appointments": handler})
+
+    out = run(
+        source.create_record("appointments", {"at": "2026-01-05T09:00:00Z", "corrects_id": 3})
+    )
+
+    assert out["outcome"] == "created"
+    assert len(sent) == 1
+
+
+def test_a_probe_answers_whether_that_collection_takes_corrects_id(tmp_path, monkeypatch):
+    """The answer a caller is sent to, rather than a list of five that goes stale."""
+    monkeypatch.chdir(tmp_path)
+    write_settings({"writes": {"collections": ["appointments"]}})
+    settings = load_settings(owner())
+    source = source_with(tmp_path, {"openapi.json": APPOINTMENTS_IN})
+
+    out = run(
+        health_info_create_tool({"records": source}, settings)({"__probe__": True}, "appointments")
+    )
+
+    assert out["accepts_corrects_id"] is True
+
+
+MEDICATIONS_IN = {
+    "openapi": "3.1.0",
+    "paths": {
+        "/api/v1/medications": {
+            "get": {"operationId": "list_medications"},
+            "post": {
+                "requestBody": {
+                    "content": {
+                        "application/json": {
+                            "schema": {"$ref": "#/components/schemas/MedicationIn"}
+                        }
+                    }
+                }
+            },
+        },
+        "/api/v1/measurements": {
+            "get": {"operationId": "list_measurements"},
+            "post": {
+                "requestBody": {
+                    "content": {
+                        "application/json": {
+                            "schema": {"$ref": "#/components/schemas/MeasurementIn"}
+                        }
+                    }
+                }
+            },
+        },
+    },
+    "components": {
+        "schemas": {
+            "MedicationIn": {
+                "type": "object",
+                "required": ["substance"],
+                "properties": {
+                    "substance": {"type": "string"},
+                    "strength": {"anyOf": [{"type": "number"}, {"type": "null"}]},
+                    "schedule": {
+                        "anyOf": [
+                            {"$ref": "#/components/schemas/ScheduleIn"},
+                            {"type": "null"},
+                        ]
+                    },
+                },
+            },
+            "ScheduleIn": {
+                "type": "object",
+                "required": ["type"],
+                "properties": {
+                    "type": {"type": "string"},
+                    "every_days": {
+                        "anyOf": [
+                            {"type": "integer", "maximum": 365, "minimum": 1},
+                            {"type": "null"},
+                        ]
+                    },
+                    "days_of_week": {
+                        "anyOf": [
+                            {"type": "array", "items": {"type": "integer"}},
+                            {"type": "null"},
+                        ]
+                    },
+                    "times": {
+                        "anyOf": [
+                            {"type": "array", "items": {"type": "string"}},
+                            {"type": "null"},
+                        ]
+                    },
+                    "on_days": {
+                        "anyOf": [
+                            {"type": "integer", "maximum": 365, "minimum": 1},
+                            {"type": "null"},
+                        ]
+                    },
+                    "off_days": {
+                        "anyOf": [
+                            {"type": "integer", "maximum": 365, "minimum": 0},
+                            {"type": "null"},
+                        ]
+                    },
+                    "max_per_day": {
+                        "anyOf": [
+                            {"type": "integer", "maximum": 24, "minimum": 1},
+                            {"type": "null"},
+                        ]
+                    },
+                    "with_food": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                },
+            },
+            "MeasurementIn": {
+                "type": "object",
+                "required": ["metric", "value"],
+                "properties": {
+                    "metric": {"type": "string"},
+                    "value": {"type": "number"},
+                    "components": {
+                        "type": "object",
+                        "additionalProperties": {"type": "number"},
+                    },
+                },
+            },
+        }
+    },
+}
+
+
+def test_a_probe_answers_the_shape_without_sending_a_row(tmp_path, monkeypatch):
+    """`__probe__` used to be forwarded, so it could only prove one field wrong."""
+    sent: list[str] = []
+    monkeypatch.chdir(tmp_path)
+    write_settings({"writes": {"collections": ["medications", "measurements"]}})
+    settings = load_settings(owner())
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request.method)
+        return httpx.Response(201, json=ROW, headers={"location": "x"})
+
+    source = records_source(
+        tmp_path,
+        {"openapi.json": MEDICATIONS_IN, "medications": handler, "metrics": REGISTRY},
+        settings=make_settings(tmp_path),
+    )
+    tool = health_info_create_tool({"records": source}, settings)
+
+    out = run(tool({"__probe__": True}, "medications"))
+
+    assert out["outcome"] == "probed"
+    assert out["created"] is None
+    assert out["required"] == ["substance"]
+    assert out["accepts_corrects_id"] is False
+    assert out["fields"]["schedule"]["required"] == ["type"]
+    assert out["fields"]["schedule"]["fields"]["every_days"]["maximum"] == 365
+    rules = out["fields"]["schedule"]["rules"]
+    assert rules["required"] == {
+        "interval": ["every_days"],
+        "weekly": ["days_of_week"],
+        "cycle": ["on_days", "off_days"],
+        "prn": ["max_per_day"],
+        "daily": [],
+    }
+    assert rules["bounds"]["on_days"] == "1..365"
+    assert rules["bounds"]["off_days"] == "0..365"
+    assert rules["bounds"]["max_per_day"] == "1..24"
+    assert rules["bounds"]["times"].startswith("HH:MM")
+    # The probe's own block is the same table, so one source answers both.
+    assert out["rules"]["schedule"] == rules
+    assert sent == []
+
+
+def test_a_probe_of_a_schedule_type_names_the_fields_that_type_needs(tmp_path, monkeypatch):
+    """A probe that blessed a type and named no required field was the false green itself."""
+    monkeypatch.chdir(tmp_path)
+    write_settings({"writes": {"collections": ["medications"]}})
+    settings = load_settings(owner())
+    source = source_with(tmp_path, {"openapi.json": MEDICATIONS_IN})
+
+    out = run(
+        health_info_create_tool({"records": source}, settings)(
+            {"__probe__": True, "schedule": {"type": "cycle", "on_days": 28, "off_days": 7}},
+            "medications",
+        )
+    )
+
+    assert out["outcome"] == "probed"
+    schedule = out["fields"]["schedule"]["rules"]
+    assert schedule["types"] == ["daily", "interval", "weekly", "cycle", "prn"]
+    assert schedule["required"]["cycle"] == ["on_days", "off_days"]
+    assert schedule["bounds"]["on_days"] == "1..365"
+    assert schedule["bounds"]["off_days"] == "0..365"
+
+
+def test_a_probe_of_a_daily_schedule_still_answers_the_shape(tmp_path, monkeypatch):
+    """`daily` asks for nothing, so a probe carrying one is answered rather than refused."""
+    monkeypatch.chdir(tmp_path)
+    write_settings({"writes": {"collections": ["medications"]}})
+    settings = load_settings(owner())
+    source = source_with(tmp_path, {"openapi.json": MEDICATIONS_IN})
+
+    out = run(
+        health_info_create_tool({"records": source}, settings)(
+            {"__probe__": True, "schedule": {"type": "daily"}}, "medications"
+        )
+    )
+
+    assert out["outcome"] == "probed"
+    assert out["created"] is None
+    assert out["rules"]["schedule"]["required"]["daily"] == []
+
+
+def test_a_probe_refuses_a_schedule_type_health_info_does_not_publish(tmp_path, monkeypatch):
+    """A probe answered `probed` for any schedule at all: the false green, one layer up."""
+    monkeypatch.chdir(tmp_path)
+    write_settings({"writes": {"collections": ["medications"]}})
+    settings = load_settings(owner())
+    posted: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        posted.append(request.method)
+        return httpx.Response(201, json=ROW, headers={"location": "x"})
+
+    source = source_with(tmp_path, {"openapi.json": MEDICATIONS_IN, "medications": handler})
+
+    out = run(
+        health_info_create_tool({"records": source}, settings)(
+            {"__probe__": True, "schedule": {"type": "hourly"}}, "medications"
+        )
+    )
+
+    assert out["outcome"] == "refused"
+    assert out["status"] == 422
+    assert out["code"] == "local_validation"
+    assert out["created"] is None
+    assert out["fields"] == {"schedule": "member"}
+    assert "hourly" in out["error"]
+    assert posted == []
+
+
+def test_a_probe_refuses_a_cycle_that_names_no_on_days(tmp_path, monkeypatch):
+    """The rules say a cycle needs `on_days`: a probe must not answer as if it did not."""
+    monkeypatch.chdir(tmp_path)
+    write_settings({"writes": {"collections": ["medications"]}})
+    settings = load_settings(owner())
+    source = source_with(tmp_path, {"openapi.json": MEDICATIONS_IN})
+
+    out = run(
+        health_info_create_tool({"records": source}, settings)(
+            {"__probe__": True, "schedule": {"type": "cycle"}}, "medications"
+        )
+    )
+
+    assert out["outcome"] == "refused"
+    assert out["status"] == 422
+    assert out["fields"] == {
+        "schedule.on_days": "required",
+        "schedule.off_days": "required",
+    }
+    assert "on_days" in out["error"]
+
+
+def test_a_probe_flag_that_is_false_is_forwarded_rather_than_answered(tmp_path):
+    """`__probe__: false` is a field like any other: truthiness once answered it as a probe."""
+    posted: list[bytes] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        posted.append(request.content)
+        return httpx.Response(201, json=ROW, headers={"location": "x"})
+
+    source = source_with(tmp_path, {"memory": handler})
+
+    out = run(source.create_record("memory", {"__probe__": False, "claim": "synthetic"}))
+
+    assert out["outcome"] == "created"
+    assert len(posted) == 1
+
+
+def test_a_probe_of_measurements_names_the_metric_code_it_needs(tmp_path, monkeypatch):
+    settings = writing_settings(tmp_path, monkeypatch)
+    source = source_with(tmp_path, {"openapi.json": MEDICATIONS_IN})
+
+    out = run(
+        health_info_create_tool({"records": source}, settings)({"__probe__": True}, "measurements")
+    )
+
+    assert out["outcome"] == "probed"
+    assert "metric code" in out["metric"]
+    assert out["fields"]["components"]["additionalProperties"] == {"type": "number"}
+
+
+def test_a_registry_outage_refuses_the_row_rather_than_answering_unanswered(tmp_path):
+    """Nothing was POSTed, so the row cannot be there however the registry read failed."""
+    source = source_with(
+        tmp_path,
+        {
+            "metrics": lambda request: httpx.Response(
+                503, json={"error": {"code": "unavailable", "message": "registry down"}}
+            ),
+            "measurements": lambda request: httpx.Response(500),
+        },
+    )
+
+    out = run(source.create_record("measurements", {"metric": "weight", "value": 80.0}))
+
+    assert out["outcome"] == "refused"
+    assert out["created"] is None
+    assert "metric registry could not be read" in out["error"]
+
+
+def test_a_written_medication_can_be_read_back_with_the_fields_it_carries(tmp_path):
+    """The write path's other half: a row you cannot read is a row you cannot verify."""
+    row = {
+        "id": 12,
+        "substance": "synthetic",
+        "strength": 5.0,
+        "unit": "mg",
+        "route": "oral",
+        "schedule": {"type": "weekly", "days_of_week": [1, 4]},
+        "started": "2026-01-01",
+        "stopped": None,
+        "verification_status": "unverified",
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(201, json=ROW, headers={"location": "x"})
+        return httpx.Response(200, json=records_envelope(items=[row], count=1))
+
+    source = records_source(
+        tmp_path,
+        {"medications": handler, "metrics": REGISTRY},
+        settings=make_settings(tmp_path),
+    )
+
+    written = run(source.create_record("medications", {"substance": "synthetic"}))
+    read = run(source.health_info_rows("medications"))
+
+    assert written["outcome"] == "created"
+    assert read["ids"] == [12]
+    for field in ("strength", "unit", "route", "schedule", "started", "stopped"):
+        assert read["rows"][0][field] == row[field]
+    assert read["rows"][0]["verification_status"] == "unverified"
+
+
+def test_the_write_tool_publishes_the_collection_set_in_its_own_schema(tmp_path, monkeypatch):
+    """A closed set in a description is a set a caller still guesses at."""
+    settings = writing_settings(tmp_path, monkeypatch)
+    source = source_with(tmp_path, {"health": {"status": "ok"}})
+
+    tool = registered_tool(settings, source)
+
+    assert tool.parameters["properties"]["collection"]["enum"] == list(WRITE_COLLECTIONS)
+    assert "enum" not in tool.parameters["properties"]["fields"]
+
+
+def test_the_row_and_memory_reads_publish_the_ceiling_they_apply(tmp_path):
+    """A clamp the schema does not state is a limit a caller discovers by being cut."""
+    source = records_source(
+        tmp_path,
+        {},
+        settings=make_settings(
+            tmp_path, records_api_url="https://records.test", records_api_token="t"
+        ),
+    )
+
+    async def go():
+        mcp = create_server(source.settings, sources={"records": source})
+        return {tool.name: tool for tool in await mcp.list_tools()}
+
+    def bounds(property_schema):
+        return next(item for item in property_schema["anyOf"] if item["type"] == "integer")
+
+    tools = run(go())
+    rows = bounds(tools["health_info_rows"].parameters["properties"]["limit"])
+    memory = bounds(tools["get_memory"].parameters["properties"]["limit"])
+
+    assert (rows["minimum"], rows["maximum"]) == (1, MAX_TOOL_ROWS)
+    assert (memory["minimum"], memory["maximum"]) == (1, MEMORY_LIMIT)
+
+
+def test_a_key_reaches_the_request_and_an_absent_key_sends_no_header(tmp_path):
+    """One attempt, one key: the header is the only thing that makes a retry safe."""
+    seen: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers.get("idempotency-key"))
+        return httpx.Response(201, json=ROW, headers={"location": "x"})
+
+    source = source_with(tmp_path, {"memory": handler})
+
+    run(source.create_record("memory", {"claim": "synthetic"}, "attempt-1"))
+    run(source.create_record("memory", {"claim": "synthetic"}))
+
+    assert seen == ["attempt-1", None]
+
+
+def test_a_429_retry_reuses_the_key_rather_than_minting_one(tmp_path):
+    """A new key per attempt would protect nothing: the retry is the attempt it repeats."""
+    keys: list[str | None] = []
+
+    def throttled(request: httpx.Request) -> httpx.Response:
+        keys.append(request.headers.get("idempotency-key"))
+        if len(keys) == 1:
+            return httpx.Response(429, json={"error": {"message": "slow down"}})
+        return httpx.Response(201, json=ROW, headers={"location": "x"})
+
+    source = source_with(tmp_path, {"memory": throttled})
+
+    out = run(source.create_record("memory", {"claim": "synthetic"}, "attempt-1"))
+
+    assert keys == ["attempt-1", "attempt-1"]
+    assert out["outcome"] == "created"
+    assert "replayed" not in out
+
+
+def test_a_replay_of_the_same_key_is_created_and_says_it_replayed(tmp_path):
+    """health-info answers 200 with the row the attempt already wrote, and stores nothing."""
+    posts: list[bytes] = []
+    row = {"id": 9, "subject": "synthetic", "statement": "synthetic"}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        posts.append(request.content)
+        return httpx.Response(
+            200, json={"contract_version": "1.0", "item": row}, headers={"location": "/x/9"}
+        )
+
+    source = source_with(tmp_path, {"memory": handler})
+
+    out = run(source.create_record("memory", {"claim": "synthetic"}, "attempt-1"))
+
+    assert out["outcome"] == "created"
+    assert out["replayed"] is True
+    assert out["created"] == row
+    assert len(posts) == 1
+
+
+def test_a_200_without_a_key_carries_no_replayed(tmp_path):
+    """Only a key can make a `200` a replay: keyless, it says nothing about a second attempt."""
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=ROW, headers={"location": "/x/9"})
+
+    source = source_with(tmp_path, {"memory": handler})
+
+    out = run(source.create_record("memory", {"claim": "synthetic"}))
+
+    assert out["outcome"] == "created"
+    assert "replayed" not in out
+
+
+def test_a_5xx_on_the_post_may_have_stored_the_row_and_says_so(tmp_path):
+    """The row may be there with its answer lost, so the answer is `unanswered`, not refused."""
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, json={"error": {"code": "unavailable", "message": "boom"}})
+
+    source = source_with(tmp_path, {"memory": handler})
+
+    out = run(source.create_record("memory", {"claim": "synthetic"}, "attempt-1"))
+
+    assert out["outcome"] == "unanswered"
+    assert out["created"] is None
+    assert out["status"] == 503
+
+
+def test_a_deadline_that_passes_before_the_row_can_be_answered_is_unanswered(tmp_path):
+    """The client's own clock, not the transport's: no status, so the row may be there."""
+    client = post_client(tmp_path, lambda request: httpx.Response(201, json=ROW), deadline=0.0)
+    source = RecordsSource(make_settings(tmp_path), CacheStore(tmp_path / "cache"), client=client)
+
+    out = run(source.create_record("memory", {"claim": "synthetic"}, "attempt-1"))
+
+    assert out["outcome"] == "unanswered"
+    assert out["created"] is None
+    assert "status" not in out
+
+
+def test_a_key_that_is_empty_or_too_long_is_refused_before_anything_is_sent(tmp_path, monkeypatch):
+    """A key a caller thinks is protecting them must never be silently dropped or truncated."""
+    settings = writing_settings(tmp_path, monkeypatch)
+    sent: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request.url.path)
+        return httpx.Response(201, json=ROW, headers={"location": "x"})
+
+    source = source_with(tmp_path, {"memory": handler})
+    tool = health_info_create_tool({"records": source}, settings)
+
+    for key in ("   ", "k" * (IDEMPOTENCY_KEY_MAX + 1)):
+        out = run(tool({"claim": "synthetic"}, "memory", idempotency_key=key))
+        assert out["status"] == 422
+        assert out["code"] == "local_validation"
+        assert out["outcome"] == "refused"
+        assert out["created"] is None
+        assert "idempotency_key" in out["error"]
+    assert sent == []
+
+
+def test_the_tool_publishes_the_key_and_its_ceiling_to_a_client(tmp_path, monkeypatch):
+    """A parameter a client cannot see is one a caller cannot send.
+
+    The ceiling is in the description rather than a `maxLength`: the adapter would enforce
+    one before the body ran, and the refusal that answers `outcome` could never be reached.
+    """
+    settings = writing_settings(tmp_path, monkeypatch)
+    source = source_with(tmp_path, {"health": {"status": "ok"}})
+    tool = registered_tool(settings, source)
+
+    key = tool.parameters["properties"]["idempotency_key"]
+    string = next(item for item in key["anyOf"] if item["type"] == "string")
+    assert "maxLength" not in string
+    assert str(IDEMPOTENCY_KEY_MAX) in key["description"]
+    assert "idempotency_key" not in tool.parameters.get("required", [])
+
+
+def test_a_long_key_is_refused_by_the_registered_tool_rather_than_by_the_adapter(
+    tmp_path, monkeypatch
+):
+    """A client branching on `outcome` must reach the refusal, not an adapter error."""
+    settings = writing_settings(tmp_path, monkeypatch)
+    sent: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request.url.path)
+        return httpx.Response(201, json=ROW)
+
+    source = source_with(tmp_path, {"memory": handler})
+
+    async def go():
+        from fastmcp import Client
+
+        async with Client(create_server(settings, sources={"records": source})) as client:
+            return await client.call_tool(
+                "health_info_create",
+                {
+                    "fields": {"claim": "synthetic"},
+                    "collection": "memory",
+                    "idempotency_key": "k" * (IDEMPOTENCY_KEY_MAX + 1),
+                },
+            )
+
+    out = run(go()).data
+
+    assert out["status"] == 422
+    assert out["code"] == "local_validation"
+    assert out["outcome"] == "refused"
+    assert out["created"] is None
+    assert "idempotency_key" in out["error"]
+    assert sent == []
+
+
+def test_a_correction_carries_its_key_like_any_other_write(tmp_path):
+    """The key names the attempt, not the row: a correction must never read as a duplicate."""
+    seen: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers.get("idempotency-key"))
+        return httpx.Response(201, json=ROW, headers={"location": "x"})
+
+    source = source_with(tmp_path, {"memory": handler})
+
+    out = run(source.create_record("memory", {"statement": "corrected", "corrects_id": 2}, "fix-1"))
+
+    assert out["outcome"] == "created"
+    assert seen == ["fix-1"]

@@ -36,6 +36,7 @@ from health_mcp.server import (
     merged_body_composition,
     merged_measurement_trend,
     merged_panel_metric,
+    merged_series,
     merged_weight,
     merged_weight_trend,
     tool_annotations,
@@ -318,6 +319,76 @@ def test_status_composite_reports_sources_cache_and_today(tmp_path):
     assert out["cache"]["files"] == 0
     assert out["context"] is None
     assert len(out["today"]) == 10
+
+
+def test_status_publishes_the_write_surface_and_the_names_it_serves(tmp_path):
+    """The two questions a session spent probes on: what may I write, and does my catalogue
+    hold every tool this server lists."""
+    settings = both_settings(tmp_path)
+    cache = CacheStore(tmp_path / "cache")
+
+    out = run(
+        compose_status({"strong": FakeSource("strong")}, cache, settings, 2, None, ["b", "a"])
+    )
+
+    assert out["writes_enabled"] is False
+    assert out["write_collections"] == []
+    assert out["tool_names"] == ["a", "b"]
+
+
+def test_status_names_every_tool_the_server_registers(tmp_path):
+    """A client can diff its own catalogue against this instead of trusting a count."""
+    mcp = create_server(make_settings(tmp_path))
+    names = registered(mcp)
+
+    async def go():
+        from fastmcp import Client
+
+        async with Client(mcp) as client:
+            return await client.call_tool("get_status", {})
+
+    out = run(go()).data
+    assert out["tool_names"] == sorted(names)
+    assert out["tool_count"] == len(names)
+
+
+def test_status_names_health_infos_own_account_zone_where_it_disagrees(tmp_path):
+    """Two answers in one call carry two day boundaries, so the note names both zones."""
+    settings = make_settings(tmp_path)
+    source = records_source(
+        tmp_path,
+        {
+            "health": {"status": "ok", "registry_version": 1},
+            "summary": {"summary": {"person": {"timezone": "Pacific/Auckland"}}},
+        },
+    )
+
+    out = run(compose_status({"records": source}, CacheStore(tmp_path / "cache"), settings, 1))
+
+    assert out["timezone"] == "Europe/Berlin"
+    assert out["account_timezone"] == "Pacific/Auckland"
+    note = out["timezone_note"]
+    assert "Pacific/Auckland" in note
+    assert "Europe/Berlin" in note
+    # The grid and adherence are that account's; `unlogged_today` counts by our own day.
+    assert "dose grid" in note
+    assert "unlogged_today" in note
+
+
+def test_status_states_no_second_zone_when_health_info_keeps_the_same_day(tmp_path):
+    settings = make_settings(tmp_path)
+    source = records_source(
+        tmp_path,
+        {
+            "health": {"status": "ok", "registry_version": 1},
+            "summary": {"summary": {"person": {"timezone": "Europe/Berlin"}}},
+        },
+    )
+
+    out = run(compose_status({"records": source}, CacheStore(tmp_path / "cache"), settings, 1))
+
+    assert out["account_timezone"] == "Europe/Berlin"
+    assert "Pacific/Auckland" not in out.get("timezone_note", "")
 
 
 def test_status_short_circuits_the_context_read_when_health_info_reports_not_ok(tmp_path):
@@ -813,6 +884,27 @@ def test_health_info_weight_reaches_the_merged_series(tmp_path):
     assert "failed_sources" not in resolved
 
 
+def test_a_metric_no_order_names_is_answered_by_every_declarer(tmp_path):
+    """`pulse` is in no `ORDER`, so both sources that declare it answer, ranked by name."""
+    settings = make_settings(tmp_path)
+    sources = {
+        "records": FakeSource("records", series={"pulse": [("2026-01-06", 61.0)]}),
+        "omron": FakeSource("omron", series={"pulse": [("2026-01-05", 58.0)]}),
+    }
+
+    resolved, _truncated = run(
+        merged_series(sources, "pulse", "2026-01-05", "2026-01-06", settings)
+    )
+
+    assert resolved["order"] == ["omron", "records"]
+    assert resolved["points"] == [
+        ["2026-01-05", 58.0, "omron"],
+        ["2026-01-06", 61.0, "records"],
+    ]
+    assert resolved["sources_used"] == ["omron", "records"]
+    assert "unavailable_sources" not in resolved
+
+
 def test_body_fat_reports_the_same_local_days_as_weight_west_of_utc(tmp_path):
     """A bare day handed to the panel shaper reads as UTC midnight and slips a day back."""
     settings = make_settings(tmp_path, tz="America/New_York")
@@ -1168,6 +1260,34 @@ def test_the_generic_trend_reads_one_value_per_local_day_and_names_the_order(tmp
     assert out["rows_by_source"] == {"records": 2}
 
 
+def test_a_logged_pulse_resolves_as_a_per_day_series_of_its_own(tmp_path):
+    """health-info logs pulse, so it resolves like any series and not as a panel component."""
+    settings = make_settings(tmp_path)
+    source = _waist_source(
+        tmp_path,
+        [
+            {"metric": "pulse", "value": 58.0, "at": "2026-01-05T08:00:00Z"},
+            {"metric": "pulse", "value": 61.0, "at": "2026-01-06T08:00:00Z"},
+        ],
+    )
+
+    out = run(
+        merged_measurement_trend(
+            {"records": source},
+            settings,
+            "pulse",
+            "2026-01-01",
+            "2026-01-10",
+            include_series=True,
+        )
+    )
+
+    block = out["metrics"]["pulse"]
+    assert block["series"]["values"] == [58.0, 61.0]
+    assert block["unit"] == "/min"
+    assert out["order"] == ["records"]
+
+
 def test_an_unknown_trend_metric_answers_with_what_this_install_serves(tmp_path):
     settings = make_settings(tmp_path)
     source = _waist_source(tmp_path, [])
@@ -1177,7 +1297,7 @@ def test_an_unknown_trend_metric_answers_with_what_this_install_serves(tmp_path)
     )
 
     assert "bmi" in out["error"]
-    assert out["allowed"] == ["body_fat_pct", "body_weight", "waist_cm"]
+    assert out["allowed"] == ["body_fat_pct", "body_weight", "pulse", "waist_cm"]
 
 
 def test_the_generic_trend_refuses_a_panel_metric_instead_of_answering_empty(tmp_path):

@@ -13,7 +13,7 @@ from helpers import make_settings, paged, records_envelope, records_source
 from health_mcp.config import WRITE_COLLECTIONS
 from health_mcp.sibling import MAX_PAGE_SIZE, SiblingValidationError
 from health_mcp.sources import records as records_module
-from health_mcp.sources.records import WRITE_FIELDS
+from health_mcp.sources.records import ROWS, WRITE_FIELDS, WRITE_RULES
 from health_mcp.utils import today_local
 
 
@@ -1487,3 +1487,205 @@ def test_a_write_does_not_drop_the_cached_schema_or_the_registry_documents(tmp_p
     run(source.health_info_schema())
 
     assert asked["count"] == 1
+
+
+def test_a_nested_write_object_keeps_its_own_fields_and_required_list(tmp_path):
+    """`schedule` answering `{"type": "object"}` is a shape no caller can fill in."""
+    document = {
+        "openapi": "3.1.0",
+        "paths": {
+            "/api/v1/medications": {
+                "post": {
+                    "requestBody": {
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/MedicationIn"}
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "components": {
+            "schemas": {
+                "MedicationIn": {
+                    "type": "object",
+                    "required": ["substance"],
+                    "properties": {
+                        "substance": {"type": "string"},
+                        "schedule": {
+                            "anyOf": [
+                                {"$ref": "#/components/schemas/ScheduleIn"},
+                                {"type": "null"},
+                            ]
+                        },
+                    },
+                },
+                "ScheduleIn": {
+                    "type": "object",
+                    "required": ["type"],
+                    "properties": {
+                        "type": {"type": "string", "enum": ["interval", "weekly", "prn"]},
+                        "every_days": {
+                            "anyOf": [
+                                {"type": "integer", "maximum": 365, "minimum": 1},
+                                {"type": "null"},
+                            ]
+                        },
+                        "days_of_week": {
+                            "anyOf": [
+                                {"type": "array", "items": {"type": "integer"}},
+                                {"type": "null"},
+                            ]
+                        },
+                        "times": {
+                            "anyOf": [
+                                {"type": "array", "items": {"type": "string"}},
+                                {"type": "null"},
+                            ]
+                        },
+                        "with_food": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                    },
+                },
+            }
+        },
+    }
+    source = local_zone_source(
+        tmp_path, {"openapi.json": lambda request: httpx.Response(200, json=document)}
+    )
+
+    out = run(source.health_info_schema())
+
+    schedule = out["collections"]["medications"]["creation"]["fields"]["schedule"]
+    assert schedule["type"] == "object | null"
+    assert schedule["required"] == ["type"]
+    assert schedule["fields"]["type"]["enum"] == ["interval", "weekly", "prn"]
+    assert schedule["fields"]["every_days"]["maximum"] == 365
+    assert schedule["fields"]["every_days"]["minimum"] == 1
+
+
+def test_the_schedule_rules_ride_along_with_the_published_shape(tmp_path):
+    """The one field whose rules live in health-info's code rather than its document.
+
+    Pins the answer's shape, not the numbers: a bound changed in that service's registry is
+    invisible from here, so only a contract test beside both tables can catch it.
+    """
+    document = {
+        "openapi": "3.1.0",
+        "paths": {
+            "/api/v1/medications": {
+                "post": {
+                    "requestBody": {
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/MedicationIn"}
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "components": {
+            "schemas": {
+                "MedicationIn": {
+                    "type": "object",
+                    "properties": {
+                        "schedule": {"$ref": "#/components/schemas/ScheduleIn"},
+                    },
+                },
+                "ScheduleIn": {
+                    "type": "object",
+                    "properties": {
+                        "type": {"type": "string"},
+                        "every_days": {"type": "integer"},
+                        "days_of_week": {"type": "array", "items": {"type": "integer"}},
+                        "on_days": {"type": "integer"},
+                        "off_days": {"type": "integer"},
+                        "max_per_day": {"type": "integer"},
+                        "times": {"type": "array", "items": {"type": "string"}},
+                        "with_food": {"type": "string"},
+                    },
+                },
+            }
+        },
+    }
+    source = local_zone_source(
+        tmp_path, {"openapi.json": lambda request: httpx.Response(200, json=document)}
+    )
+
+    out = run(source.health_info_schema())
+
+    schedule = out["collections"]["medications"]["creation"]["fields"]["schedule"]
+    assert schedule["rules"] == WRITE_RULES["medications"]["schedule"]
+    # Every type is answered, so none can be blessed with no required field named.
+    assert set(schedule["rules"]["required"]) == set(schedule["rules"]["types"])
+    # Every rule names a field the published shape carries, so no rule can go stale silently.
+    for required in schedule["rules"]["required"].values():
+        assert set(required) <= set(schedule["fields"])
+    assert set(schedule["rules"]["bounds"]) <= set(schedule["fields"])
+    assert set(schedule["rules"]["optional_on_every_type"]) <= set(schedule["fields"])
+
+
+def test_vocabulary_publishes_the_metric_codes_a_measurement_must_pick_from(tmp_path):
+    """The one closed set a write must satisfy that the vocabulary route did not carry."""
+    registry = [
+        {"code": "body_weight", "unit": "kg", "use": ["log"], "min": 20, "max": 400},
+        {"code": "blood_pressure", "unit": None, "use": ["panel"]},
+    ]
+    source = records_source(tmp_path, {"vocabulary": {"enums": {}}, "metrics": registry})
+
+    out = run(source.get_vocabulary())
+
+    assert out["metrics"]["available"] is True
+    assert out["metrics"]["codes"] == registry
+
+
+def test_vocabulary_says_which_route_a_missing_metric_registry_is_on(tmp_path):
+    source = records_source(tmp_path, {"vocabulary": {"enums": {}}})
+
+    out = run(source.get_vocabulary())
+
+    assert out["metrics"] == {"available": False, "route": "/api/v1/metrics"}
+
+
+def test_every_writable_collection_can_be_read_back():
+    """A collection writable with no read path is a row no session can verify."""
+    assert set(WRITE_COLLECTIONS) <= set(ROWS)
+    assert set(ROWS) - set(WRITE_COLLECTIONS) == {"labs", "practitioners"}
+
+
+def test_every_writable_collection_appears_with_the_body_its_post_takes(tmp_path):
+    """Keyed by the last path segment: a renamed or nested route must not drop a collection."""
+    paths: dict[str, object] = {}
+    schemas: dict[str, object] = {}
+    for name in WRITE_COLLECTIONS:
+        model = f"{name.title()}In"
+        paths[f"/api/v1/{name}"] = {
+            "post": {
+                "requestBody": {
+                    "content": {
+                        "application/json": {"schema": {"$ref": f"#/components/schemas/{model}"}}
+                    }
+                }
+            }
+        }
+        paths[f"/api/v1/{name}/{{entry_id}}"] = {"get": {"operationId": f"get_{name}"}}
+        schemas[model] = {
+            "type": "object",
+            "required": ["note"],
+            "properties": {"note": {"type": "string"}},
+        }
+    paths["/api/v1/labs"] = {"get": {"operationId": "list_labs"}}
+    document = {"openapi": "3.1.0", "paths": paths, "components": {"schemas": schemas}}
+    source = local_zone_source(
+        tmp_path, {"openapi.json": lambda request: httpx.Response(200, json=document)}
+    )
+
+    out = run(source.health_info_schema())
+
+    for name in WRITE_COLLECTIONS:
+        entry = out["collections"][name]
+        assert entry["writable"] is True, name
+        assert entry["creation"]["required"] == ["note"], name
+        assert "note" in entry["creation"]["fields"], name
+    assert "creation" not in out["collections"]["labs"]

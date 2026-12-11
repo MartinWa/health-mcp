@@ -74,7 +74,7 @@ Composites, always registered and answering `missing` for whatever is not config
 | `get_readiness` | health-coach | Per day: recovery, sleep, prior-day lifting volume, subjective 1-5 answers |
 | `get_workload` | health-coach | Weekly lifting volume against its 4-week baseline (ACWR) |
 | `get_medicine_impact` | health-coach | Dose days vs other days for sleep efficiency, recovery and resting HR |
-| `get_status` | both | Today, timezone, version, tool count, per-source status, `skipped`, disabled categories and blocks, cache info, context gaps |
+| `get_status` | both | Today, the account's zone, version, `tool_names` and their count, per-source status, `skipped`, disabled categories and blocks, `writes_enabled` and `write_collections`, cache info, context gaps |
 | `get_data_quality` | both | Per source: cache entries, newest entry age against the TTL, and why a skipped source is skipped |
 | `refresh_cache` | both | Clear one source's cache namespace (`"all"` clears all of the caller's account); the one destructive tool |
 
@@ -220,8 +220,12 @@ text of the stamp: `/expected-doses` writes the installation offset and `/doses`
 `Z`, so the same dose is `2026-11-02T08:00:00+01:00` on one side and
 `2026-11-02T07:00:00Z` on the other.
 
-`unlogged_today` is the count of `unlogged` slots on the installation's current day,
-for a client that only reads scalars. A health-info that does not serve the route
+`unlogged_today` is the count of `unlogged` slots on the installation's current day, for
+a client that only reads scalars. The day boundaries in one answer are not one boundary:
+the grid and the `adherence` block are health-info's, bucketed in that account's own
+zone, while this count is this server's local day — `get_status` names both zones in
+`timezone_note` when they differ, so a slot owed across a zone's midnight is read with
+that in view rather than as a contradiction. A health-info that does not serve the route
 answers `slots: []` with `slots_unavailable` naming the error, and every other key of
 the answer is unchanged. `truncated.expected_doses` means the grid read hit the page
 ceiling, so `unlogged` is a lower bound.
@@ -270,16 +274,37 @@ upstream page are deliberately never read.
 
 `health_info_create(fields, collection)` is the one write tool and the only path that
 changes stored data. It is registered only when `writes.collections` is non-empty and
-health-info is configured, and it is exposed to health-coach only. It POSTs one row
+health-info is configured. It belongs to the `health-coach` set. That label is
+metadata, like every other one, and not a filter: a client given this tool can call it,
+so who *should* have it is the client's selection, not the server's. It POSTs one row
 into one health-info collection; it never updates and never deletes.
 
 - `collection` is required, with no default: a write that omits it lands nowhere
-  rather than in the one collection reserved for the agent's own conclusions. It must
-  be on the allow list from [usage](usage.md#writes) (`goals`, `programs`, `events`,
-  `conditions`, `injuries`, `allergies`, `medications`, `vaccinations`, `doses`,
-  `measurements`, `symptoms`, `checkins`, `notes`, `appointments`, `memory`); a
-  refusal names the settings page. An unknown name is refused with the whole list
-  health-info accepts, and `enabled` beside it is what this install ticks.
+  rather than in the one collection reserved for the agent's own conclusions. The
+  tool's schema lists the whole set this build knows as an `enum`, and
+  `get_status.write_collections` is the subset this install ticks — the settings page's
+  own list, [usage](usage.md#writes). A collection it does not tick is refused naming
+  the settings page, and an unknown name is refused with the whole list health-info
+  accepts, with `enabled` beside it. The `enum` documents the set rather than replacing
+  that answer: the refusal names the field and the list, which a schema error cannot.
+- `fields` of `{"__probe__": true}` asks the shape instead of writing one: the answer
+  is that collection's `required` fields, its `fields`, whether it takes `corrects_id`
+  and the cross-field `rules` this build knows of it, with `outcome: probed` and
+  `created` null. A probe is never
+  forwarded to health-info, which knows no such field, and never posts a row. The
+  schedule union, its required fields and its bounds are in health-info's published
+  document — `components.schemas.ScheduleDaily` and its siblings — so the probe's
+  `fields` is that shape as served: an `interval` needs `every_days` 1..365, a `weekly`
+  at least one weekday, a `cycle` `on_days` with `off_days`, a `prn` `max_per_day`
+  1..24, and `daily` asks for nothing. The `rules` block beside it is this build's own
+  reading of the same union, and its numbers are the one thing no test here can check:
+  that registry is not importable from this side, so diff it against that service's
+  write contract when the two move apart.
+- A probe may carry the row it means to send as well: a supplied `schedule` is checked
+  against those rules and refused here by name — `{"schedule": "member"}` for a type
+  health-info does not publish, `{"schedule.on_days": "required"}` for a shape missing
+  one of its required fields — rather than blessed. Every other key beside the probe is
+  informational only.
 - `pinned` in a `memory` row is refused: pinning is the owner's own gesture.
 - `health_info_rows` is what is already stored and `health_info_schema` is the body a
   collection accepts, so a write can be built from the tool surface alone.
@@ -288,26 +313,51 @@ into one health-info collection; it never updates and never deletes.
   that uses it, so a measurement's `side` is `SIDE` and an injury's is `BODY_SIDE`.
   Read it first; a guessed value costs a `422`.
 - A `measurements` row is validated locally against health-info's metric registry
-  before anything is sent: an unknown code, or a shape (`log` vs `panel`) the
-  registry does not allow for that code, is refused here, naming the field. An
-  upstream `422` names the field too.
-- A successful write answers `collection`, `location`, `created` and upstream
-  `warnings`, and invalidates the affected cache.
+  before anything is sent: the codes are `get_vocabulary`'s `metrics`, and an unknown
+  code, or a shape (`log` vs `panel`) the registry does not allow for that code, is
+  refused here, naming the field. An upstream `422` names the field too.
+- A successful write answers `outcome: created` with `collection`, `location`,
+  `created` and upstream `warnings`, and invalidates the affected cache.
+- `idempotency_key` names one attempt, up to 64 characters, and is what makes a retry
+  safe: resend it and health-info answers the row that attempt already wrote instead of
+  appending a second. That answer is still `outcome: created` — the row is there — with
+  `replayed: true` beside it, and nothing was written. A `200` with no key carries no
+  `replayed`, because a keyless `200` says nothing about a replay. The key is per
+  attempt, so a new attempt needs a new one, and it is never derived from the row: a
+  correction is a second row naming the first, and a body-derived key would swallow it
+  as a duplicate. A key that is blank, or longer than 64 characters, is refused here —
+  the first would silently protect nothing, and health-info refuses the second with a
+  `422` whose `fields` says `{"Idempotency-Key": "too_long"}`. It never shortens a key,
+  so no two attempts can share a prefix; this side refuses first only so the caller gets
+  this build's envelope instead of paying a round trip for the same answer.
 - A row carrying `corrects_id` names an existing row for health-info to supersede.
   This is the only way data already stored is ever replaced, and it is still a POST —
   the correcting row is appended, the supersession is upstream's
-  ([API in brief](../README.md#api)). health-info accepts the field on `goals`,
-  `programs`, `conditions`, `injuries`, `allergies`, `medications`, `vaccinations`,
-  `doses`, `measurements` and `memory`, and refuses it on `events`, `symptoms`,
-  `checkins`, `notes` and `appointments`; a row carrying it on one of those five is
-  refused here, naming the field, instead of paying a `422`.
+  ([API in brief](../README.md#api)). Which collections take the field is that
+  service's write schema, not a list kept here: `health_info_schema` answers
+  `accepts_corrects_id` per collection, and a probe of one collection answers the same,
+  so read it rather than assume. A row carrying it where the schema declares none is
+  refused here by name instead of paying a `422`, and where that schema cannot be read
+  the refusal says it could not be checked rather than claiming the field is undeclared.
 - A failed write answers `error`, `source`, `status` and `code` when upstream sent
-  them, and `outcome`: `refused` means nothing was stored, which is every `4xx` — a
-  `429` past its retries included, since a throttled request is rejected before it
-  reaches the view and re-sending cannot duplicate it. `unanswered` is the case that
-  needs a read-back: no status at all, or a `5xx`, where the row may have committed
-  with its answer lost. There is no `cache_age_hours` in that answer: a write reads
-  no cache.
+  them, `created: null`, and `outcome`: `refused` means nothing was stored, which is
+  every `4xx` — a `429` past its retries included, since a throttled request is
+  rejected before it reaches the view and re-sending cannot duplicate it — and `422`
+  with `code: local_validation` is one this side refused, so nothing left it at all.
+  `unanswered` is the case that may have committed with its answer lost: the POST
+  answered with no status at all, or a `5xx`. A read-back then says what landed, but it
+  cannot make a re-send safe — with no key a retry is a new row — so the safe retry is
+  one carrying the same `idempotency_key` the first attempt sent. This side mints no key
+  of its own: one the caller never sent would protect an attempt nobody named. `fields`
+  maps each refused field to why, in health-info's own words: its `fields` map wherever
+  it sent one, so a wrong type and an out-of-range value stay apart, and otherwise
+  `invalid` for a field its `details` names, `unknown` for one of its `unknown` list and
+  `required` for one of its `required` list. Those are the eleven words it emits —
+  `required`, `unknown`, `type`, `member`, `range`, `format`, `precision`, `timezone`,
+  `too_long`, `too_short`, `invalid` — and this build adds none of its own. That map is
+  built from a pydantic table, so an unmapped kind can still arrive verbatim, as
+  `finite_number` does for an infinity. There is no `cache_age_hours` in that answer: a
+  write reads no cache.
 - The environment and a domain's standing state are not writable from here at all.
   `PATCH /environment` (gym access, equipment) and `PUT /state/{domain}` ("no
   injuries") are the owner's own pages in health-info, and this server keeps its one
