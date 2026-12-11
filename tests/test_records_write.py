@@ -735,6 +735,8 @@ def test_a_document_with_no_readable_paths_is_not_probed_as_if_it_were_one(tmp_p
 
     assert probe["outcome"] == "refused"
     assert probe["created"] is None
+    assert probe["status"] == 422
+    assert probe["code"] == "local_validation"
     assert "write surface cannot be read" in probe["error"]
     assert schema["available"] is False
     assert schema["reason"] == "unavailable"

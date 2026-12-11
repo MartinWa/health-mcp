@@ -807,9 +807,13 @@ class RecordsSource:
         if refusal is not None:
             raise refusal
         document = await self._document("openapi.json")
-        entry = (
-            _write_surface(document, set(self.settings.write_collections())).get(collection) or {}
-        )
+        try:
+            collections = _write_surface(document, set(self.settings.write_collections()))
+        except SiblingError as exc:
+            # A document no shape can be read from is this build declining to answer, not the
+            # source being unwell, so it answers the one envelope every refusal uses.
+            raise _local_refusal(f"{collection} could not be probed: {exc}") from exc
+        entry = collections.get(collection) or {}
         creation = entry.get("creation") or {}
         answer: dict[str, Any] = {
             "outcome": "probed",
