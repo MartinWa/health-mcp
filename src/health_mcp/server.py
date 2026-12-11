@@ -126,6 +126,8 @@ MEASUREMENT_TREND_DESCRIPTION = (
     "One metric's per-day series over the merged series, for a metric with no tool of its "
     "own (`waist_cm`): the first source in the priority order wins a day, and `order`, "
     "`rows_by_source`, `failed_sources` and `unavailable_sources` say what each source did. "
+    "When no order names a metric, every source declaring it answers and the order the answer "
+    "publishes was chosen by name. "
     "An unknown metric answers with the codes this install serves. Weight and body fat keep "
     "their own merged tools, which read the same rule."
 )

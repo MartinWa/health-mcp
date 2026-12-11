@@ -36,6 +36,7 @@ from health_mcp.server import (
     merged_body_composition,
     merged_measurement_trend,
     merged_panel_metric,
+    merged_series,
     merged_weight,
     merged_weight_trend,
     tool_annotations,
@@ -881,6 +882,27 @@ def test_health_info_weight_reaches_the_merged_series(tmp_path):
     assert points == [("2026-01-05", 80.0), ("2026-01-06", 79.5)]
     assert resolved["sources_used"] == ["records"]
     assert "failed_sources" not in resolved
+
+
+def test_a_metric_no_order_names_is_answered_by_every_declarer(tmp_path):
+    """`pulse` is in no `ORDER`, so both sources that declare it answer, ranked by name."""
+    settings = make_settings(tmp_path)
+    sources = {
+        "records": FakeSource("records", series={"pulse": [("2026-01-06", 61.0)]}),
+        "omron": FakeSource("omron", series={"pulse": [("2026-01-05", 58.0)]}),
+    }
+
+    resolved, _truncated = run(
+        merged_series(sources, "pulse", "2026-01-05", "2026-01-06", settings)
+    )
+
+    assert resolved["order"] == ["omron", "records"]
+    assert resolved["points"] == [
+        ["2026-01-05", 58.0, "omron"],
+        ["2026-01-06", 61.0, "records"],
+    ]
+    assert resolved["sources_used"] == ["omron", "records"]
+    assert "unavailable_sources" not in resolved
 
 
 def test_body_fat_reports_the_same_local_days_as_weight_west_of_utc(tmp_path):
