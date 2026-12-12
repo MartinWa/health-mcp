@@ -2,8 +2,9 @@
 
 Health MCP is an aggregation layer over personal health data. It holds no database
 of health data: it reads its configured sources with `GET`, shapes the results and
-caches raw responses on local disk, and can create a single row in `health-info` when
-an account's settings document enables writes. Its SQLite database holds accounts,
+caches raw responses on local disk, and — when an account's settings document enables
+writes — can create a single row in `health-info`, or queue one proposal for the owner to
+retract a row himself. Its SQLite database holds accounts,
 sessions, bearer-token digests, every account's encrypted source tokens and every
 account's settings document, so one copy of it is several people's credentials — and the
 key that opens those tokens is not in it.
@@ -74,13 +75,18 @@ or a secret value is present (`bash scripts/pii_audit.sh`).
 
 ## What the server does and does not protect
 
-- Sources read with `GET` only, except the one `post` in `sources/records.py`, and
-  `tests/test_sources_readonly.py` fails the build if that changes. The one write path
-  is `health_info_create`, create-only, and nothing issues `PUT`, `PATCH` or `DELETE`.
+- Sources read with `GET` only, except the two `post` call sites in
+  `sources/records.py`, and `tests/test_sources_readonly.py` fails the build if that
+  changes. The write paths are `health_info_create` and `health_info_propose`: the first
+  creates one row, the second queues one retraction proposal, and neither issues `PUT`,
+  `PATCH` or `DELETE`. A proposal deletes nothing by itself — the owner's own click in
+  `health-info` performs the retraction — so a leaked token cannot remove a row through
+  this server, only ask.
   That includes health-info's two singleton writes — `PATCH /environment` and
   `PUT /state/{domain}` — which are the owner's own pages in that service and are not
-  exposed here. The `health-info` token does carry write scope upstream, which is why
-  it is the credential to protect.
+  exposed here. The `health-info` token does carry write scope upstream — `DELETE` on each
+  of the fifteen collections it can write, included — which is why it is the credential to
+  protect.
 - HTTP mode fails closed: with neither `MCP_BEARER_TOKENS` nor `MCP_BEARER_TOKEN` set it
   refuses to start, and so does it without `HEALTH_MCP_SECRET_KEY` or a valid
   `HEALTH_MCP_ENCRYPTION_KEYS`. Bearer tokens are stored as SHA-256 digests, compared in

@@ -9,9 +9,14 @@ import pytest
 from helpers import make_settings, owner, records_envelope, records_source, write_settings
 
 from health_mcp.config import WRITE_COLLECTIONS, load_settings
-from health_mcp.server import create_server, health_info_create_tool
-from health_mcp.sibling import IDEMPOTENCY_KEY_MAX, MAX_TOOL_ROWS, SiblingClient
-from health_mcp.sources.records import MEMORY_LIMIT, RecordsSource
+from health_mcp.server import create_server, health_info_create_tool, health_info_propose_tool
+from health_mcp.sibling import (
+    IDEMPOTENCY_KEY_MAX,
+    MAX_TOOL_ROWS,
+    PROPOSAL_REASON_MAX,
+    SiblingClient,
+)
+from health_mcp.sources.records import MEMORY_LIMIT, ROWS, RecordsSource
 from health_mcp.store import CacheStore
 
 pytestmark = pytest.mark.django_db
@@ -46,12 +51,12 @@ def writing_settings(tmp_path, monkeypatch, **extra):
     return load_settings(owner())
 
 
-def registered_tool(settings, source):
-    """The one write tool as a client sees it: its parameters and its description."""
+def registered_tool(settings, source, name="health_info_create"):
+    """One write tool as a client sees it: its parameters and its description."""
 
     async def go():
         mcp = create_server(settings, sources={"records": source})
-        return next(tool for tool in await mcp.list_tools() if tool.name == "health_info_create")
+        return next(tool for tool in await mcp.list_tools() if tool.name == name)
 
     return run(go())
 
@@ -431,6 +436,7 @@ def test_the_tool_is_absent_when_writes_are_off(tmp_path, monkeypatch):
     mcp = create_server(settings)
     names = {tool.name for tool in run(mcp.list_tools())}
     assert "health_info_create" not in names
+    assert "health_info_propose" not in names
 
 
 def test_the_tool_is_registered_and_refuses_an_unknown_collection_by_name(tmp_path, monkeypatch):
@@ -1554,3 +1560,289 @@ def test_a_correction_carries_its_key_like_any_other_write(tmp_path):
 
     assert out["outcome"] == "created"
     assert seen == ["fix-1"]
+
+
+PROPOSAL = {
+    "contract_version": "1.0",
+    "item": {"id": 12, "collection": "memory", "row_id": 4, "status": "pending"},
+    "warnings": [],
+}
+
+
+def proposal_tool(tmp_path, monkeypatch, routes):
+    """The proposal closure itself: the adapter is what `registered_tool` inspects."""
+    settings = writing_settings(tmp_path, monkeypatch)
+    return settings, health_info_propose_tool({"records": source_with(tmp_path, routes)}, settings)
+
+
+def test_a_proposal_is_one_ask_naming_one_row_and_answers_what_was_queued(tmp_path, monkeypatch):
+    """The body is the target and the reason, and nothing else leaves this side."""
+    import json
+
+    seen: list[tuple[str, dict[str, object], str | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        key = request.headers.get("idempotency-key")
+        seen.append((request.url.path, json.loads(request.content), key))
+        return httpx.Response(201, json=PROPOSAL, headers={"location": "/api/v1/proposals/12"})
+
+    settings, tool = proposal_tool(tmp_path, monkeypatch, {"proposals": handler})
+
+    # Writable and not ticked: a proposal asks about a row that already exists, so the
+    # settings allow list does not govern it. Asking about "memory" here would pass either
+    # way and leave that asymmetry to prose.
+    assert "notes" in WRITE_COLLECTIONS
+    assert "notes" not in settings.write_collections()
+
+    out = run(tool("notes", 4, "a duplicate of row 3"))
+
+    assert seen == [
+        (
+            "/api/v1/proposals",
+            {"collection": "notes", "row_id": 4, "reason": "a duplicate of row 3"},
+            None,
+        )
+    ]
+    assert out["outcome"] == "created"
+    assert out["collection"] == "proposals"
+    assert out["location"] == "/api/v1/proposals/12"
+    assert out["created"] == PROPOSAL["item"]
+    assert out["contract_version"] == "1.0"
+    # No key: a repeat ask is answered by row, so the retry is safe without one.
+    assert "replayed" not in out
+
+
+def test_a_flat_answer_puts_the_proposal_under_created(tmp_path, monkeypatch):
+    """health-info renders the row with the envelope beside it, and no `item` wrapper."""
+    flat = {
+        "id": 12,
+        "collection": "memory",
+        "row_id": 4,
+        "reason": "a duplicate",
+        "status": "pending",
+        "decided_at": None,
+        "warnings": [],
+        "contract_version": "1.0",
+        "generated_at": "2026-01-05T00:00:00Z",
+    }
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(201, json=flat, headers={"location": "/api/v1/proposals/12"})
+
+    settings, tool = proposal_tool(tmp_path, monkeypatch, {"proposals": handler})
+
+    out = run(tool("memory", 4, "a duplicate"))
+
+    assert out["created"] == flat
+    assert out["created"]["id"] == 12
+    assert out["outcome"] == "created"
+
+
+def test_a_second_ask_for_an_open_proposal_says_it_replayed(tmp_path, monkeypatch):
+    """health-info answers `200` for a row that already has one open, keyed or not."""
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=PROPOSAL, headers={"location": "/api/v1/proposals/12"})
+
+    settings, tool = proposal_tool(tmp_path, monkeypatch, {"proposals": handler})
+
+    out = run(tool("memory", 4, "a duplicate of row 3"))
+
+    assert out["outcome"] == "created"
+    assert out["replayed"] is True
+    assert out["created"] == PROPOSAL["item"]
+
+
+def test_an_unknown_collection_is_refused_before_anything_is_sent(tmp_path, monkeypatch):
+    sent: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request.url.path)
+        return httpx.Response(201, json=PROPOSAL)
+
+    settings, tool = proposal_tool(tmp_path, monkeypatch, {"proposals": handler})
+
+    out = run(tool("visits", 4, "synthetic"))
+
+    assert "visits" in out["error"]
+    assert out["allowed"] == list(WRITE_COLLECTIONS)
+    assert out["outcome"] == "refused"
+    assert out["created"] is None
+    assert sent == []
+
+
+@pytest.mark.parametrize("collection", ["labs", "practitioners"])
+def test_a_collection_that_is_readable_and_not_proposable_names_its_real_cause(
+    tmp_path, monkeypatch, collection
+):
+    """`health_info_rows` reads these two and the proposal route takes neither.
+
+    A duplicated lab import is the junk this feature exists for, so telling the caller the
+    collection does not exist contradicts the read it made a moment ago.
+    """
+    sent: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request.url.path)
+        return httpx.Response(201, json=PROPOSAL)
+
+    settings, tool = proposal_tool(tmp_path, monkeypatch, {"proposals": handler})
+
+    assert collection in ROWS
+    assert collection not in WRITE_COLLECTIONS
+
+    out = run(tool(collection, 4, "a duplicate import"))
+
+    assert collection in out["error"]
+    assert "Unknown collection" not in out["error"]
+    assert "no retraction proposal" in out["error"]
+    assert out["allowed"] == list(WRITE_COLLECTIONS)
+    assert out["outcome"] == "refused"
+    assert out["created"] is None
+    assert sent == []
+
+
+def test_a_proposal_with_no_reason_is_refused_because_the_owner_decides_on_the_words(
+    tmp_path, monkeypatch
+):
+    """An empty ask queues a row the owner cannot judge, so it never leaves this side."""
+    settings, tool = proposal_tool(tmp_path, monkeypatch, {"proposals": {"item": {"id": 1}}})
+
+    out = run(tool("memory", 4, "   "))
+
+    assert out["status"] == 422
+    assert out["code"] == "local_validation"
+    assert out["outcome"] == "refused"
+    assert "reason" in out["error"]
+
+
+def test_a_proposal_is_refused_when_the_document_allows_no_writes(tmp_path, monkeypatch):
+    """An empty list means `apply_tools` never registers this tool, which is not a guarantee.
+
+    The closure is reachable by any caller holding it, so it asks the same document that
+    would have withheld it, exactly as `health_info_create` does.
+    """
+    sent: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request.url.path)
+        return httpx.Response(201, json=PROPOSAL)
+
+    settings = writing_settings(tmp_path, monkeypatch, writes={"collections": []})
+    tool = health_info_propose_tool(
+        {"records": source_with(tmp_path, {"proposals": handler})}, settings
+    )
+
+    assert settings.writes_enabled() is False
+
+    out = run(tool("memory", 4, "a duplicate"))
+
+    assert out["outcome"] == "refused"
+    assert out["status"] == 422
+    assert out["code"] == "local_validation"
+    assert "writes are switched off" in out["error"]
+    assert out["created"] is None
+    assert sent == []
+
+
+def test_a_proposal_naming_a_row_id_below_one_is_refused_here(tmp_path, monkeypatch):
+    """health-info bounds `row_id` at 1, so a zero is the same answer one round trip later."""
+    sent: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request.url.path)
+        return httpx.Response(201, json=PROPOSAL)
+
+    settings, tool = proposal_tool(tmp_path, monkeypatch, {"proposals": handler})
+
+    out = run(tool("memory", 0, "a duplicate"))
+
+    assert out["outcome"] == "refused"
+    assert out["status"] == 422
+    assert "row_id" in out["error"]
+    assert out["created"] is None
+    assert sent == []
+
+
+def test_a_reason_past_the_ceiling_is_refused_here_rather_than_shortened(tmp_path, monkeypatch):
+    """The tool's own schema promises 2000, so the local refusal has to keep that promise."""
+    sent: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request.url.path)
+        return httpx.Response(201, json=PROPOSAL)
+
+    settings, tool = proposal_tool(tmp_path, monkeypatch, {"proposals": handler})
+
+    out = run(tool("memory", 4, "x" * (PROPOSAL_REASON_MAX + 1)))
+
+    assert out["outcome"] == "refused"
+    assert out["status"] == 422
+    assert str(PROPOSAL_REASON_MAX) in out["error"]
+    assert out["created"] is None
+    assert sent == []
+
+
+def test_a_row_this_account_does_not_own_is_refused_with_the_status_upstream_gave(
+    tmp_path, monkeypatch
+):
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            422,
+            json={
+                "contract_version": "1.0",
+                "error": {
+                    "code": "validation_error",
+                    "message": "Some fields are invalid.",
+                    "details": ["row_id"],
+                },
+            },
+        )
+
+    settings, tool = proposal_tool(tmp_path, monkeypatch, {"proposals": handler})
+
+    out = run(tool("memory", 999, "a duplicate"))
+
+    assert out["outcome"] == "refused"
+    assert out["status"] == 422
+    assert out["created"] is None
+
+
+def test_a_proposal_that_may_have_queued_says_unanswered(tmp_path, monkeypatch):
+    """A `5xx` is not a refusal: the ask may be in the queue with its answer lost."""
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, json={"error": {"code": "unavailable", "message": "boom"}})
+
+    settings, tool = proposal_tool(tmp_path, monkeypatch, {"proposals": handler})
+
+    out = run(tool("memory", 4, "a duplicate"))
+
+    assert out["outcome"] == "unanswered"
+    assert out["status"] == 503
+    assert out["created"] is None
+
+
+def test_the_proposal_tool_refuses_when_health_info_is_not_configured(tmp_path, monkeypatch):
+    settings = writing_settings(tmp_path, monkeypatch)
+
+    out = run(health_info_propose_tool({}, settings)("memory", 4, "a duplicate"))
+
+    assert out["outcome"] == "refused"
+    assert out["missing"] == ["records"]
+    assert out["created"] is None
+
+
+def test_the_proposal_tool_publishes_the_collections_and_takes_no_key(tmp_path, monkeypatch):
+    """The enum is health-info's own set, and a retry already needs no key."""
+    settings = writing_settings(tmp_path, monkeypatch)
+    tool = registered_tool(
+        settings,
+        source_with(tmp_path, {"proposals": {"item": {"id": 1}}}),
+        "health_info_propose",
+    )
+
+    assert tool.parameters["properties"]["collection"]["enum"] == list(WRITE_COLLECTIONS)
+    assert "idempotency_key" not in tool.parameters["properties"]
+    assert "deletes nothing" in (tool.description or "")
+    assert "corrects_id" in (tool.description or "")

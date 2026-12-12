@@ -345,7 +345,7 @@ class CategoriesBlock(BaseModel):
 
 
 class WritesBlock(BaseModel):
-    """The collections the write tool may fill: the list is the switch, so none means off."""
+    """The collections `health_info_create` may fill: the list is the switch, so none is off."""
 
     model_config = ConfigDict(extra="forbid")
 

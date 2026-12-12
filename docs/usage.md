@@ -2,7 +2,7 @@
 
 Health MCP is a FastMCP server over Django that unifies personal health data from four
 optional upstream APIs — Open Wearables, strong-data, health-info and omron-data —
-behind about forty read-only analysis tools and one write tool. It runs over stdio for
+behind about forty read-only analysis tools and two write tools. It runs over stdio for
 an MCP client on the same machine, or as a container behind a reverse proxy taking
 bearer tokens. The browser side is small on purpose: three pages that configure the
 server, and nothing that renders the health data itself — the MCP client is the reader.
@@ -181,15 +181,17 @@ installation can serve rather than an empty window — as does a panel metric su
 
 ### Writes
 
-`writes.collections` is the allow list of health-info collections the write tool may
-fill. It is exactly the collections that service accepts a POST on, and the names are
+`writes.collections` is the allow list of health-info collections `health_info_create`
+may fill. It is exactly the collections that service accepts a POST on, and the names are
 in one place: `get_status.write_collections` is what this install ticks, and the write
 tool's own schema lists the same closed set as an `enum`, so neither page repeats them
-([API](api.md#the-write-tool)). health-info's `practitioners` and `labs` are read-only
-with no write schema at all, and its `environment` and domain states are the owner's own
-pages rather than rows, so no amount of work here makes any of those writable. The list
+([API](api.md#the-write-tools)). A proposal names a row in any of that set rather than
+being limited to the ticked subset, because it writes no health data. health-info's
+`practitioners` and `labs` are read-only with no write schema at all, and its
+`environment` and domain states are the owner's own pages rather than rows, so no amount
+of work here makes any of those writable. The list
 is the switch: an empty list means writes are off — `get_status.writes_enabled` says so
-— and the write tool is not registered at all. There is no separate on/off key; a legacy
+— and neither write tool is registered at all. There is no separate on/off key; a legacy
 `writes.enabled` in an old document is dropped, and an install that had it off keeps
 zero collections.
 
@@ -249,7 +251,7 @@ Which tools a client should see is decided per client, not per connection: the s
 registers every tool of every configured source, and the two exposure sets — `health`
 and `health-coach` — say which subset each client persona gets. The health-coach set
 adds adherence, goals, readiness, workload, medicine impact, the deeper Open
-Wearables reads and the write tool; [API](api.md#exposure-sets) lists both sets and
+Wearables reads and the write tools; [API](api.md#exposure-sets) lists both sets and
 the command that prints them.
 
 ## Composite tools
@@ -361,9 +363,9 @@ the person reading it.
 
 ## Writing with health_info_create
 
-`health_info_create(fields, collection)` is the one write tool, and it exists only
-when `writes.collections` is non-empty and health-info is configured. It POSTs one
-row into one collection; nothing in this server updates or deletes.
+`health_info_create(fields, collection)` is the only tool that adds a stored health row, and
+it exists only when `writes.collections` is non-empty and health-info is configured. It
+POSTs one row into one collection; nothing in this server updates or deletes.
 
 `collection` has no default: a write that omits it lands nowhere rather than in the one
 collection reserved for an agent's own conclusions. Three reads make a row buildable
@@ -440,6 +442,31 @@ swallow the correction as a duplicate. A blank key is refused here, because it w
 silently protect nothing. One longer than 64 characters is refused here too — health-info
 would answer it with a `422` whose `fields` says `{"Idempotency-Key": "too_long"}`, and
 would never shorten it, so refusing first only saves a round trip for the same answer.
+
+## Asking for a retraction
+
+`health_info_propose(collection, row_id, reason)` asks the owner to retract one row, and
+is registered on the same switch as the create tool. It writes no health data: it queues
+a proposal, which appears on health-info's `/proposals` page, and the retraction runs in
+the owner's own session when he clicks. This server deletes nothing: it has one write verb,
+`post`, and an injected instruction in a note or a workout name cannot turn into a deletion
+here. That is this build's restriction rather than health-info's — that service exposes
+`DELETE` on each of the fifteen collections to the same bearer token, so a token that
+leaked is worth revoking whatever this side offers.
+
+Use it for a row that should not exist at all: a duplicate, a test row, a row written into
+the wrong collection. It is not how a wrong row is fixed — that is `health_info_create`
+with `corrects_id`, which supersedes the row and leaves both in the audit. One row per
+call, because several targets in one ask would let a single injected line widen into a
+plan to empty a collection.
+
+`reason` is what the owner decides on, so it is required and a blank one is refused rather
+than queued. Asking twice for a row that already has an open proposal answers that
+proposal with `replayed: true` and queues nothing, so a retry is safe without an
+`idempotency_key` — this tool takes none. That covers the open ask only: once the owner has
+dismissed one, a fresh ask queues again without telling you he already said no, so read the
+row and the reason before repeating a question he has answered. The rest of the answer is
+the create shape, and a `422` names what was wrong.
 
 ## From a token
 

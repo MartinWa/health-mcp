@@ -25,7 +25,7 @@ from pydantic import Field
 
 from .. import analysis as A
 from .. import priority
-from ..config import CONTEXT_BLOCKS, Settings
+from ..config import CONTEXT_BLOCKS, WRITE_COLLECTIONS, Settings
 from ..sibling import (
     MAX_PAGE_SIZE,
     SiblingClient,
@@ -169,6 +169,11 @@ CORRECTING_COLLECTIONS: frozenset[str] = frozenset(
         "memory",
     }
 )
+
+# The queue a retraction ask lands in: the one POST root no tick list governs, reached by
+# `health_info_propose` rather than `health_info_create`. It is therefore not in
+# WRITE_COLLECTIONS, and `allowed_here` alone would read as nothing writing there at all.
+PROPOSAL_COLLECTION = "proposals"
 
 # The cross-field rules of one nested field, as this build holds them for the two answers the
 # published document does not give on its own.
@@ -787,6 +792,35 @@ class RecordsSource:
             self._invalidate()
         except Exception:
             pass
+        return answer
+
+    async def create_proposal(self, collection: str, row_id: int, reason: str) -> dict[str, Any]:
+        """Ask health-info's owner to retract one row. Nothing is deleted here.
+
+        The answer is `create_record`'s shape, with `collection` naming `proposals` because
+        that is the row this stored. A `200` is health-info saying this account already has an
+        open proposal for that row and nothing was written, which is its answer to any repeat
+        ask rather than to a repeated key, so it is the one answer carrying `replayed` — and a
+        retry after an `unanswered` attempt needs no key to be safe, because a lost ask that
+        landed is found by row.
+
+        No cache is invalidated: no cached read holds a proposal.
+        """
+        body = {"collection": collection, "row_id": row_id, "reason": reason}
+        try:
+            payload, location, status = await self._client.post("proposals", body)
+        except Exception as exc:
+            return self._write_error(exc)
+        answer: dict[str, Any] = {
+            "outcome": "created",
+            "collection": "proposals",
+            "location": location,
+            "created": payload.get("item") or payload,
+            "warnings": payload.get("warnings"),
+            "contract_version": payload.get("contract_version"),
+        }
+        if status == 200:
+            answer["replayed"] = True
         return answer
 
     async def _probe(self, collection: str, fields: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -1423,8 +1457,12 @@ class RecordsSource:
             "collections": collections,
             "note": (
                 "`allowed_here` is this install's writes block; a collection it does not tick "
-                "is refused by health_info_create however writable upstream is. Enum values "
-                "are not in this document: read get_vocabulary's write_fields for those."
+                "is refused by health_info_create however writable upstream is. That is not "
+                "the same as nothing writing there: `written_by` names the tool that posts to "
+                "a writable root, and it is health_info_propose for proposals, which no tick "
+                "list governs. Enum values are not in this document: read get_vocabulary's "
+                "write_fields for those. Neither tool exists while no collection is ticked, "
+                "so `written_by` is absent for every root then."
             ),
         }
 
@@ -1593,11 +1631,30 @@ def _collections(document: dict[str, Any], allowed: set[str]) -> dict[str, Any]:
             "writable": "POST" in methods,
             "allowed_here": name in allowed,
         }
+        tool = _written_by(name, methods)
+        if tool is not None and allowed:
+            entry["written_by"] = tool
         post = operations.get("post")
         if isinstance(post, dict):
             entry["creation"] = _creation(post, document, name)
         collections[name] = entry
     return collections
+
+
+def _written_by(name: str, methods: Sequence[str]) -> str | None:
+    """The tool that posts to this root, or None when neither of them does.
+
+    `allowed_here` answers one question — would `health_info_create` accept this — and a
+    readable no is not the same as "nothing here writes": `proposals` is a POST root no tick
+    list governs, and `health_info_propose` is the tool that fills it. `_collections` drops
+    the name again when no collection is ticked, because then neither tool is registered and
+    naming one would send a caller after a tool this install does not have.
+    """
+    if "POST" not in methods:
+        return None
+    if name == PROPOSAL_COLLECTION:
+        return "health_info_propose"
+    return "health_info_create" if name in WRITE_COLLECTIONS else None
 
 
 def _slug(value: str) -> str:

@@ -441,7 +441,11 @@ def _context(document: SettingsDocument) -> str:
 
 
 def _writes(document: SettingsDocument) -> str:
-    """The collections the write tool may fill: a ticked box is one, and none is off."""
+    """The collections `health_info_create` may fill: a ticked box is one, and none is off.
+
+    A proposal is not limited to this list: it names a row that already exists, so unticking
+    a collection does not hide that collection's rows from an ask to retract one.
+    """
     chosen = set(document.writes.collections)
     parts: list[str] = [
         '<section class="card" aria-labelledby="writes-h">'
@@ -456,7 +460,13 @@ def _writes(document: SettingsDocument) -> str:
             f'<input id="{ident}" type="checkbox" name="writes.collection" value="{name}"{checked}>'
             f"<span>{html.escape(name)}</span></label>"
         )
-    parts.append("</div></section>")
+    parts.append("</div>")
+    parts.append(
+        '<p class="hint">A retraction proposal is a request, not a write: the agent may name '
+        "a row in any collection above, ticked or not, and nothing is removed until you click "
+        "it on health-info&#39;s own /proposals page.</p>"
+    )
+    parts.append("</section>")
     return "".join(parts)
 
 

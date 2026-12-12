@@ -12,8 +12,8 @@ uv run python -m health_mcp.tools --names --agent health-coach   # one exposure 
 ```
 
 This page covers what a tool list cannot express: authentication, which tool exists
-for what, the conventions every answer follows, the profile contract, the one write
-path and the cache.
+for what, the conventions every answer follows, the profile contract, the write tools
+and the cache.
 
 ## Authentication
 
@@ -55,7 +55,7 @@ client to its set is done in the client's tool selection, not by a server-side f
 
 Both sets share the general composites and the per-day reads. The health-coach set adds
 the coaching composites — adherence, goal progress, readiness, workload, medicine
-impact — the deeper Open Wearables reads, medicine logs and labs, and the write tool.
+impact — the deeper Open Wearables reads, medicine logs and labs, and the write tools.
 It is not a superset: `get_exercise_detail`, `get_lifting_records`, `get_lifting_sets`
 and `get_yearly_progress` are `health` only.
 
@@ -77,6 +77,11 @@ Composites, always registered and answering `missing` for whatever is not config
 | `get_status` | both | Today, the account's zone, version, `tool_names` and their count, per-source status, `skipped`, disabled categories and blocks, `writes_enabled` and `write_collections`, cache info, context gaps |
 | `get_data_quality` | both | Per source: cache entries, newest entry age against the TTL, and why a skipped source is skipped |
 | `refresh_cache` | both | Clear one source's cache namespace (`"all"` clears all of the caller's account); the one destructive tool |
+
+Two further tools — `health_info_create` and `health_info_propose` — are registered only
+when `writes.collections` is non-empty and health-info is configured, so they are absent
+from a read-only install and from this table's counts; both are documented under
+[the write tools](#the-write-tools).
 
 Open Wearables tools (`openwearables` source):
 
@@ -106,7 +111,7 @@ health-info tools (`records` source):
 | `get_health_timeline`, `get_memory` | both | The event timeline, and the memory lookup (pinned first, `subject`/`contains`/`kind`/`status`/`pinned` filters, cap 25) |
 | `get_vocabulary` | both | The closed values health-info publishes: `enums` keyed by registry tuple, `write_fields` pairing each writable enum field to its tuple, `units`, measurement `context`, check-in `anchors` |
 | `health_info_rows` | both | One collection as it stands: a page of rows with their ids, newest local day first, so a second programme or appointment row is visible rather than ranked away. `window`, `truncated` and `fetch_truncated` say what was left out; a windowed route defaults to 30 days, and a collection whose route takes no window says the dates were ignored |
-| `health_info_schema` | both | health-info's own `/api/v1/openapi.json`, digested per collection: the POST body's fields, which of them are required, which collections take `corrects_id`, and whether this install allows a write |
+| `health_info_schema` | both | health-info's own `/api/v1/openapi.json`, digested per collection: the POST body's fields, which of them are required, which collections take `corrects_id`, which tool posts to each writable root, and whether this install allows a write |
 | `get_medicine_logs` | health-coach | Dose logs per substance, and one row per expected dose with its status |
 | `get_labs` | health-coach | Lab panels as recorded, never interpreted |
 | `get_measurement_trend` | both | One metric's per-day series over the merged resolver, for a metric with no tool of its own (`waist_cm`) |
@@ -245,6 +250,14 @@ blocks — `context`, `environment`, `memory`, `constraints` — defaulting to a
 `context` is always fetched even when omitted: it is the one `/summary` call, and the
 memory counts, the gap list and the person block come from it.
 
+`context.domains` is one entry per domain an answer can settle — `state` is `present`,
+`none` or `unknown`, with `updated_at` saying when the owner answered. It is the only
+place a deliberate absence is readable: "no injuries" and "no symptoms" are the owner's
+answer rather than a lack of rows, an answer stores no row at all, and `health_info_rows`
+returns the same empty page whether the domain was answered `none` or never asked. A
+domain that only reading can settle never appears there; the list is `none`-eligible
+domains, which are the ones whose absence someone can state.
+
 Each block answers with a discriminator, so an omitted block, an empty one and a
 broken one never look alike:
 
@@ -270,14 +283,16 @@ The environment block serves `gym_access`, `equipment`, `work_pattern`, `work_lo
 `cooks_for`, `cooking_facilities` and `notes`. The substance and region fields of the
 upstream page are deliberately never read.
 
-## The write tool
+## The write tools
 
-`health_info_create(fields, collection)` is the one write tool and the only path that
-changes stored data. It is registered only when `writes.collections` is non-empty and
-health-info is configured. It belongs to the `health-coach` set. That label is
-metadata, like every other one, and not a filter: a client given this tool can call it,
-so who *should* have it is the client's selection, not the server's. It POSTs one row
-into one health-info collection; it never updates and never deletes.
+There are two, and neither deletes. Both are registered only when
+`writes.collections` is non-empty and health-info is configured, and both belong to the
+`health-coach` set. That label is metadata, like every other one, and not a filter: a
+client given one of these tools can call it, so who *should* have it is the client's
+selection, not the server's.
+
+`health_info_create(fields, collection)` is the only path that adds a stored health row. It
+POSTs one row into one health-info collection; it never updates and never deletes.
 
 - `collection` is required, with no default: a write that omits it lands nowhere
   rather than in the one collection reserved for the agent's own conclusions. The
@@ -363,10 +378,59 @@ into one health-info collection; it never updates and never deletes.
   injuries") are the owner's own pages in health-info, and this server keeps its one
   write verb rather than growing a second; a `memory` row is not a substitute for
   either.
-- Tool annotations say what a client may assume: `health_info_create` is
-  `read_only: false` and non-destructive; `refresh_cache` is `read_only: false`,
-  `destructive: true`, idempotent; every other tool is `read_only: true` and
-  idempotent.
+- Tool annotations say what a client may assume: `health_info_create` and
+  `health_info_propose` are `read_only: false`, non-destructive and not idempotent;
+  `refresh_cache` is `read_only: false`, `destructive: true`, idempotent; every other
+  tool is `read_only: true` and idempotent.
+- `destructive: false` on the proposal tool describes the call, not what the call can lead
+  to: it queues one request, and nothing is removed until the owner clicks. So a client
+  that auto-approves non-destructive writes will send these without a prompt, which is
+  intended — the gate that matters is that click rather than the prompt, and asking twice
+  for one decision would teach a caller to approve retractions reflexively.
+
+### Asking instead: `health_info_propose(collection, row_id, reason)`
+
+A row that should not exist at all — a duplicate, a test row, one written into the
+wrong collection — is not something either tool above can remove. This one asks the
+owner to remove it: it POSTs one proposal to health-info, which queues the row on that
+service's `/proposals` page, where the owner reads `reason` and clicks. The retraction
+then runs in his own session under the row's own rules.
+
+- Why not a delete: a `DELETE` destroys content, and an instruction injected through a
+  note or a workout name would become destructive. This server has one write verb,
+  `post`, and `tests/test_sources_readonly.py` fails the build if a `PUT`, `PATCH` or
+  `DELETE` appears anywhere. A proposal keeps the destructive click with the owner. That is
+  this build's restriction rather than health-info's, which routes `DELETE` on each
+  collection it writes — so the credential, not this tool, is what bounds a leak.
+- One row per call, by design. Several targets in one ask would let a single injected
+  line widen into a plan to empty a collection. `health_info_rows` lists the ids.
+- It is not how a wrong row is fixed: that is `health_info_create` with `corrects_id`.
+- `collection` is one of the same set `health_info_create` publishes, and it is not
+  filtered by `writes.collections` — an ask to retract a row is not a write into that
+  collection. An unknown name is refused here with the whole list beside it. `labs` and
+  `practitioners` are the two names `health_info_rows` reads and this route does not take:
+  a duplicated lab import is readable here and cannot be proposed away, so that refusal
+  names the real cause — the owner removes one on health-info's own page — rather than
+  calling a collection the caller has just read from unknown.
+- `reason` is what the owner decides on, so a blank one is refused rather than queued, and
+  so is one past the 2000 characters health-info accepts — that service refuses a longer
+  one with a `422` rather than shortening it. A `row_id` below 1 is the same refusal: rows
+  are numbered from 1 there.
+- The answer is the create shape — `outcome`, `collection`, `location`, `created`,
+  `warnings`, `contract_version` — because it stored one proposal row. A second ask for
+  a row that already has one open answers that proposal with `200` and `replayed: true`
+  and writes nothing, so a retried ask never queues twice while the ask is still open.
+  That is a row's answer, not a key's, which is why this tool takes no
+  `idempotency_key`: asking again is already safe without one. Deduplication is the open
+  ask alone, so once the owner has dismissed one, a fresh ask queues again — 201, and
+  nothing in that answer says the owner already said no.
+- An upstream `422` names the field instead of the list: a row id this account does not
+  own, a blood-pressure panel's own component — those are measurements in their own right,
+  `systolic_bp` and `diastolic_bp`, with no delete of their own, so the panel is the target —
+  or a row a correction has already superseded, which is the create tool's to replace. A
+  `5xx` is `unanswered`, and asking again finds the open proposal rather than queueing a
+  second while that ask is still open.
+
 
 ## Caching
 

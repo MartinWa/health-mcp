@@ -1414,6 +1414,53 @@ def test_an_openapi_document_is_digested_into_the_write_surface(tmp_path):
     assert "memory/{id}" not in out["collections"]
 
 
+def test_the_proposal_queue_names_the_propose_tool_rather_than_reading_as_off_limits(tmp_path):
+    """`allowed_here` is false for the queue, and it cannot be ticked on any settings page.
+
+    health-info routes `POST /api/v1/proposals`, no writes block governs it, and
+    `health_info_propose` is the tool that fills it — so the digest has to say which tool a
+    writable root belongs to, or the feature's own queue reads as one nothing may write.
+    """
+    post = {
+        "post": {"requestBody": {"content": {"application/json": {"schema": {"type": "object"}}}}}
+    }
+    document = {
+        "openapi": "3.1.0",
+        "paths": {
+            "/api/v1/memory": {**post, "get": {"operationId": "list_memory"}},
+            "/api/v1/proposals": {**post, "get": {"operationId": "list_proposals"}},
+            "/api/v1/labs": {"get": {"operationId": "list_labs"}},
+        },
+    }
+
+    def schema_for(writes):
+        settings = make_settings(
+            tmp_path, records_api_url="https://records.test", records_api_token="t"
+        )
+        settings._document = settings._document.model_validate({"writes": {"collections": writes}})
+        source = records_source(
+            tmp_path,
+            {"openapi.json": lambda request: httpx.Response(200, json=document)},
+            settings=settings,
+        )
+        return run(source.health_info_schema())["collections"]
+
+    ticked = schema_for(["memory"])
+
+    assert ticked["proposals"]["writable"] is True
+    assert ticked["proposals"]["allowed_here"] is False
+    assert ticked["proposals"]["written_by"] == "health_info_propose"
+    assert ticked["memory"]["written_by"] == "health_info_create"
+    assert "written_by" not in ticked["labs"]
+
+    # No collection ticked means neither write tool is registered, so naming one for the queue
+    # would send a caller after a tool this install does not have.
+    off = schema_for([])
+
+    assert "written_by" not in off["proposals"]
+    assert "written_by" not in off["memory"]
+
+
 def test_the_schema_is_cached_for_the_one_freshness_window(tmp_path):
     asked = {"count": 0}
 

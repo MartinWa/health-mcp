@@ -10,11 +10,12 @@ issue first.
 
 ## Rules
 
-- Reads stay `GET`: `sources/` reads with `GET` only, except the one `post` in
-  `sources/records.py`. The one write path is `health_info_create`, and a write verb may
-  name only `sibling.py`, `sources/records.py` and `asgi.py`; nothing may issue `PUT` or
-  `DELETE`, and there are no outbound calls beyond the configured sources. Authored
-  context is written in `health-info`'s own UI.
+- Reads stay `GET`: `sources/` reads with `GET` only, except the two `post` call sites
+  in `sources/records.py`. The write paths are `health_info_create` and
+  `health_info_propose`, and a write verb may name only `sibling.py`,
+  `sources/records.py` and `asgi.py`; nothing may issue `PUT` or `DELETE`, and there are
+  no outbound calls beyond the configured sources. Authored context is written in
+  `health-info`'s own UI.
 - Dates crossing the tool boundary are `YYYY-MM-DD` and validated once in
   `health_mcp.utils`; installation-local calendar dates (`TZ`), never UTC-truncated.
 - New behaviour needs a test, existing tool names and result fields do not change

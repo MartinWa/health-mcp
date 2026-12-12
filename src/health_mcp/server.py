@@ -33,10 +33,10 @@ from .config import (
     read_setting,
 )
 from .log import configure_logging
-from .sibling import IDEMPOTENCY_KEY_MAX
+from .sibling import IDEMPOTENCY_KEY_MAX, PROPOSAL_REASON_MAX
 from .sources.base import AGENTS_ALL, DateStr, MaxPoints, SeriesFlag, Source
 from .sources.openwearables import OpenWearablesSource
-from .sources.records import RecordsSource
+from .sources.records import ROWS, RecordsSource
 from .sources.strong import StrongSource
 from .store import CACHE_TTL_MINUTES, CacheStore
 from .utils import (
@@ -67,11 +67,16 @@ COMPOSITE_EXPOSURE: dict[str, frozenset[str]] = {
     "get_workload": frozenset({"health-coach"}),
     "get_medicine_impact": frozenset({"health-coach"}),
     "health_info_create": frozenset({"health-coach"}),
+    "health_info_propose": frozenset({"health-coach"}),
 }
 
-# Every tool reads except two, and saying so is what lets a client auto-approve the reads
+# Every tool reads except three, and saying so is what lets a client auto-approve the reads
 # without also auto-approving those: absent hints mean "may write and may destroy".
-TOOL_KINDS: dict[str, str] = {"health_info_create": "create", "refresh_cache": "refresh"}
+TOOL_KINDS: dict[str, str] = {
+    "health_info_create": "create",
+    "health_info_propose": "create",
+    "refresh_cache": "refresh",
+}
 
 
 def tool_annotations(name: str) -> ToolAnnotations:
@@ -1672,7 +1677,7 @@ def compose_refresh(sources: Mapping[str, Source], source: str = "all") -> dict[
 
 
 def health_info_create_tool(sources: Mapping[str, Source], settings: Settings) -> Any:
-    """The one write tool: one collection per call, validated against the settings document."""
+    """The create tool: one collection per call, validated against the settings document."""
 
     async def health_info_create(
         fields: Annotated[
@@ -1818,6 +1823,148 @@ def health_info_create_tool(sources: Mapping[str, Source], settings: Settings) -
     return health_info_create
 
 
+def health_info_propose_tool(sources: Mapping[str, Source], settings: Settings) -> Any:
+    """The other write tool: one row per call, and the owner's click is what deletes it."""
+
+    async def health_info_propose(
+        collection: Annotated[
+            str,
+            Field(
+                description="health-info collection the row is in",
+                json_schema_extra={"enum": list(WRITE_COLLECTIONS)},
+            ),
+        ],
+        row_id: Annotated[
+            int,
+            Field(description="The row's id, as health_info_rows lists it for that collection"),
+        ],
+        reason: Annotated[
+            str,
+            Field(
+                description=(
+                    "Why the row should go, in your own words; at most "
+                    f"{PROPOSAL_REASON_MAX} characters, which is health-info's own ceiling"
+                )
+            ),
+        ],
+    ) -> dict[str, Any]:
+        """Ask health-info's owner to retract one row. This call deletes nothing itself.
+
+        It writes one proposal, which queues the row on health-info's `/proposals` page: the
+        owner reads the reason you give and clicks, and the retraction then runs in his own
+        session under that row's own rules. This server issues no delete and has no tool for
+        one, because a delete destroys content and an instruction injected through a note or a
+        workout name would then be destructive. That is this server's restriction, not
+        health-info's: that service routes `DELETE` on the collections it accepts rows for, so
+        a proposal is the only way a row that should not exist at all goes from this tool: a
+        duplicate, a test row, a row written into the wrong collection.
+
+        It is not how a wrong row is fixed. A wrong row is corrected: `health_info_create` a
+        row of the same shape carrying `corrects_id` naming it, and every read then shows the
+        newer one. Propose only what nothing should have written.
+
+        One row per call, by design: several targets in one ask would let a single injected
+        line widen into a plan to empty a collection. Find the ids with `health_info_rows`,
+        and read a row before naming it.
+
+        A repeat ask for a row that already has an open proposal answers that proposal with
+        `replayed: true` and writes nothing, so a retried ask never queues twice while the
+        ask is still open. Once the owner dismisses one the row is free for the next ask,
+        which queues a fresh one. Once he applies one the row is gone, so a further ask is
+        refused as a row this account does not have rather than queueing. The queue itself is
+        his page rather than a tool here.
+
+        Answers carry `outcome`: `created` with the proposal it stored, `refused` when nothing
+        was queued (an unknown collection is refused here with the whole list, and an
+        upstream `422` names what was wrong instead — an id that is not this account's own
+        says so), and `unanswered` when the
+        proposal may be queued with its answer lost — in which case asking again is safe,
+        because the open proposal is found by row and not by key.
+        """
+        records = sources.get("records")
+        if not isinstance(records, RecordsSource):
+            return {
+                "error": "health-info is not configured",
+                "missing": ["records"],
+                "status": 422,
+                "code": "local_validation",
+                "outcome": "refused",
+                "created": None,
+            }
+        if not settings.writes_enabled():
+            return {
+                "error": (
+                    "writes are switched off in this install's settings document, so no "
+                    "retraction ask is queued: a proposal is a write of its own row"
+                ),
+                "status": 422,
+                "code": "local_validation",
+                "outcome": "refused",
+                "created": None,
+            }
+        if collection not in WRITE_COLLECTIONS:
+            if collection in ROWS:
+                return {
+                    "error": (
+                        f"{collection} rows are readable here, but health-info takes no "
+                        "retraction proposal for them: the owner removes one on that "
+                        "service's own page"
+                    ),
+                    "allowed": list(WRITE_COLLECTIONS),
+                    "status": 422,
+                    "code": "local_validation",
+                    "outcome": "refused",
+                    "created": None,
+                }
+            return {
+                "error": f"Unknown collection {collection!r}",
+                "allowed": list(WRITE_COLLECTIONS),
+                "status": 422,
+                "code": "local_validation",
+                "outcome": "refused",
+                "created": None,
+            }
+        if row_id < 1:
+            return {
+                "error": (
+                    f"row_id is {row_id}: rows are numbered from 1, and health-info refuses "
+                    "a lower id with a 422, so this one is refused here rather than costing a "
+                    "round trip for the same answer"
+                ),
+                "status": 422,
+                "code": "local_validation",
+                "outcome": "refused",
+                "created": None,
+            }
+        if not reason.strip():
+            return {
+                "error": (
+                    "reason is empty: the owner decides on your words alone, so they have to "
+                    "say why the row should go"
+                ),
+                "status": 422,
+                "code": "local_validation",
+                "outcome": "refused",
+                "created": None,
+            }
+        if len(reason) > PROPOSAL_REASON_MAX:
+            return {
+                "error": (
+                    f"reason is {len(reason)} characters; health-info accepts at most "
+                    f"{PROPOSAL_REASON_MAX} and refuses a longer one with a 422 rather than "
+                    "shortening it, so this one is refused here instead of costing a round "
+                    "trip for the same answer"
+                ),
+                "status": 422,
+                "code": "local_validation",
+                "outcome": "refused",
+                "created": None,
+            }
+        return await records.create_proposal(collection, row_id, reason)
+
+    return health_info_propose
+
+
 def create_server(
     settings: Settings | None = None,
     *,
@@ -1837,6 +1984,7 @@ def create_server(
     registered: set[str] = set()
     hidden: set[str] = set()
     write_tool = health_info_create_tool(built, settings)
+    propose_tool = health_info_propose_tool(built, settings)
 
     @asynccontextmanager
     async def lifespan(_: FastMCP) -> AsyncIterator[None]:
@@ -1902,7 +2050,11 @@ def create_server(
         """Authored context: person, goals, programme, constraints, environment, memory, gaps.
 
         `context` is the one `/summary` call: goals, programme, regimen, the constraint
-        state, the memory counts and what is not recorded yet. `include` saves the five
+        state, `domains`, the memory counts and what is not recorded yet. `domains` holds one
+        entry per domain an answer can settle — `state` is `present`, `none` or `unknown`,
+        plus `updated_at`, when the owner answered — and it is the only place "asked, and
+        there is none" is distinguishable from "never asked": an answer writes no row, so
+        `health_info_rows` answers the same empty page either way. `include` saves the five
         blocks that cost a request of their own — environment, allergies, injuries,
         conditions, memory — and never saves that call. A block that answers says
         `available: true` with `state: present` or `none`; one that does not says
@@ -2102,6 +2254,7 @@ def create_server(
             )
         if settings.writes_enabled() and isinstance(built.get("records"), RecordsSource):
             wanted["health_info_create"] = (write_tool, _selection(write_tool, settings))
+            wanted["health_info_propose"] = (propose_tool, _selection(propose_tool, settings))
         for name in sorted(registered - set(wanted)):
             mcp.disable(names={name})
             hidden.add(name)

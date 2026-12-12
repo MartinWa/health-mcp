@@ -40,7 +40,8 @@ def exposure_for(
     merged.update(COMPOSITE_EXPOSURE)
     writable = settings.writes_enabled() and any(spec.name == "records" for spec in modules)
     if not writable:
-        merged.pop("health_info_create", None)
+        for name in ("health_info_create", "health_info_propose"):
+            merged.pop(name, None)
     return merged
 
 

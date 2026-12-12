@@ -21,15 +21,17 @@ Instructions for automated agents working in this repository.
   real workout/medicine values or fixtures derived from them. Examples and tests
   must be synthetic.
 - Reads are `GET` everywhere, and that is a property of this repository rather than of
-  the upstream APIs: `sources/` reads with `GET` only, except the one `post` in
-  `sources/records.py`, and `tests/test_sources_readonly.py` fails the build if that
+  the upstream APIs: `sources/` reads with `GET` only, except the two `post` call sites
+  in `sources/records.py`, and `tests/test_sources_readonly.py` fails the build if that
   changes. The one write verb is `post`, reached only from
-  `health_info_create` via `sources/records.py`; it creates a row in a collection
-  the settings document enables, and nothing updates or deletes. One carve-out: a memory
+  `health_info_create` and `health_info_propose` via `sources/records.py`; the first
+  creates a row in a collection the settings document enables, the second queues one
+  proposal for the owner to retract, and nothing updates or deletes. One carve-out: a memory
   row carrying `corrects_id` makes health-info itself supersede the row it names, in that
   service's transaction from the same token — this code still posts one row and never
   patches one. `health-info` accepts writes from the same token we use, so do not add a
-  second write path, and do not add a source whose client can write. Authoring stays in
+  second write path — a proposal is not one, since it writes a proposal row and no health
+  data — and do not add a source whose client can write. Authoring stays in
   that service's own UI. That is settled for the two singleton routes rather than left
   open: `PATCH /environment` (gym access, equipment) and `PUT /state/{domain}` ("no
   injuries", "no symptoms") are authored on health-info's own pages, no tool here writes
