@@ -1583,12 +1583,18 @@ def test_a_proposal_is_one_ask_naming_one_row_and_answers_what_was_queued(tmp_pa
 
     settings, tool = proposal_tool(tmp_path, monkeypatch, {"proposals": handler})
 
-    out = run(tool("memory", 4, "a duplicate of row 3"))
+    # Writable and not ticked: a proposal asks about a row that already exists, so the
+    # settings allow list does not govern it. Asking about "memory" here would pass either
+    # way and leave that asymmetry to prose.
+    assert "notes" in WRITE_COLLECTIONS
+    assert "notes" not in settings.write_collections()
+
+    out = run(tool("notes", 4, "a duplicate of row 3"))
 
     assert seen == [
         (
             "/api/v1/proposals",
-            {"collection": "memory", "row_id": 4, "reason": "a duplicate of row 3"},
+            {"collection": "notes", "row_id": 4, "reason": "a duplicate of row 3"},
             None,
         )
     ]
