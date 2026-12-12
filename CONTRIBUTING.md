@@ -10,8 +10,10 @@ issue first.
 
 ## Rules
 
-- Reads stay `GET`: `sources/` reads with `GET` only, except the two `post` call sites
-  in `sources/records.py`. The write paths are `health_info_create` and
+- Reads stay `GET`: `sources/` reads with `GET` only, except the three `post` call sites
+  in `sources/records.py` — the row, the proposal, and the probe's dry run against
+  health-info's `/validate`, which writes nothing. The write paths are
+  `health_info_create` and
   `health_info_propose`, and a write verb may name only `sibling.py`,
   `sources/records.py` and `asgi.py`; nothing may issue `PUT` or `DELETE`, and there are
   no outbound calls beyond the configured sources. Authored context is written in
@@ -52,8 +54,10 @@ The helper refuses a dirty tree or a branch other than `main`, rejects a prefix 
 prerelease suffix, never overwrites an existing tag and only pushes when given `-Push`;
 pushing the tag is what starts publication. Omitting `-Version` increments the patch
 component of the latest stable tag, and the first release needs an explicit version.
-The tag is also the version the service reports (`HEALTH_MCP_VERSION` build arg →
-`/healthz`); `pyproject.toml`'s `project.version` is metadata only, not a release gate.
+The tag is also the only version the service reports: the release image carries it in
+`HEALTH_MCP_VERSION` (a Docker build arg filled from the tag → `/healthz`), and a build
+that was given no tag reports `0.0.0+unknown`. `pyproject.toml`'s `project.version` is
+metadata only — never read at runtime, and not a release gate.
 The equivalent by hand:
 
 ```bash

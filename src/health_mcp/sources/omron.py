@@ -107,7 +107,6 @@ class OmronSource:
     ):
         self.settings = settings
         self.cache = cache
-        self.tz = settings.tz
         self._client = client or SiblingClient(
             NAME,
             settings.omron_api_url or "",
@@ -116,6 +115,11 @@ class OmronSource:
             deadline=settings.sibling_deadline,
         )
         self._owns_client = client is None
+
+    @property
+    def tz(self) -> str:
+        """The day this source buckets in, read per call: a zone adopted after it was built."""
+        return self.settings.tz
 
     async def close(self) -> None:
         if self._owns_client:

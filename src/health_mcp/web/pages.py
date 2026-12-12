@@ -319,7 +319,7 @@ def sources_form(
 
 
 def _timezone(document: SettingsDocument) -> str:
-    """The account's own day: blank keeps the deployment's `TZ`, which is the fallback."""
+    """The account's own day: blank takes health-info's zone, or the deployment's `TZ`."""
     stored = document.tz or ""
     return "".join(
         [
@@ -329,7 +329,8 @@ def _timezone(document: SettingsDocument) -> str:
             f'<input id="tz" name="tz" value="{html.escape(stored)}" placeholder="Europe/Berlin" '
             'autocapitalize="none" spellcheck="false" autocomplete="off"></div>',
             '<p class="hint">Every date in this account\'s answers is a calendar date in this '
-            "zone. Leave it blank to use the installation's TZ.</p>",
+            "zone. Leave it blank to use the zone health-info keeps for this account, or the "
+            "installation's TZ when that cannot be read.</p>",
             "</section>",
         ]
     )
@@ -667,8 +668,9 @@ def settings_from_form(form: Any, current: SettingsDocument, user: Any) -> Setti
     raw["writes"] = {"collections": [name for name in WRITE_COLLECTIONS if name in ticked]}
     ticked_blocks = form.getlist("context.block")
     raw["context"] = {"disabled": [name for name in CONTEXT_BLOCKS if name not in ticked_blocks]}
-    # Blank is not "UTC": it is "whatever the installation's TZ says", which is the one
-    # answer an account that never touched this field must keep.
+    # Blank is not "UTC": it is "whatever health-info says for this account, else the
+    # installation's TZ", which is the one answer an account that never touched this field
+    # must keep — so the field stays empty rather than being written as the default.
     raw["tz"] = _text(form.get("tz")) or None
     return SettingsDocument.model_validate(raw)
 

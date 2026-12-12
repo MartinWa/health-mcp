@@ -13,7 +13,7 @@ from helpers import make_settings, paged, records_envelope, records_source
 from health_mcp.config import WRITE_COLLECTIONS
 from health_mcp.sibling import MAX_PAGE_SIZE, SiblingValidationError
 from health_mcp.sources import records as records_module
-from health_mcp.sources.records import ROWS, WRITE_FIELDS, WRITE_RULES
+from health_mcp.sources.records import ROWS, WRITE_FIELDS
 from health_mcp.utils import today_local
 
 
@@ -1378,8 +1378,8 @@ def test_an_openapi_document_is_digested_into_the_write_surface(tmp_path):
                     "type": "object",
                     "required": ["subject", "statement"],
                     "properties": {
-                        "subject": {"type": "string", "max_length": 64},
-                        "statement": {"type": "string", "max_length": 280},
+                        "subject": {"type": "string", "maxLength": 64},
+                        "statement": {"type": "string", "maxLength": 280},
                         "importance": {
                             "anyOf": [{"type": "integer"}, {"type": "null"}],
                             "default": 3,
@@ -1412,6 +1412,49 @@ def test_an_openapi_document_is_digested_into_the_write_surface(tmp_path):
     assert "creation" not in labs
     # A detail route is not a collection.
     assert "memory/{id}" not in out["collections"]
+
+
+def test_a_collections_dry_run_is_a_route_rather_than_a_collection(tmp_path):
+    """`/memory/validate` sits one level under its collection: it is that POST's dry run."""
+    document = {
+        "openapi": "3.1.0",
+        "paths": {
+            "/api/v1/memory": {
+                "get": {"operationId": "list_memory"},
+                "post": {
+                    "requestBody": {
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/MemoryIn"}
+                            }
+                        }
+                    }
+                },
+            },
+            "/api/v1/memory/validate": {"post": {"operationId": "validate_memory"}},
+            "/api/v1/labs": {"get": {"operationId": "list_labs"}},
+        },
+        "components": {
+            "schemas": {
+                "MemoryIn": {
+                    "type": "object",
+                    "required": ["statement"],
+                    "properties": {"statement": {"type": "string"}},
+                }
+            }
+        },
+    }
+    source = local_zone_source(
+        tmp_path, {"openapi.json": lambda request: httpx.Response(200, json=document)}
+    )
+
+    out = run(source.health_info_schema())
+
+    assert sorted(out["collections"]) == ["labs", "memory"]
+    # The route is published beside the collection it belongs to, in the document's own terms.
+    assert out["collections"]["memory"]["validate"] == "/api/v1/memory/validate"
+    assert "validate" not in out["collections"]
+    assert "validate" not in out["collections"]["labs"]
 
 
 def test_the_proposal_queue_names_the_propose_tool_rather_than_reading_as_off_limits(tmp_path):
@@ -1611,11 +1654,12 @@ def test_a_nested_write_object_keeps_its_own_fields_and_required_list(tmp_path):
     assert schedule["fields"]["every_days"]["minimum"] == 1
 
 
-def test_the_schedule_rules_ride_along_with_the_published_shape(tmp_path):
-    """The one field whose rules live in health-info's code rather than its document.
+def test_the_schedule_rules_are_read_from_the_published_shapes(tmp_path):
+    """The five medicine shapes are health-info's union, not a table beside this build.
 
-    Pins the answer's shape, not the numbers: a bound changed in that service's registry is
-    invisible from here, so only a contract test beside both tables can catch it.
+    Each shape carries its own discriminator, its own required list and the bounds of its
+    own fields, so a shape renamed upstream arrives differently on the next read instead of
+    being refused by a copy that went stale.
     """
     document = {
         "openapi": "3.1.0",
@@ -1637,20 +1681,50 @@ def test_the_schedule_rules_ride_along_with_the_published_shape(tmp_path):
                 "MedicationIn": {
                     "type": "object",
                     "properties": {
-                        "schedule": {"$ref": "#/components/schemas/ScheduleIn"},
+                        "schedule": {
+                            "anyOf": [
+                                {"$ref": "#/components/schemas/Schedule"},
+                                {"type": "null"},
+                            ]
+                        },
                     },
                 },
-                "ScheduleIn": {
+                "Schedule": {
+                    "oneOf": [
+                        {"$ref": "#/components/schemas/ScheduleDaily"},
+                        {"$ref": "#/components/schemas/ScheduleInterval"},
+                        {"$ref": "#/components/schemas/ScheduleWeekly"},
+                    ],
+                    "discriminator": {"propertyName": "type"},
+                },
+                "ScheduleDaily": {
                     "type": "object",
+                    "required": ["type"],
                     "properties": {
-                        "type": {"type": "string"},
-                        "every_days": {"type": "integer"},
-                        "days_of_week": {"type": "array", "items": {"type": "integer"}},
-                        "on_days": {"type": "integer"},
-                        "off_days": {"type": "integer"},
-                        "max_per_day": {"type": "integer"},
+                        "type": {"const": "daily"},
                         "times": {"type": "array", "items": {"type": "string"}},
-                        "with_food": {"type": "string"},
+                    },
+                },
+                "ScheduleInterval": {
+                    "type": "object",
+                    "required": ["type", "every_days"],
+                    "properties": {
+                        "type": {"const": "interval"},
+                        "every_days": {"type": "integer", "maximum": 365, "minimum": 1},
+                        "times": {"type": "array", "items": {"type": "string"}},
+                    },
+                },
+                "ScheduleWeekly": {
+                    "type": "object",
+                    "required": ["type", "days_of_week"],
+                    "properties": {
+                        "type": {"const": "weekly"},
+                        "days_of_week": {
+                            "type": "array",
+                            "items": {"type": "integer", "maximum": 7, "minimum": 1},
+                            "minItems": 1,
+                        },
+                        "times": {"type": "array", "items": {"type": "string"}},
                     },
                 },
             }
@@ -1663,14 +1737,78 @@ def test_the_schedule_rules_ride_along_with_the_published_shape(tmp_path):
     out = run(source.health_info_schema())
 
     schedule = out["collections"]["medications"]["creation"]["fields"]["schedule"]
-    assert schedule["rules"] == WRITE_RULES["medications"]["schedule"]
-    # Every type is answered, so none can be blessed with no required field named.
-    assert set(schedule["rules"]["required"]) == set(schedule["rules"]["types"])
-    # Every rule names a field the published shape carries, so no rule can go stale silently.
-    for required in schedule["rules"]["required"].values():
-        assert set(required) <= set(schedule["fields"])
-    assert set(schedule["rules"]["bounds"]) <= set(schedule["fields"])
-    assert set(schedule["rules"]["optional_on_every_type"]) <= set(schedule["fields"])
+    rules = schedule["rules"]
+    assert schedule["type"] == "object | null"
+    assert rules["types"] == ["daily", "interval", "weekly"]
+    assert rules["required"] == {
+        "daily": [],
+        "interval": ["every_days"],
+        "weekly": ["days_of_week"],
+    }
+    # Each shape keeps only its own fields, with the bounds that shape publishes.
+    assert list(rules["shapes"]["daily"]) == ["times"]
+    assert rules["shapes"]["interval"]["every_days"] == {
+        "type": "integer",
+        "maximum": 365,
+        "minimum": 1,
+    }
+    # Every rule names a field the published shape carries, so none can go stale silently.
+    for kind, needed in rules["required"].items():
+        assert set(needed) <= set(rules["shapes"][kind])
+    assert rules["optional_on_every_type"] == ["times"]
+
+
+def test_a_collection_read_loses_no_field_the_document_publishes(tmp_path):
+    """A write field that the digest quietly dropped is a field no caller can fill.
+
+    The shape is read one level deep on purpose, so the assertion is that every property of
+    the body is still there — not that the answer repeats each one verbatim.
+    """
+    document = {
+        "openapi": "3.1.0",
+        "paths": {
+            "/api/v1/memory": {
+                "post": {
+                    "requestBody": {
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/MemoryIn"}
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "components": {
+            "schemas": {
+                "MemoryIn": {
+                    "type": "object",
+                    "required": ["subject"],
+                    "properties": {
+                        "subject": {"type": "string", "max_length": 64},
+                        "statement": {"type": "string", "max_length": 280},
+                        "importance": {"type": "integer", "minimum": 1, "maximum": 5},
+                        "details": {
+                            "type": "object",
+                            "properties": {"where": {"type": "string"}},
+                        },
+                        "tags": {"type": "array", "items": {"type": "string"}},
+                    },
+                }
+            }
+        },
+    }
+    source = local_zone_source(
+        tmp_path, {"openapi.json": lambda request: httpx.Response(200, json=document)}
+    )
+
+    out = run(source.health_info_schema())
+
+    memory = out["collections"]["memory"]["creation"]
+    published = document["components"]["schemas"]["MemoryIn"]["properties"]
+    assert set(memory["fields"]) == set(published)
+    assert memory["required"] == ["subject"]
+    assert memory["fields"]["details"]["fields"] == {"where": {"type": "string"}}
 
 
 def test_vocabulary_publishes_the_metric_codes_a_measurement_must_pick_from(tmp_path):

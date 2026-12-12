@@ -207,5 +207,6 @@ Releasing is tag-driven and documented in [CONTRIBUTING.md](../CONTRIBUTING.md#r
 a bare `X.Y.Z` tag on a tested `main` commit starts
 [`.github/workflows/release.yml`](../.github/workflows/release.yml), which builds both
 platforms, verifies them, publishes to GHCR and creates the GitHub Release. The tag is
-the version the service reports; `pyproject.toml`'s `project.version` feeds package
-metadata only.
+the only version the service reports, through the `HEALTH_MCP_VERSION` build arg; a tree
+that was never tagged and deployed reports `0.0.0+unknown`, and `pyproject.toml`'s
+`project.version` is metadata only, never read at runtime.

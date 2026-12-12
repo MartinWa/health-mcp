@@ -101,20 +101,26 @@ to the running server.*
 
 ### Day
 
-The zone every date in this account's answers is a calendar date in. Blank keeps the
-deployment's `TZ`; a stored zone (`tz` in the document) wins over it, because one
-account's day is the more specific statement and `TZ` is only the fallback. It applies
-to every source at once — the cache is already per account, so nothing is left on the
-old day — and `get_status` names both: `timezone`, `timezone_source` and, when they
-differ, `environment_timezone`. A name that is not an IANA zone is refused at save.
+The zone every date in this account's answers is a calendar date in. A stored zone
+(`tz` in the document) wins over everything else, because one account's day is the most
+specific statement. Blank takes health-info's own zone for this account — the one its
+expected-dose grid and its adherence render in — and only falls back to the deployment's
+`TZ` when that service cannot be read or keeps no zone. It applies to every source at
+once — the cache is already per account, so nothing is left on the old day — and
+`get_status` is honest about what was used: `timezone` and `timezone_source`
+(`settings document`, `health-info account`, `environment` or `default`), plus
+`environment_timezone` when the deployment's `TZ` says something else. A name that is not
+an IANA zone is refused at save.
 
 health-info keeps a zone of its own per account, and its expected-dose grid and its
 adherence render in it, so `get_status` names that one too: `account_timezone`, with
-`timezone_note` saying which answer is bucketed in which zone when the two disagree. The
-two answers are not on one boundary: `get_medicine_logs` carries that account's grid and,
-from the same call, an `unlogged_today` counted by this server's day, and the note names
-both zones rather than implying the one. Bucketing a dose into our day while the grid
-says another is the mistake it exists to prevent.
+`timezone_note` saying which answer is bucketed in which zone when the two disagree. That
+is what a stored zone other than health-info's does — set `Pacific/Auckland` on an account
+whose service keeps `Europe/Berlin` and the two answers are not on one boundary:
+`get_medicine_logs` carries that account's grid and, from the same call, an
+`unlogged_today` counted by this server's day, and the note names both zones rather than
+implying the one. Bucketing a dose into our day while the grid says another is the
+mistake it exists to prevent.
 
 ### Categories
 
@@ -376,11 +382,25 @@ POST body — its fields, which are required, which nests what, and which collec
 `corrects_id` — while `health_info_rows` lists what is already stored, ids in hand.
 
 A probe is the cheap version of the same question: `fields` of `{"__probe__": true}`
-answers one collection's shape and the cross-field rules this build knows of it without
-posting anything. Send the row you mean to write beside it and a supplied `schedule` is
-checked against those rules rather than blessed: a type health-info does not publish
-comes back as `{"schedule": "member"}`, and a `cycle` with no `on_days` as
-`{"schedule.on_days": "required"}`. Any other key beside the probe is informational.
+answers one collection's shape and, for a field health-info publishes as a union, that
+union's own rules, without reading or posting anything. Send the row you mean to write
+beside it and every field of it is checked against that shape rather than blessed, all
+problems named at once: a `cycle` with no `on_days` comes back as `{"schedule.on_days":
+"required"}`, an unknown key as `{"medication_id": "unknown"}`, and a value outside its
+bound as `{"schedule.every_days": "range"}`, a weekday outside 1..7 as
+`{"schedule.days_of_week": "range"}`. It also runs what a write checks before sending —
+the metric code a `measurements` row names, a `corrects_id` the schema does not declare —
+so a row the probe refuses is a row the write would have refused, and costs no call.
+
+A row that survives those checks is a dry run, and `dry_run` says whose it was.
+`"health-info"` means the row went to that collection's own `/validate`: the create's
+checks, warnings and refusals, inside a transaction that is rolled back, so `accepted` is
+that service's verdict, `warnings` are its own words, and `would_create` the row a write
+would have stored. A refusal is carried untouched — `code`, `message`, `details`,
+`fields`, `allowed`, `required`, `unknown` — with `accepted: false`. An upstream that
+publishes no such route answers `dry_run: "local"`: the check is then this build's reading
+of the document, so a row it lets through can still be refused upstream. `created` is null
+either way, because a probe writes nothing.
 
 What belongs where: `memory` holds the agent's own conclusions, `symptoms` and
 `checkins` hold events, `measurements` holds numbers, and the rest follow health-info's

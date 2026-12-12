@@ -1,22 +1,20 @@
 """health-mcp: one MCP endpoint over personal health sources, read by GET."""
 
 import os
-from importlib.metadata import PackageNotFoundError, version
 
-# The release image carries the Git tag in HEALTH_MCP_VERSION (a Docker build arg
-# filled from the tag), so the running version names what was deployed even
-# though the package metadata is only bumped when a release is cut.
+# The release tag is the only version. The release image carries it in
+# HEALTH_MCP_VERSION, a Docker build arg filled from the tag, so what a deployment
+# reports is exactly what was tagged; the package metadata is not read at all,
+# because it is only bumped when a release is cut and would name a version nothing
+# was deployed from.
 VERSION_ENV = "HEALTH_MCP_VERSION"
+
+# A tree that was never deployed: no tag reached this process.
+UNKNOWN_VERSION = "0.0.0+unknown"
 
 
 def _resolve_version() -> str:
-    declared = os.environ.get(VERSION_ENV, "").strip()
-    if declared:
-        return declared
-    try:
-        return version("health-mcp")
-    except PackageNotFoundError:  # a source tree that was never installed
-        return "0.0.0+unknown"
+    return os.environ.get(VERSION_ENV, "").strip() or UNKNOWN_VERSION
 
 
 __version__ = _resolve_version()

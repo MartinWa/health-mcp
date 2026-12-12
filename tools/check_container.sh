@@ -21,9 +21,10 @@ cleanup() {
 trap cleanup EXIT
 
 # The release build stamps org.opencontainers.image.version; a local dev build has
-# no label, so the assertion below only runs when one is present. A stale
-# __version__ inside a tagged image is invisible otherwise: /healthz said 0.1.0 on
-# the 0.1.1 and 0.1.2 releases.
+# no label, so the assertion below only runs when one is present. The label is the
+# tag and so is HEALTH_MCP_VERSION, which /healthz reports: a Dockerfile that stops
+# plumbing the build arg says 0.0.0+unknown where it used to say the tag, and is
+# invisible without this comparison.
 image_version=$(docker image inspect "$image" \
   --format '{{ index .Config.Labels "org.opencontainers.image.version" }}' 2>/dev/null || true)
 
@@ -83,7 +84,7 @@ with urllib.request.urlopen("http://127.0.0.1:8000/healthz", timeout=5) as respo
 if expected_version and reported.get("version") != expected_version:
     print(
         f"FAIL: /healthz reports {reported.get('version')!r} but the image label is "
-        f"{expected_version!r}; the package version and the tag disagree",
+        f"{expected_version!r}; the reported version and the tag disagree",
         file=sys.stderr,
     )
     sys.exit(1)

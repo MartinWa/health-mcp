@@ -144,12 +144,16 @@ class StrongSource:
     ):
         self.settings = settings
         self.cache = cache
-        self.tz = settings.tz
         self._client = client or StrongDataClient(
             settings.strong_api_url or "",
             settings.strong_api_token.get_secret_value() if settings.strong_api_token else "",
         )
         self._owns_client = client is None
+
+    @property
+    def tz(self) -> str:
+        """The day this source buckets in, read per call: a zone adopted after it was built."""
+        return self.settings.tz
 
     async def close(self) -> None:
         if self._owns_client:

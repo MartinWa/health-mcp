@@ -248,6 +248,33 @@ def _account_timezone(bundle: dict[str, Any]) -> str | None:
     return zone if isinstance(zone, str) and zone else None
 
 
+async def _adopt_account_timezone(settings: Settings, sources: Mapping[str, Source]) -> None:
+    """Make health-info's zone for this account the day, where nothing named one.
+
+    Both answers then bucket a dose into the same day instead of disagreeing about the
+    boundary. An explicit zone always wins, so the read is skipped entirely when one is
+    configured, and a service that cannot be reached leaves the fallback in place:
+    `get_status` names which zone is in use either way.
+    """
+    if settings.timezone_configured():
+        return
+    records = sources.get("records")
+    if not isinstance(records, RecordsSource):
+        return
+    try:
+        status = await records.status()
+    except Exception:
+        return
+    if status.get("ok") is False:
+        # The same short circuit a status answer uses: an unwell service is not asked.
+        return
+    try:
+        block = _summary_block(await records.summary())
+    except Exception:
+        return
+    settings.adopt_account_timezone(_account_timezone(block))
+
+
 def _clip(value: Any) -> Any:
     """Cut every free-text field of a profile answer at `PROFILE_TEXT_LIMIT` characters."""
     if isinstance(value, str):
@@ -695,6 +722,9 @@ async def merged_blood_pressure(
     truncated: set[str] = set()
     failed: dict[str, str] = {}
     clamped: dict[str, Any] = {}
+    # One day boundary for the whole answer: a zone adopted between two reads of the setting
+    # would filter days in one zone and bucket them in another.
+    tz = settings.tz
     for name in holders:
         source = sources[name]
         reader: Any = getattr(source, "blood_pressure_panels", None)
@@ -705,9 +735,7 @@ async def merged_blood_pressure(
             call: Any = reader(start_date, end_date)
             fetched, capped, note = await call
             panels[name] = [
-                pair
-                for pair in _panel_pairs(fetched, settings.tz)
-                if start_date <= pair[0] <= end_date
+                pair for pair in _panel_pairs(fetched, tz) if start_date <= pair[0] <= end_date
             ]
         except Exception as exc:
             failed[name] = str(exc) or type(exc).__name__
@@ -733,7 +761,7 @@ async def merged_blood_pressure(
         for day, panel in panels.get(name) or ()
         if owner.get(day) == name
     ]
-    out = A.blood_pressure(kept, settings.tz, start_date, end_date)
+    out = A.blood_pressure(kept, tz, start_date, end_date)
     used = [name for name in considered if name in panels and name in set(owner.values())]
     out["source"] = used[0] if len(used) == 1 else "merged"
     out["sources_used"] = used
@@ -1711,14 +1739,29 @@ def health_info_create_tool(sources: Mapping[str, Source], settings: Settings) -
         is the body each collection accepts, and `health_info_rows` lists what is already
         there with every id. A probe costs no write and no guessed field: send `fields` as
         `{"__probe__": true}` and the answer is that collection's `required` fields, its
-        `fields` and the cross-field `rules` this build knows of it, with `outcome: probed`
-        and `created` null. Send the row you mean to write beside the probe and a supplied
-        `schedule` is checked against those rules rather than blessed: a type health-info does
-        not publish is refused here, naming the field. An unknown field or a mismatched unit
-        comes back as a 422 naming the field, which is worth acting on. A value from a closed
-        set — an event kind, an injury status — is whatever `get_vocabulary` lists for that
-        field, through its `write_fields` pairing; read it rather than guess a value and pay a
-        `422`. A `measurements` row is `metric` + `value` in the metric's own unit, or a
+        `fields`, and the `rules` of any field that service publishes as a union — its
+        `types`, what each shape requires beside its `type`, and that shape's own fields —
+        with `outcome: probed` and `created` null. Send the row you mean to write beside the
+        probe and every field of it is checked here against that shape rather than blessed,
+        each problem named at once: a missing required field, an unknown key, a value outside a
+        closed set or a bound, an array entry outside its own bound, a schedule type
+        health-info does not publish — and then the checks a write runs before sending, so a
+        `measurements` row names a metric code that service lists and a `corrects_id` only
+        where the schema declares one. A row those checks let through is then asked of
+        health-info's own dry run, which runs a create's checks and stores nothing:
+        `dry_run: "health-info"` says that is where the verdict came from, `accepted` is the
+        verdict, `warnings` are that service's own and `would_create` is the row a write would
+        have stored. A refused row answers with that service's `422` unchanged — its `code`,
+        `message`, `details`, `fields`, `allowed`, `required` and `unknown` — and `accepted:
+        false`, so nothing has to be guessed from a message. Where that service publishes no
+        dry run, `dry_run: "local"` says the check was this build's reading of the document
+        alone, and a row it lets through can still be refused upstream. `created` is null on
+        every one of these: a probe writes nothing either way. An unknown field or a
+        mismatched unit on a real write comes back as a 422 naming the field, which is worth
+        acting on. A value from a closed set — an event kind, an injury status — is whatever
+        `get_vocabulary` lists for that field, through its `write_fields` pairing; read it
+        rather than guess a value and pay a `422`. A `measurements` row is `metric` + `value`
+        in the metric's own unit, or a
         blood-pressure panel: `metric: "blood_pressure"` with `components: {systolic,
         diastolic}`, optional `pulse`, and no `value`. A metric code health-info does not
         list, or one whose use carries neither `log` nor `panel` for the shape you send, is
@@ -1988,6 +2031,9 @@ def create_server(
 
     @asynccontextmanager
     async def lifespan(_: FastMCP) -> AsyncIterator[None]:
+        # Before the first call: a zone nothing named comes from health-info's own answer
+        # for this account, and every source reads `settings.tz` per call so it follows.
+        await _adopt_account_timezone(settings, built)
         try:
             yield
         finally:
@@ -2275,6 +2321,9 @@ def create_server(
         )
         next_plan = registry.plan_sources(fresh)
         rebuilt = registry.build_sources(fresh, cache_store, plan=next_plan)
+        # A save can clear the zone, and health-info's own for this account applies again;
+        # read before the field copy below, which is what carries it onto the live settings.
+        await _adopt_account_timezone(fresh, rebuilt)
         dropped = [source for name, source in built.items() if rebuilt.get(name) is not source]
         built.clear()
         built.update(rebuilt)
