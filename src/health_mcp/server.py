@@ -1928,7 +1928,8 @@ def health_info_propose_tool(sources: Mapping[str, Source], settings: Settings) 
             return {
                 "error": (
                     f"row_id is {row_id}: rows are numbered from 1, and health-info refuses "
-                    "a lower id with a 422 rather than costing this call a round trip"
+                    "a lower id with a 422, so this one is refused here rather than costing a "
+                    "round trip for the same answer"
                 ),
                 "status": 422,
                 "code": "local_validation",
