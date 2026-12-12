@@ -55,8 +55,9 @@ CMD ["python", "-m", "health_mcp.server"]
 FROM python-base AS runtime
 
 # The release workflow passes the Git tag, so the image reports exactly what was tagged.
-# No default: a build given no tag reports `0.0.0+unknown` rather than a version nothing
-# was released under, because the installed package metadata is only bumped per release.
+# No default: `.git` is not in the build context, so the image has no repository to read a
+# tag from either, and a build given none reports `0.0.0+unknown` rather than a version
+# nothing was released under.
 ARG HEALTH_MCP_VERSION=
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
