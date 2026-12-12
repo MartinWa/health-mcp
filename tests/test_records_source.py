@@ -1378,8 +1378,8 @@ def test_an_openapi_document_is_digested_into_the_write_surface(tmp_path):
                     "type": "object",
                     "required": ["subject", "statement"],
                     "properties": {
-                        "subject": {"type": "string", "max_length": 64},
-                        "statement": {"type": "string", "max_length": 280},
+                        "subject": {"type": "string", "maxLength": 64},
+                        "statement": {"type": "string", "maxLength": 280},
                         "importance": {
                             "anyOf": [{"type": "integer"}, {"type": "null"}],
                             "default": 3,
@@ -1412,6 +1412,49 @@ def test_an_openapi_document_is_digested_into_the_write_surface(tmp_path):
     assert "creation" not in labs
     # A detail route is not a collection.
     assert "memory/{id}" not in out["collections"]
+
+
+def test_a_collections_dry_run_is_a_route_rather_than_a_collection(tmp_path):
+    """`/memory/validate` sits one level under its collection: it is that POST's dry run."""
+    document = {
+        "openapi": "3.1.0",
+        "paths": {
+            "/api/v1/memory": {
+                "get": {"operationId": "list_memory"},
+                "post": {
+                    "requestBody": {
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/MemoryIn"}
+                            }
+                        }
+                    }
+                },
+            },
+            "/api/v1/memory/validate": {"post": {"operationId": "validate_memory"}},
+            "/api/v1/labs": {"get": {"operationId": "list_labs"}},
+        },
+        "components": {
+            "schemas": {
+                "MemoryIn": {
+                    "type": "object",
+                    "required": ["statement"],
+                    "properties": {"statement": {"type": "string"}},
+                }
+            }
+        },
+    }
+    source = local_zone_source(
+        tmp_path, {"openapi.json": lambda request: httpx.Response(200, json=document)}
+    )
+
+    out = run(source.health_info_schema())
+
+    assert sorted(out["collections"]) == ["labs", "memory"]
+    # The route is published beside the collection it belongs to, in the document's own terms.
+    assert out["collections"]["memory"]["validate"] == "/api/v1/memory/validate"
+    assert "validate" not in out["collections"]
+    assert "validate" not in out["collections"]["labs"]
 
 
 def test_the_proposal_queue_names_the_propose_tool_rather_than_reading_as_off_limits(tmp_path):

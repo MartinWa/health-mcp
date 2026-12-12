@@ -1,9 +1,10 @@
-"""Writes into health-info: one retry rule, one refusal rule, one call site."""
+"""Writes into health-info: one retry rule, one refusal rule, one dry run that writes nothing."""
 
 from __future__ import annotations
 
 import asyncio
 import copy
+import json
 import sys
 from typing import Any
 
@@ -1054,7 +1055,7 @@ MEDICATIONS_IN = {
                 "type": "object",
                 "required": ["substance"],
                 "properties": {
-                    "substance": {"type": "string"},
+                    "substance": {"type": "string", "maxLength": 320},
                     "strength": {"anyOf": [{"type": "number"}, {"type": "null"}]},
                     "schedule": {
                         "anyOf": [
@@ -1168,6 +1169,238 @@ MEDICATIONS_IN = {
         }
     },
 }
+
+# The same document with the dry run health-info publishes beside a collection's POST: the probe
+# sends a row only where the document names the route, so the two documents answer differently.
+MEDICATIONS_VALIDATE = "/api/v1/medications/validate"
+MEASUREMENTS_VALIDATE = "/api/v1/measurements/validate"
+MEDICATIONS_IN_WITH_VALIDATE = {
+    **MEDICATIONS_IN,
+    "paths": {
+        **MEDICATIONS_IN["paths"],
+        MEDICATIONS_VALIDATE: {"post": {"operationId": "validate_medication"}},
+        MEASUREMENTS_VALIDATE: {"post": {"operationId": "validate_measurement"}},
+    },
+}
+VALIDATED_ROW = {
+    "contract_version": "1.0",
+    "generated_at": "2026-12-01T00:00:00Z",
+    "registry_version": 1,
+    "item": {"id": 91, "substance": "synthetic"},
+    "warnings": ["synthetic warning"],
+}
+
+
+def validate_source(tmp_path, answer, *, sent, writes):
+    """A source whose document publishes the dry run, with the collection's own POST recorded.
+
+    `sent` collects every dry run as `(method, path, body, key)` and `writes` every call to the
+    collection's own POST, so an answer can prove that nothing was written and that the row
+    travelled to the dry run alone. `answer` is a response, or a callable taking the request.
+    """
+
+    def dry(request: httpx.Request) -> httpx.Response:
+        sent.append(
+            (
+                request.method,
+                request.url.path,
+                request.content,
+                request.headers.get("Idempotency-Key"),
+            )
+        )
+        return answer(request) if callable(answer) else answer
+
+    def write(request: httpx.Request) -> httpx.Response:
+        writes.append((request.method, request.url.path))
+        return httpx.Response(201, json=ROW, headers={"location": "x"})
+
+    return source_with(
+        tmp_path,
+        {
+            "openapi.json": MEDICATIONS_IN_WITH_VALIDATE,
+            MEDICATIONS_VALIDATE: dry,
+            MEASUREMENTS_VALIDATE: dry,
+            "medications": write,
+            "measurements": write,
+        },
+    )
+
+
+def test_a_probe_with_a_row_asks_health_infos_own_dry_run(tmp_path, monkeypatch):
+    """A row the local check blesses goes to the service that would refuse it, and says so."""
+    monkeypatch.chdir(tmp_path)
+    write_settings({"writes": {"collections": ["medications"]}})
+    settings = load_settings(owner())
+    sent: list[tuple[str, str, bytes, str | None]] = []
+    writes: list[tuple[str, str]] = []
+    source = validate_source(
+        tmp_path, httpx.Response(200, json=VALIDATED_ROW), sent=sent, writes=writes
+    )
+
+    out = run(
+        health_info_create_tool({"records": source}, settings)(
+            {"__probe__": True, "substance": "synthetic"},
+            "medications",
+            idempotency_key="probe-attempt-1",
+        )
+    )
+
+    assert [(method, path) for method, path, _body, _key in sent] == [
+        ("POST", MEDICATIONS_VALIDATE)
+    ]
+    assert sent[0][3] == "probe-attempt-1"
+    assert writes == []
+    assert out["outcome"] == "probed"
+    assert out["created"] is None
+    assert out["dry_run"] == "health-info"
+    assert out["accepted"] is True
+    assert out["warnings"] == ["synthetic warning"]
+    assert out["would_create"]["id"] == 91
+    assert out["checked"] is True
+    assert "wrote nothing" in out["check"]
+
+
+def test_the_probe_marker_never_reaches_the_wire(tmp_path, monkeypatch):
+    """`__probe__` is this server's marker: the row that travels is the row alone."""
+    monkeypatch.chdir(tmp_path)
+    write_settings({"writes": {"collections": ["medications"]}})
+    settings = load_settings(owner())
+    sent: list[tuple[str, str, bytes, str | None]] = []
+    writes: list[tuple[str, str]] = []
+    source = validate_source(
+        tmp_path, httpx.Response(200, json=VALIDATED_ROW), sent=sent, writes=writes
+    )
+
+    run(
+        health_info_create_tool({"records": source}, settings)(
+            {"__probe__": True, "substance": "synthetic"}, "medications"
+        )
+    )
+
+    assert len(sent) == 1
+    assert b"__probe__" not in sent[0][2]
+    assert json.loads(sent[0][2]) == {"substance": "synthetic"}
+
+
+def test_a_dry_run_refusal_is_the_upstream_error_untouched(tmp_path, monkeypatch):
+    """The dry run's own `422` is carried as that service wrote it, and nothing is written."""
+    monkeypatch.chdir(tmp_path)
+    write_settings({"writes": {"collections": ["medications"]}})
+    settings = load_settings(owner())
+    refused = {
+        "contract_version": "1.0",
+        "generated_at": "2026-12-01T00:00:00Z",
+        "registry_version": 1,
+        "error": {
+            "code": "validation_error",
+            "message": "a schedule this service refuses",
+            "details": ["schedule.on_days"],
+            "allowed": None,
+            "required": ["substance"],
+            "unknown": ["medication_id"],
+            "fields": {"schedule.on_days": "required"},
+        },
+    }
+    sent: list[tuple[str, str, bytes, str | None]] = []
+    writes: list[tuple[str, str]] = []
+    source = validate_source(tmp_path, httpx.Response(422, json=refused), sent=sent, writes=writes)
+
+    out = run(
+        health_info_create_tool({"records": source}, settings)(
+            {"__probe__": True, "substance": "synthetic"}, "medications"
+        )
+    )
+
+    # One call, and it is the dry run: no row was posted to the collection itself.
+    assert [path for _method, path, _body, _key in sent] == [MEDICATIONS_VALIDATE]
+    assert writes == []
+    assert out["outcome"] == "refused"
+    assert out["created"] is None
+    assert out["dry_run"] == "health-info"
+    assert out["accepted"] is False
+    assert out["status"] == 422
+    assert out["code"] == "validation_error"
+    assert out["message"] == "a schedule this service refuses"
+    assert out["details"] == ["schedule.on_days"]
+    assert out["required"] == ["substance"]
+    assert out["unknown"] == ["medication_id"]
+    # `fields` is the one key this side builds, and upstream's own tells win inside it; the raw
+    # lists above are untouched beside it, so a caller can read either.
+    assert out["fields"] == {
+        "schedule.on_days": "required",
+        "substance": "required",
+        "medication_id": "unknown",
+    }
+
+
+def test_a_dry_run_that_cannot_be_completed_claims_no_write(tmp_path, monkeypatch):
+    """A `5xx` from the dry run is not a row anywhere: the answer says nothing was written."""
+    monkeypatch.chdir(tmp_path)
+    write_settings({"writes": {"collections": ["medications"]}})
+    settings = load_settings(owner())
+    sent: list[tuple[str, str, bytes, str | None]] = []
+    writes: list[tuple[str, str]] = []
+    outage = httpx.Response(
+        503, json={"error": {"code": "unavailable", "message": "synthetic outage"}}
+    )
+    source = validate_source(tmp_path, outage, sent=sent, writes=writes)
+
+    out = run(
+        health_info_create_tool({"records": source}, settings)(
+            {"__probe__": True, "substance": "synthetic"}, "medications"
+        )
+    )
+
+    assert writes == []
+    assert out["outcome"] == "refused"
+    assert out["created"] is None
+    assert out["dry_run"] == "health-info"
+    assert out["accepted"] is False
+    assert out["status"] == 503
+
+
+def test_a_dry_run_asks_about_the_row_a_create_would_send(tmp_path, monkeypatch):
+    """A `measurements` row travels with its metric code resolved, exactly as a write sends it."""
+    monkeypatch.chdir(tmp_path)
+    write_settings({"writes": {"collections": ["measurements"]}})
+    settings = load_settings(owner())
+    sent: list[tuple[str, str, bytes, str | None]] = []
+    writes: list[tuple[str, str]] = []
+    source = validate_source(
+        tmp_path, httpx.Response(200, json=VALIDATED_ROW), sent=sent, writes=writes
+    )
+
+    run(
+        health_info_create_tool({"records": source}, settings)(
+            {"__probe__": True, "metric": "WEIGHT", "value": 80}, "measurements"
+        )
+    )
+
+    assert [path for _method, path, _body, _key in sent] == [MEASUREMENTS_VALIDATE]
+    assert json.loads(sent[0][2]) == {"metric": "body_weight", "value": 80}
+
+
+def test_a_probe_of_the_marker_alone_asks_for_nothing(tmp_path, monkeypatch):
+    """The shape alone is a local answer: with the route published, it is still not called."""
+    monkeypatch.chdir(tmp_path)
+    write_settings({"writes": {"collections": ["medications"]}})
+    settings = load_settings(owner())
+    sent: list[tuple[str, str, bytes, str | None]] = []
+    writes: list[tuple[str, str]] = []
+    source = validate_source(
+        tmp_path, httpx.Response(200, json=VALIDATED_ROW), sent=sent, writes=writes
+    )
+
+    out = run(
+        health_info_create_tool({"records": source}, settings)({"__probe__": True}, "medications")
+    )
+
+    assert out["outcome"] == "probed"
+    assert out["checked"] is False
+    assert "dry_run" not in out
+    assert "accepted" not in out
+    assert sent == []
+    assert writes == []
 
 
 def test_a_probe_answers_the_shape_without_sending_a_row(tmp_path, monkeypatch):
@@ -1370,6 +1603,9 @@ def test_a_probe_of_a_row_the_shape_accepts_says_the_check_is_local(tmp_path, mo
     assert out["outcome"] == "probed"
     assert out["checked"] is True
     assert "can still be refused upstream" in out["check"]
+    # The document publishes no dry run, so the answer says which check this was.
+    assert out["dry_run"] == "local"
+    assert "accepted" not in out
 
 
 def test_a_probe_refuses_a_measurement_metric_health_info_does_not_list(tmp_path, monkeypatch):
@@ -1419,6 +1655,87 @@ def test_a_probe_checks_an_array_entry_and_its_length(tmp_path, monkeypatch, sch
 
     assert out["outcome"] == "refused"
     assert out["fields"] == {field: code}
+
+
+def test_a_probe_refuses_a_string_past_the_length_the_document_publishes(tmp_path, monkeypatch):
+    """OpenAPI spells a ceiling `maxLength`, and a bound dropped on the way in refuses nothing."""
+    monkeypatch.chdir(tmp_path)
+    write_settings({"writes": {"collections": ["medications"]}})
+    settings = load_settings(owner())
+    source = source_with(tmp_path, {"openapi.json": MEDICATIONS_IN})
+
+    out = run(
+        health_info_create_tool({"records": source}, settings)(
+            {"__probe__": True, "substance": "s" * 400}, "medications"
+        )
+    )
+
+    assert out["outcome"] == "refused"
+    assert out["fields"] == {"substance": "too_long"}
+
+
+def test_a_probe_refuses_a_boolean_where_the_shape_names_a_number(tmp_path, monkeypatch):
+    """Python reads `true` as a number; JSON does not, and health-info would refuse it."""
+    monkeypatch.chdir(tmp_path)
+    write_settings({"writes": {"collections": ["medications"]}})
+    settings = load_settings(owner())
+    source = source_with(tmp_path, {"openapi.json": MEDICATIONS_IN})
+
+    out = run(
+        health_info_create_tool({"records": source}, settings)(
+            {"__probe__": True, "substance": "synthetic", "strength": True}, "medications"
+        )
+    )
+
+    assert out["outcome"] == "refused"
+    assert out["fields"] == {"strength": "type"}
+
+
+def test_a_probe_refuses_an_undeclared_type_on_a_plain_nested_object(tmp_path, monkeypatch):
+    """A union uses `type` to pick a branch; a plain object is not excused an unknown key."""
+    monkeypatch.chdir(tmp_path)
+    write_settings({"writes": {"collections": ["notes"]}})
+    settings = load_settings(owner())
+    document = {
+        "openapi": "3.1.0",
+        "paths": {
+            "/api/v1/notes": {
+                "post": {
+                    "requestBody": {
+                        "content": {
+                            "application/json": {"schema": {"$ref": "#/components/schemas/NoteIn"}}
+                        }
+                    }
+                }
+            }
+        },
+        "components": {
+            "schemas": {
+                "NoteIn": {
+                    "type": "object",
+                    "required": ["text"],
+                    "properties": {
+                        "text": {"type": "string"},
+                        "meta": {
+                            "type": "object",
+                            "properties": {"mood": {"type": "string"}},
+                        },
+                    },
+                }
+            }
+        },
+    }
+    source = source_with(tmp_path, {"openapi.json": document})
+
+    out = run(
+        health_info_create_tool({"records": source}, settings)(
+            {"__probe__": True, "text": "synthetic", "meta": {"mood": "flat", "type": "weekly"}},
+            "notes",
+        )
+    )
+
+    assert out["outcome"] == "refused"
+    assert out["fields"] == {"meta.type": "unknown"}
 
 
 def test_a_probe_flag_that_is_false_is_forwarded_rather_than_answered(tmp_path):

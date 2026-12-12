@@ -383,16 +383,24 @@ POST body — its fields, which are required, which nests what, and which collec
 
 A probe is the cheap version of the same question: `fields` of `{"__probe__": true}`
 answers one collection's shape and, for a field health-info publishes as a union, that
-union's own rules, without posting anything. Send the row you mean to write beside it and
-every field of it is checked against that shape rather than blessed, all problems named at
-once: a `cycle` with no `on_days` comes back as `{"schedule.on_days": "required"}`, an
-unknown key as `{"medication_id": "unknown"}`, and a value outside its bound as
-`{"schedule.every_days": "range"}`, a weekday outside 1..7 as `{"schedule.days_of_week":
-"range"}`. It also runs what a write checks before sending — the metric code a
-`measurements` row names, a `corrects_id` the schema does not declare — so a row the probe
-refuses is a row the write would have refused. The answer says `checked: true` because the
-check is this build's reading of health-info's document and not that service's word, so a
-row it lets through can still be refused upstream.
+union's own rules, without reading or posting anything. Send the row you mean to write
+beside it and every field of it is checked against that shape rather than blessed, all
+problems named at once: a `cycle` with no `on_days` comes back as `{"schedule.on_days":
+"required"}`, an unknown key as `{"medication_id": "unknown"}`, and a value outside its
+bound as `{"schedule.every_days": "range"}`, a weekday outside 1..7 as
+`{"schedule.days_of_week": "range"}`. It also runs what a write checks before sending —
+the metric code a `measurements` row names, a `corrects_id` the schema does not declare —
+so a row the probe refuses is a row the write would have refused, and costs no call.
+
+A row that survives those checks is a dry run, and `dry_run` says whose it was.
+`"health-info"` means the row went to that collection's own `/validate`: the create's
+checks, warnings and refusals, inside a transaction that is rolled back, so `accepted` is
+that service's verdict, `warnings` are its own words, and `would_create` the row a write
+would have stored. A refusal is carried untouched — `code`, `message`, `details`,
+`fields`, `allowed`, `required`, `unknown` — with `accepted: false`. An upstream that
+publishes no such route answers `dry_run: "local"`: the check is then this build's reading
+of the document, so a row it lets through can still be refused upstream. `created` is null
+either way, because a probe writes nothing.
 
 What belongs where: `memory` holds the agent's own conclusions, `symptoms` and
 `checkins` hold events, `measurements` holds numbers, and the rest follow health-info's

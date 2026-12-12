@@ -59,7 +59,7 @@ LEGACY_SETTINGS_FILE = "data/settings.json"
 DEFAULT_USER_VARIABLE = "HEALTH_MCP_USER"
 SECRET_KEY_MIN_LENGTH = 32
 # The `timezone_source` of a zone health-info keeps for the account: it is the day the
-# server uses when neither the settings document nor the deployment's `TZ` names one.
+# server uses when the settings document names none, over the deployment's `TZ`.
 ACCOUNT_ZONE_SOURCE = "health-info account"
 ENCRYPTION_KEYS_VARIABLE = "HEALTH_MCP_ENCRYPTION_KEYS"
 GENERATE_ENCRYPTION_KEY = (
@@ -890,9 +890,9 @@ def load_settings(user: Any) -> Settings:
     source at all — not its url, not its token. `read_setting` is not consulted for a source
     field, so a token's `_FILE` companion is never read either. Every other field uses the
     environment first, except `tz`: the account's own zone is the more specific statement,
-    so a document that names one wins and `TZ` is only the default it falls back to. Where
-    neither names one, `adopt_account_timezone` takes health-info's zone once the server can
-    read it, which is why `tz` and `_tz_source` are readable before that happens.
+    so a document that names one wins, and health-info's zone for the account outranks the
+    deployment's `TZ`, which is only the last resort. That is why `tz` and `_tz_source` stay
+    readable before `adopt_account_timezone` replaces them.
     """
     document = read_settings(user)
     overrides = _environment_overrides()

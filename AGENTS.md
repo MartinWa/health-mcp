@@ -21,8 +21,10 @@ Instructions for automated agents working in this repository.
   real workout/medicine values or fixtures derived from them. Examples and tests
   must be synthetic.
 - Reads are `GET` everywhere, and that is a property of this repository rather than of
-  the upstream APIs: `sources/` reads with `GET` only, except the two `post` call sites
-  in `sources/records.py`, and `tests/test_sources_readonly.py` fails the build if that
+  the upstream APIs: `sources/` reads with `GET` only, except the three `post` call sites
+  in `sources/records.py` — the row, the proposal, and the probe's dry run, which posts a
+  row to health-info's `/validate` and writes nothing — and
+  `tests/test_sources_readonly.py` fails the build if that
   changes. The one write verb is `post`, reached only from
   `health_info_create` and `health_info_propose` via `sources/records.py`; the first
   creates a row in a collection the settings document enables, the second queues one

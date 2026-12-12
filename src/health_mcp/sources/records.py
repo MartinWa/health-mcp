@@ -8,6 +8,10 @@ when the settings document enables writes: it never updates and never deletes, a
 
 The scheduling grid for expected doses and adherence lives there too, so this
 module asks that service instead of re-deriving a second answer.
+
+A probe writes nothing: it sends the row a caller means to write to that collection's own
+`/validate`, which runs a create's checks and rolls them back, so the verdict is that
+service's rather than this module's reading of its document.
 """
 
 from __future__ import annotations
@@ -175,6 +179,20 @@ CORRECTING_COLLECTIONS: frozenset[str] = frozenset(
 # WRITE_COLLECTIONS, and `allowed_here` alone would read as nothing writing there at all.
 PROPOSAL_COLLECTION = "proposals"
 
+# The child route a collection publishes beside its own POST for a dry run: the create's body,
+# its key, its checks and its refusals, inside a transaction it rolls back. The segment is the
+# only thing named here; the path is read from the document, so an upstream that publishes none
+# keeps the probe's check local instead of being sent a route that does not exist.
+DRY_RUN_SEGMENT = "validate"
+# What a probe answers a supplied row with: the service's own verdict, or this side's reading of
+# the document when that service publishes no such route.
+DRY_RUN_SERVICE = "health-info"
+DRY_RUN_LOCAL = "local"
+# The parts of health-info's own `error` object that this side does not derive. `code` and
+# `fields` come through every refusal; these travel untouched beside them, so a caller reads
+# what that service said rather than a summary of it.
+REFUSAL_DETAIL_KEYS: tuple[str, ...] = ("message", "details", "allowed", "required", "unknown")
+
 # What a `measurements` row must carry, said once: the probe answers it instead of a field
 # list alone, and the local refusal before a POST is the same sentence.
 MEASUREMENT_METRIC_NOTE = (
@@ -201,13 +219,23 @@ JSON_TYPES: dict[str, Any] = {
     "object": dict,
 }
 
+# OpenAPI states a length bound in camelCase and this module carries it in snake_case, so a
+# document written either way brings the bound it published rather than dropping it.
+BOUNDS: dict[str, str] = {
+    "maxLength": "max_length",
+    "minLength": "min_length",
+    "minItems": "min_items",
+    "maxItems": "max_items",
+}
+BOUND_NAMES = frozenset(("enum", "maximum", "minimum", *BOUNDS.values()))
+
 
 def _typed(value: Any, kind: str) -> bool:
-    """Whether a JSON value is that type; `true` is not an integer, whatever Python says."""
+    """Whether a JSON value is that type; `true` is no number, whatever Python says."""
     expected = JSON_TYPES.get(kind)
     if expected is None:
         return True
-    if kind == "integer" and isinstance(value, bool):
+    if kind in ("integer", "number") and isinstance(value, bool):
         return False
     return isinstance(value, expected)
 
@@ -257,7 +285,8 @@ def _nested_problems(name: str, spec: dict[str, Any], value: Any) -> dict[str, s
     if not isinstance(value, dict):
         return {}
     rules = spec.get("rules")
-    if isinstance(rules, dict):
+    union = isinstance(rules, dict)
+    if union:
         kind = str(value.get("type"))
         shapes = rules.get("shapes")
         fields = shapes.get(kind) if isinstance(shapes, dict) else None
@@ -279,7 +308,9 @@ def _nested_problems(name: str, spec: dict[str, Any], value: Any) -> dict[str, s
             if problem is not None:
                 problems[f"{name}.{inner}"] = problem
     for inner in value:
-        if inner != "type" and inner not in fields:
+        # Only a union uses `type` as a discriminator; on a plain object it is a field like
+        # any other, so one the shape does not declare is the unknown key it is.
+        if inner not in fields and not (union and inner == "type"):
             problems[f"{name}.{inner}"] = "unknown"
     return problems
 
@@ -806,7 +837,7 @@ class RecordsSource:
 
         Every answer carries `outcome`: `created` with the row it stored, `refused` when
         nothing was stored, `unanswered` when the row may be there with its answer lost, and
-        `probed` for a `__probe__` call, which sends nothing. `created` is null on every one
+        `probed` for a `__probe__` call, which writes nothing. `created` is null on every one
         but the first, so a caller reads one key instead of inferring success from the rest.
 
         `idempotency_key` names one attempt, and health-info answers the row that attempt
@@ -814,12 +845,14 @@ class RecordsSource:
         is there — with `replayed: true` beside it, so "did it land" never needs a second key.
         A `200` without a key proves nothing about a replay and answers no `replayed` key.
 
-        A `__probe__` in `fields` is answered here rather than forwarded: health-info knows no
-        such field, so posting one only proved the field was not the one that failed.
+        A `__probe__` in `fields` is answered here rather than forwarded: that service knows no
+        such field, so posting one only proved the field was not the one that failed. A probe
+        that carries a row sends that row — and only that row — to the collection's own dry
+        run, which is where `accepted` comes from.
         """
         if fields.get("__probe__") is True:
             try:
-                return await self._probe(collection, fields)
+                return await self._probe(collection, fields, idempotency_key)
             except Exception as exc:
                 return self._write_error(exc, sent=False)
         try:
@@ -886,18 +919,25 @@ class RecordsSource:
             answer["replayed"] = True
         return answer
 
-    async def _probe(self, collection: str, fields: dict[str, Any] | None = None) -> dict[str, Any]:
-        """What one collection accepts, without sending a row to find out.
+    async def _probe(
+        self,
+        collection: str,
+        fields: dict[str, Any] | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """What one collection accepts, and what it would say about one row.
 
         The field list is health-info's own write schema, and a field it publishes as a
         discriminated union is answered with that union's `rules` beside it: the shapes it
         accepts, what each one requires, and the bounds of its own fields.
 
-        `fields` is the probe call's own body apart from `__probe__`. A row sent there is
-        checked against that shape and refused by name rather than blessed, which is what a
-        probe is for; a probe that carries none answers the shape alone. The check is this
-        side's reading of the document, so a row it lets through can still be refused
-        upstream, and it says that where it answers one.
+        `fields` is the probe call's own body apart from `__probe__`, and only a row is ever
+        sent upstream, never the marker. A row is checked here first — the shape, and then the
+        checks a write runs before sending — so a row this side would refuse costs no round
+        trip. One it lets through goes to that collection's own dry run where the document
+        publishes one: `dry_run` says whose verdict the answer carries and `accepted` is that
+        verdict, which stays absent where the check stayed local. `created` is null on every
+        one of them, because nothing was written either way.
         """
         document = await self._document("openapi.json")
         try:
@@ -914,13 +954,15 @@ class RecordsSource:
         problems = _row_problems(creation, supplied) if creation and supplied else {}
         if problems:
             raise _row_refusal(collection, problems, creation)
-        if supplied:
+        body = dict(supplied)
+        if body:
             # The checks a real write runs besides the shape, so a probe cannot answer green
-            # for a row this side would refuse before sending it.
-            if "corrects_id" in supplied:
+            # for a row this side would refuse before sending it. The body is what a create
+            # would send, so the dry run is asked about the same row.
+            if "corrects_id" in body:
                 await self._require_correctable(collection)
             if collection == "measurements":
-                await self._measurement_body(dict(supplied))
+                body = await self._measurement_body(body)
         answer: dict[str, Any] = {
             "outcome": "probed",
             "collection": collection,
@@ -946,7 +988,58 @@ class RecordsSource:
             )
         if collection == "measurements":
             answer["metric"] = MEASUREMENT_METRIC_NOTE
+        route = entry.get("validate") if supplied else None
+        if route is None:
+            if supplied:
+                answer["dry_run"] = DRY_RUN_LOCAL
+            return answer
+        # The document names its own paths and the client prefixes `/api/v1/` to a collection's
+        # bare name, so what is asked is that name plus the segment below the collection root.
+        root = str(entry.get("path") or "")
+        segment = str(route)[len(root) :].lstrip("/")
+        answer.update(await self._dry_run(f"{collection}/{segment}", body, idempotency_key))
         return answer
+
+    async def _dry_run(
+        self,
+        route: str,
+        body: dict[str, Any],
+        idempotency_key: str | None,
+    ) -> dict[str, Any]:
+        """One row through health-info's own dry run: the create's checks, and no write.
+
+        The route is the one that service publishes beside the collection's POST, so the answer
+        is a create's without the row: the same schema, registry, unit and context rules, the
+        same warnings, the same refusals, inside a transaction it rolls back. `accepted` is
+        that verdict and `would_create` the row a create would have stored; `created` stays
+        null, because nothing was stored.
+        """
+        try:
+            payload, _location, _status = await self._client.post(
+                route, body, idempotency_key=idempotency_key, dry_run=True
+            )
+        except SiblingError as exc:
+            # Nothing was sent to be written, so every failure here is that service's verdict
+            # about the row and never an unanswered write: `sent=False` is what says so. The
+            # parts of its own `error` object this side does not derive travel untouched.
+            answer: dict[str, Any] = self._write_error(exc, sent=False)
+            answer["dry_run"] = DRY_RUN_SERVICE
+            answer["accepted"] = False
+            for key in REFUSAL_DETAIL_KEYS:
+                value = exc.detail.get(key)
+                if value is not None:
+                    answer[key] = value
+            return answer
+        return {
+            "dry_run": DRY_RUN_SERVICE,
+            "accepted": True,
+            "warnings": payload.get("warnings"),
+            "would_create": payload.get("item") or payload,
+            "check": (
+                "health-info ran this row through its own create checks and wrote nothing: "
+                "`accepted` is its verdict and `would_create` the row a write would have stored"
+            ),
+        }
 
     async def _require_correctable(self, collection: str) -> None:
         """Refuse `corrects_id` only where that collection's write schema declares none.
@@ -1626,17 +1719,15 @@ def _field_shape(spec: dict[str, Any], document: dict[str, Any], depth: int = 1)
     ]
     out: dict[str, Any] = {"type": " | ".join(types) or "any"}
     for source in [schema, *branches]:
-        for key in ("enum", "max_length", "min_length", "maximum", "minimum"):
-            if key in source and key not in out:
-                out[key] = source[key]
+        for key, bound in source.items():
+            name = BOUNDS.get(key, key)
+            if name in BOUND_NAMES and name not in out:
+                out[name] = bound
     if "default" in schema:
         out["default"] = schema["default"]
     for source in [schema, *branches]:
         if isinstance(source.get("items"), dict):
             out["items"] = _field_shape(source["items"], document, depth + 1)
-            for key in ("minItems", "maxItems"):
-                if isinstance(source.get(key), int):
-                    out["min_items" if key == "minItems" else "max_items"] = source[key]
             break
     objects = [
         source
@@ -1796,10 +1887,19 @@ def _collections(document: dict[str, Any], allowed: set[str]) -> dict[str, Any]:
     paths = document.get("paths")
     if not isinstance(paths, dict):
         return collections
+    roots = [
+        path.rstrip("/")
+        for path, operations in paths.items()
+        if isinstance(operations, dict) and "{" not in path
+    ]
+    # A collection's own dry run is one level under its root, and it is not a collection: read
+    # as one it would publish a third collection named `validate` that accepts no row.
+    dry_runs = {f"{root}/{DRY_RUN_SEGMENT}" for root in roots}
     for path, operations in paths.items():
-        if not isinstance(operations, dict) or "{" in path:
+        if not isinstance(operations, dict) or "{" in path or path.rstrip("/") in dry_runs:
             continue
-        name = path.rstrip("/").rsplit("/", 1)[-1]
+        root = path.rstrip("/")
+        name = root.rsplit("/", 1)[-1]
         methods = sorted(verb.upper() for verb in operations if not verb.startswith("x-"))
         entry: dict[str, Any] = {
             "path": path,
@@ -1813,8 +1913,30 @@ def _collections(document: dict[str, Any], allowed: set[str]) -> dict[str, Any]:
         post = operations.get("post")
         if isinstance(post, dict):
             entry["creation"] = _creation(post, document)
+        dry_run = _dry_run_route(paths, root)
+        if dry_run is not None:
+            entry["validate"] = dry_run
         collections[name] = entry
     return collections
+
+
+def _dry_run_route(paths: dict[str, Any], root: str) -> str | None:
+    """The dry run this collection publishes, as the document writes it, or None.
+
+    Read rather than assumed: the document names its own paths, so the route is that
+    collection's root plus `validate` where the document publishes one, and a service that
+    publishes none — an older health-info — answers nothing here.
+    """
+    for path, operations in paths.items():
+        if not isinstance(operations, dict) or "{" in path:
+            continue
+        candidate = path.rstrip("/")
+        if candidate != f"{root}/{DRY_RUN_SEGMENT}":
+            continue
+        methods = {str(verb).upper() for verb in operations if not str(verb).startswith("x-")}
+        if "POST" in methods:
+            return candidate
+    return None
 
 
 def _written_by(name: str, methods: Sequence[str]) -> str | None:

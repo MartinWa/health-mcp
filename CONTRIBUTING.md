@@ -10,8 +10,10 @@ issue first.
 
 ## Rules
 
-- Reads stay `GET`: `sources/` reads with `GET` only, except the two `post` call sites
-  in `sources/records.py`. The write paths are `health_info_create` and
+- Reads stay `GET`: `sources/` reads with `GET` only, except the three `post` call sites
+  in `sources/records.py` — the row, the proposal, and the probe's dry run against
+  health-info's `/validate`, which writes nothing. The write paths are
+  `health_info_create` and
   `health_info_propose`, and a write verb may name only `sibling.py`,
   `sources/records.py` and `asgi.py`; nothing may issue `PUT` or `DELETE`, and there are
   no outbound calls beyond the configured sources. Authored context is written in

@@ -1742,19 +1742,26 @@ def health_info_create_tool(sources: Mapping[str, Source], settings: Settings) -
         `fields`, and the `rules` of any field that service publishes as a union — its
         `types`, what each shape requires beside its `type`, and that shape's own fields —
         with `outcome: probed` and `created` null. Send the row you mean to write beside the
-        probe and every field of it is checked against that shape rather than blessed, each
-        problem named at once: a missing required field, an unknown key, a value outside a
+        probe and every field of it is checked here against that shape rather than blessed,
+        each problem named at once: a missing required field, an unknown key, a value outside a
         closed set or a bound, an array entry outside its own bound, a schedule type
         health-info does not publish — and then the checks a write runs before sending, so a
         `measurements` row names a metric code that service lists and a `corrects_id` only
-        where the schema declares one. The check is
-        this build's reading of the published document and not that service's, so a row it
-        lets through can still be refused upstream; the answer's `checked` and `check` say
-        so. An unknown field or a mismatched unit on a real write
-        comes back as a 422 naming the field, which is worth acting on. A value from a closed
-        set — an event kind, an injury status — is whatever `get_vocabulary` lists for that
-        field, through its `write_fields` pairing; read it rather than guess a value and pay a
-        `422`. A `measurements` row is `metric` + `value` in the metric's own unit, or a
+        where the schema declares one. A row those checks let through is then asked of
+        health-info's own dry run, which runs a create's checks and stores nothing:
+        `dry_run: "health-info"` says that is where the verdict came from, `accepted` is the
+        verdict, `warnings` are that service's own and `would_create` is the row a write would
+        have stored. A refused row answers with that service's `422` unchanged — its `code`,
+        `message`, `details`, `fields`, `allowed`, `required` and `unknown` — and `accepted:
+        false`, so nothing has to be guessed from a message. Where that service publishes no
+        dry run, `dry_run: "local"` says the check was this build's reading of the document
+        alone, and a row it lets through can still be refused upstream. `created` is null on
+        every one of these: a probe writes nothing either way. An unknown field or a
+        mismatched unit on a real write comes back as a 422 naming the field, which is worth
+        acting on. A value from a closed set — an event kind, an injury status — is whatever
+        `get_vocabulary` lists for that field, through its `write_fields` pairing; read it
+        rather than guess a value and pay a `422`. A `measurements` row is `metric` + `value`
+        in the metric's own unit, or a
         blood-pressure panel: `metric: "blood_pressure"` with `components: {systolic,
         diastolic}`, optional `pulse`, and no `value`. A metric code health-info does not
         list, or one whose use carries neither `log` nor `panel` for the shape you send, is

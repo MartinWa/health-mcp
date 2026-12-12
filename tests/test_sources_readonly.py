@@ -2,7 +2,8 @@
 
 `health-info` accepts writes from the same bearer token this server uses, so the limit
 cannot come from upstream. It comes from here: only `sibling.py` (the client) and
-`sources/records.py` (its one call site) may name a write verb, and no module may name
+`sources/records.py` (its call sites, one of which posts to the dry run that writes
+nothing) may name a write verb, and no module may name
 `PUT`, `DELETE` or reach around the client.
 """
 

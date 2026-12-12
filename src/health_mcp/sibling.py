@@ -6,11 +6,12 @@ The sibling services share one shape: one SQLite file, a bearer-token API under
 `items`/`count`/`has_more`. All three are wired as sources; this module transports
 that shape once so a source module only declares paths and parameters.
 
-Reads issue GET. `post` is the only write verb: it retries `429` and nothing else, and
-it exists for the two write tools in `sources/records.py` — the one that creates a row
-and the one that queues a retraction proposal. Nothing here updates or deletes: appending
-is a property of the code, not of the upstream API, which accepts writes from the same
-token.
+Reads issue GET. `post` is the only write verb: it retries `429` and nothing else, and it
+exists for the two write tools in `sources/records.py` — the one that creates a row and the
+one that queues a retraction proposal — and for that probe's dry run, which posts the same
+body to the route health-info publishes for it and stores nothing. Nothing here updates or
+deletes: appending is a property of the code, not of the upstream API, which accepts writes
+from the same token.
 """
 
 from __future__ import annotations
@@ -51,11 +52,16 @@ class SiblingError(RuntimeError):
         status: int | None = None,
         code: str | None = None,
         fields: dict[str, str] | None = None,
+        detail: dict[str, Any] | None = None,
     ):
         super().__init__(message)
         self.status = status
         self.code = code
         self.fields = dict(fields or {})
+        # The `error` object upstream sent, untouched: `fields` above is this build's reading
+        # of it, and a caller that wants `details`, `allowed`, `required` or `unknown` as that
+        # service wrote them reads them here.
+        self.detail: dict[str, Any] = dict(detail or {})
 
 
 class SiblingAuthError(SiblingError):
@@ -235,9 +241,11 @@ class SiblingClient:
         code = detail.get("code")
         status = response.status_code
         if status in {401, 403}:
-            return SiblingAuthError(f"{self.name} rejected the token", status=status, code=code)
+            return SiblingAuthError(
+                f"{self.name} rejected the token", status=status, code=code, detail=detail
+            )
         if status == 404:
-            return SiblingNotFound(message, status=status, code=code)
+            return SiblingNotFound(message, status=status, code=code, detail=detail)
         if status in {400, 422}:
             details = detail.get("details")
             names = _names(details)
@@ -247,6 +255,7 @@ class SiblingClient:
                 status=status,
                 code=code,
                 fields=_refusal_fields(detail),
+                detail=detail,
             )
         if status == 405:
             return SiblingError(
@@ -254,8 +263,9 @@ class SiblingClient:
                 "accept the method",
                 status=status,
                 code=code,
+                detail=detail,
             )
-        return SiblingUnavailable(message, status=status, code=code)
+        return SiblingUnavailable(message, status=status, code=code, detail=detail)
 
     async def _sleep(self, attempt: int, stop: float) -> None:
         loop = asyncio.get_running_loop()
@@ -326,8 +336,13 @@ class SiblingClient:
         *,
         deadline: float | None = None,
         idempotency_key: str | None = None,
+        dry_run: bool = False,
     ) -> tuple[dict[str, Any], str | None, int]:
         """Create one row, returning its payload, the `Location` the API set, and the status.
+
+        `dry_run` posts the same body to a route that runs the create's checks and stores
+        nothing, which is health-info's `/validate`. Only the tell of a lost answer differs:
+        a write may be there, and a dry run cannot.
 
         Only `429` is retried, and the same key travels with every attempt, so a retry can
         never append a row the first attempt already wrote. A caller that sends no key gets
@@ -363,6 +378,11 @@ class SiblingClient:
                 await self._sleep(attempt, stop)
                 continue
             except httpx.HTTPError as exc:
+                if dry_run:
+                    raise SiblingUnavailable(
+                        f"{self.name} did not answer the dry run to /{path}: {exc}; nothing "
+                        "was written"
+                    ) from exc
                 raise SiblingUnavailable(
                     f"{self.name} did not confirm the write to /{path}: {exc}; it may or may "
                     "not have been stored"

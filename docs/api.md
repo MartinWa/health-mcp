@@ -111,7 +111,7 @@ health-info tools (`records` source):
 | `get_health_timeline`, `get_memory` | both | The event timeline, and the memory lookup (pinned first, `subject`/`contains`/`kind`/`status`/`pinned` filters, cap 25) |
 | `get_vocabulary` | both | The closed values health-info publishes: `enums` keyed by registry tuple, `write_fields` pairing each writable enum field to its tuple, `units`, measurement `context`, check-in `anchors` |
 | `health_info_rows` | both | One collection as it stands: a page of rows with their ids, newest local day first, so a second programme or appointment row is visible rather than ranked away. `window`, `truncated` and `fetch_truncated` say what was left out; a windowed route defaults to 30 days, and a collection whose route takes no window says the dates were ignored |
-| `health_info_schema` | both | health-info's own `/api/v1/openapi.json`, digested per collection: the POST body's fields, which of them are required, which collections take `corrects_id`, which tool posts to each writable root, and whether this install allows a write |
+| `health_info_schema` | both | health-info's own `/api/v1/openapi.json`, digested per collection: the POST body's fields, which of them are required, which collections take `corrects_id`, which tool posts to each writable root, whether this install allows a write, and the `validate` route it publishes for a dry run where there is one |
 | `get_medicine_logs` | health-coach | Dose logs per substance, and one row per expected dose with its status |
 | `get_labs` | health-coach | Lab panels as recorded, never interpreted |
 | `get_measurement_trend` | both | One metric's per-day series over the merged resolver, for a metric with no tool of its own (`waist_cm`) |
@@ -305,22 +305,30 @@ POSTs one row into one health-info collection; it never updates and never delete
 - `fields` of `{"__probe__": true}` asks the shape instead of writing one: the answer
   is that collection's `required` fields, its `fields`, whether it takes `corrects_id`
   and the `rules` of any field health-info publishes as a union chosen by `type`, with
-  `outcome: probed` and `created` null. A probe is never forwarded to health-info, which
-  knows no such field, and never posts a row. Everything it answers is read from that
-  service's published document rather than a table here: the medicine schedule's five
-  shapes are `components.schemas.ScheduleDaily` and its siblings, so `rules.types` lists
-  the types the document lists, `rules.required` says what each shape needs beside its
-  `type`, and `rules.shapes` carries that shape's own fields with their own bounds. A
-  shape renamed or re-bounded upstream changes this answer on the next read.
+  `outcome: probed` and `created` null. The marker is this server's own and never
+  reaches that service, and this answer reads nothing upstream. Everything it answers is
+  read from that service's published document rather than a table here: the medicine
+  schedule's five shapes are `components.schemas.ScheduleDaily` and its siblings, so
+  `rules.types` lists the types the document lists, `rules.required` says what each shape
+  needs beside its `type`, and `rules.shapes` carries that shape's own fields with their
+  own bounds. A shape renamed or re-bounded upstream changes this answer on the next read.
 - A probe may carry the row it means to send: every field of it is checked against that
   shape and refused here by name, all problems at once — `{"substance": "required",
   "strength": "type", "medication_id": "unknown", "schedule.every_days": "range"}` —
   rather than blessed. That is the closed set, the numeric bound, the string or array
   length, the array entry, a nested shape's own required fields, and then the checks a
   real write runs before sending: the metric code a `measurements` row names, and a
-  `corrects_id` the schema does not declare. The check is this build's reading of the
-  document, so a row it lets through can still be refused upstream: `checked: true` and
-  the `check` sentence beside it say so.
+  `corrects_id` the schema does not declare. A row those checks let through is then a
+  dry run, and `dry_run` says whose: `"health-info"` means the row went to that
+  collection's own `/validate` — the create's schema, registry, unit and context checks,
+  its warnings and its refusals, inside a transaction it rolls back — with `accepted` as
+  the verdict, `warnings` as that service sent them and `would_create` the row a write
+  would have stored. A refusal is that service's own `422`, carried untouched: `code`,
+  `message`, `details`, `fields`, `allowed`, `required` and `unknown`, beside `accepted:
+  false`. The route is read from the document, so an upstream that publishes none answers
+  `dry_run: "local"` instead: the check is then this build's reading of the document, and
+  a row it lets through can still be refused upstream. `created` is null either way, and
+  `checked` plus the `check` sentence say which of the two answered.
 - `pinned` in a `memory` row is refused: pinning is the owner's own gesture.
 - `health_info_rows` is what is already stored and `health_info_schema` is the body a
   collection accepts, so a write can be built from the tool surface alone.
