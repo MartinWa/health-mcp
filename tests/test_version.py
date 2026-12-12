@@ -105,6 +105,26 @@ def test_a_repository_with_no_tag_reports_none(tmp_path):
     assert _git_version(tmp_path) is None
 
 
+def test_a_checkout_tags_a_lightweight_release(tmp_path):
+    """A tag made without `-a` is still a tag, so `--tags` is what finds it."""
+    git(tmp_path, "init", "-q")
+    commit(tmp_path)
+    git(tmp_path, "tag", "9.9.8")
+
+    assert _git_version(tmp_path) == "9.9.8"
+
+
+def test_a_machine_without_git_reports_none(monkeypatch):
+    """The runtime image ships no git binary, and importing the package must still work."""
+
+    def missing(*_args, **_kwargs):
+        raise FileNotFoundError("git")
+
+    monkeypatch.setattr("health_mcp.subprocess.run", missing)
+
+    assert _git_version() is None
+
+
 def test_the_environment_outranks_the_repository(monkeypatch):
     monkeypatch.setenv(VERSION_ENV, "9.8.7")
     monkeypatch.setattr("health_mcp._git_version", lambda *_args: "0.0.1")

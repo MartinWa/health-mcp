@@ -16,8 +16,8 @@ UNKNOWN_VERSION = "0.0.0+unknown"
 # `git describe` in a checkout is local and quick; an import must not wait on a slow disk.
 GIT_TIMEOUT = 5
 
-# The directory `git describe` runs in: the package's parent, which is the repository root
-# for `src/health_mcp` and any enclosing repository for an installed copy.
+# The directory `git describe` runs in: the package's parent, a subdirectory of the
+# checkout, so git still finds the repository above it.
 REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -35,6 +35,7 @@ def _git_version(path: Path | None = None) -> str | None:
             text=True,
             timeout=GIT_TIMEOUT,
             check=False,
+            stdin=subprocess.DEVNULL,
         )
     except (OSError, subprocess.SubprocessError):
         return None
