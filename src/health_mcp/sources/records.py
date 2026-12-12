@@ -789,6 +789,35 @@ class RecordsSource:
             pass
         return answer
 
+    async def create_proposal(self, collection: str, row_id: int, reason: str) -> dict[str, Any]:
+        """Ask health-info's owner to retract one row. Nothing is deleted here.
+
+        The answer is `create_record`'s shape, with `collection` naming `proposals` because
+        that is the row this stored. A `200` is health-info saying this account already has an
+        open proposal for that row and nothing was written, which is its answer to any repeat
+        ask rather than to a repeated key, so it is the one answer carrying `replayed` — and a
+        retry after an `unanswered` attempt needs no key to be safe, because a lost ask that
+        landed is found by row.
+
+        No cache is invalidated: no cached read holds a proposal.
+        """
+        body = {"collection": collection, "row_id": row_id, "reason": reason}
+        try:
+            payload, location, status = await self._client.post("proposals", body)
+        except Exception as exc:
+            return self._write_error(exc)
+        answer: dict[str, Any] = {
+            "outcome": "created",
+            "collection": "proposals",
+            "location": location,
+            "created": payload.get("item") or payload,
+            "warnings": payload.get("warnings"),
+            "contract_version": payload.get("contract_version"),
+        }
+        if status == 200:
+            answer["replayed"] = True
+        return answer
+
     async def _probe(self, collection: str, fields: dict[str, Any] | None = None) -> dict[str, Any]:
         """What one collection accepts, without sending a row to find out.
 

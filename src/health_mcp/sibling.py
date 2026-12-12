@@ -7,9 +7,10 @@ The sibling services share one shape: one SQLite file, a bearer-token API under
 that shape once so a source module only declares paths and parameters.
 
 Reads issue GET. `post` is the only write verb: it retries `429` and nothing else, and
-it exists for the one create tool in `sources/records.py`. Nothing here updates or
-deletes — create-only is a property of the code, not of the upstream API, which
-accepts writes from the same token.
+it exists for the two write tools in `sources/records.py` — the one that creates a row
+and the one that queues a retraction proposal. Nothing here updates or deletes: appending
+is a property of the code, not of the upstream API, which accepts writes from the same
+token.
 """
 
 from __future__ import annotations

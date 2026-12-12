@@ -78,6 +78,11 @@ Composites, always registered and answering `missing` for whatever is not config
 | `get_data_quality` | both | Per source: cache entries, newest entry age against the TTL, and why a skipped source is skipped |
 | `refresh_cache` | both | Clear one source's cache namespace (`"all"` clears all of the caller's account); the one destructive tool |
 
+Two further tools — `health_info_create` and `health_info_propose` — are registered only
+when `writes.collections` is non-empty and health-info is configured, so they are absent
+from a read-only install and from this table's counts; both are documented under
+[the write tools](#the-write-tools).
+
 Open Wearables tools (`openwearables` source):
 
 | Tool | Set | Purpose |
@@ -270,14 +275,16 @@ The environment block serves `gym_access`, `equipment`, `work_pattern`, `work_lo
 `cooks_for`, `cooking_facilities` and `notes`. The substance and region fields of the
 upstream page are deliberately never read.
 
-## The write tool
+## The write tools
 
-`health_info_create(fields, collection)` is the one write tool and the only path that
-changes stored data. It is registered only when `writes.collections` is non-empty and
-health-info is configured. It belongs to the `health-coach` set. That label is
-metadata, like every other one, and not a filter: a client given this tool can call it,
-so who *should* have it is the client's selection, not the server's. It POSTs one row
-into one health-info collection; it never updates and never deletes.
+There are two, and neither deletes. Both are registered only when
+`writes.collections` is non-empty and health-info is configured, and both belong to the
+`health-coach` set. That label is metadata, like every other one, and not a filter: a
+client given one of these tools can call it, so who *should* have it is the client's
+selection, not the server's.
+
+`health_info_create(fields, collection)` is the only path that adds a stored row. It
+POSTs one row into one health-info collection; it never updates and never deletes.
 
 - `collection` is required, with no default: a write that omits it lands nowhere
   rather than in the one collection reserved for the agent's own conclusions. The
@@ -363,10 +370,41 @@ into one health-info collection; it never updates and never deletes.
   injuries") are the owner's own pages in health-info, and this server keeps its one
   write verb rather than growing a second; a `memory` row is not a substitute for
   either.
-- Tool annotations say what a client may assume: `health_info_create` is
-  `read_only: false` and non-destructive; `refresh_cache` is `read_only: false`,
-  `destructive: true`, idempotent; every other tool is `read_only: true` and
-  idempotent.
+- Tool annotations say what a client may assume: `health_info_create` and
+  `health_info_propose` are `read_only: false`, non-destructive and not idempotent;
+  `refresh_cache` is `read_only: false`, `destructive: true`, idempotent; every other
+  tool is `read_only: true` and idempotent.
+
+### Asking instead: `health_info_propose(collection, row_id, reason)`
+
+A row that should not exist at all — a duplicate, a test row, one written into the
+wrong collection — is not something either tool above can remove. This one asks the
+owner to remove it: it POSTs one proposal to health-info, which queues the row on that
+service's `/proposals` page, where the owner reads `reason` and clicks. The retraction
+then runs in his own session under the row's own rules.
+
+- Why not a delete: a `DELETE` destroys content, and an instruction injected through a
+  note or a workout name would become destructive. This server has one write verb,
+  `post`, and `tests/test_sources_readonly.py` fails the build if a `PUT`, `PATCH` or
+  `DELETE` appears anywhere. A proposal keeps the destructive click with the owner.
+- One row per call, by design. Several targets in one ask would let a single injected
+  line widen into a plan to empty a collection. `health_info_rows` lists the ids.
+- It is not how a wrong row is fixed: that is `health_info_create` with `corrects_id`.
+- `collection` is one of the same set `health_info_create` publishes, and it is not
+  filtered by `writes.collections` — an ask to retract a row is not a write into that
+  collection. An unknown name is refused here with the whole list.
+- `reason` is what the owner decides on, so a blank one is refused rather than queued.
+- The answer is the create shape — `outcome`, `collection`, `location`, `created`,
+  `warnings`, `contract_version` — because it stored one proposal row. A second ask for
+  a row that already has one open answers that proposal with `200` and `replayed: true`
+  and writes nothing, so a retried ask never queues twice. That is a row's answer, not a
+  key's, which is why this tool takes no `idempotency_key`: asking again is already
+  safe without one.
+- An unknown collection is refused here, with the whole list beside it. A `422` from
+  upstream names the field instead: an id that is not this account's own says so. A `5xx`
+  is `unanswered`, and asking again finds the open proposal rather than queueing a
+  second.
+
 
 ## Caching
 

@@ -441,7 +441,11 @@ def _context(document: SettingsDocument) -> str:
 
 
 def _writes(document: SettingsDocument) -> str:
-    """The collections the write tool may fill: a ticked box is one, and none is off."""
+    """The collections `health_info_create` may fill: a ticked box is one, and none is off.
+
+    A proposal is not limited to this list: it names a row that already exists, so unticking
+    a collection does not hide that collection's rows from an ask to retract one.
+    """
     chosen = set(document.writes.collections)
     parts: list[str] = [
         '<section class="card" aria-labelledby="writes-h">'

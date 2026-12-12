@@ -109,7 +109,9 @@ CI never runs it.
 `tests/test_sources_readonly.py` is the guard worth knowing before you touch a client:
 it scans every module under `src/health_mcp/` for write verbs and fails the build if a
 read becomes a write. Only `sibling.py` and `sources/records.py` may name `post`, and
-nothing anywhere may name `PUT`, `PATCH`, `DELETE`, `urlopen` or a raw socket.
+nothing anywhere may name `PUT`, `PATCH`, `DELETE`, `urlopen` or a raw socket. The two
+tools that reach it are `health_info_create` and `health_info_propose`; the build fails
+if either is chained to a second verb.
 
 Two accounts are an ordinary fixture, so a test says which account it acts as. `owner()`
 in `tests/helpers.py` returns that account, creating it on first use, and
@@ -140,9 +142,12 @@ when it overlaps a metric another source answers — an order in `priority.ORDER
 
 Reads are GET everywhere, and that is a property of this repository rather than of the
 upstream APIs: `sibling.py` exposes `get` and `post` and nothing else, and
-`tests/test_sources_readonly.py` fails if that changes. The one write call site is
-`create_record` in `sources/records.py`, reached only from `health_info_create`: it
-posts one row into a collection the settings document enables. A `measurements` row is
+`tests/test_sources_readonly.py` fails if that changes. The write call sites are both
+in `sources/records.py`: `create_record`, reached only from `health_info_create`, posts
+one row into a collection the settings document enables, and `create_proposal`, reached
+only from `health_info_propose`, posts one ask for the owner to retract a row he already
+has. Neither deletes anything: a retraction is health-info's own, run from the owner's
+click on its `/proposals` page. A `measurements` row is
 validated locally against health-info's own metric registry before anything is sent, and
 the upstream 422 names the field. A memory row carrying `corrects_id` makes health-info
 itself supersede the row it names; this code still posts one row and never patches one.

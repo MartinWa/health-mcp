@@ -10,7 +10,8 @@
 A [Model Context Protocol](https://modelcontextprotocol.io) server for personal
 health data. It sits in front of four optional upstream APIs — Open Wearables,
 strong-data, health-info and omron-data — and unifies what they hold into about
-forty read-only analysis tools, one SQLite file and three Django pages. It runs
+forty analysis tools — two of them write, and neither deletes — one SQLite file and
+three Django pages. It runs
 over stdio for a local MCP client, or as a container behind a reverse proxy
 taking bearer tokens.
 
@@ -49,11 +50,15 @@ bearer token reaches one account's data and no other
   newest local day first, and the window and truncation flags saying what it left out —
   so a duplicate row is visible instead of ranked away, and `health_info_schema` digests
   health-info's own OpenAPI document into the body each collection accepts
-  ([the write tool](docs/api.md#the-write-tool))
-- `health_info_create` is the one write tool, aimed at health-info and only
+  ([the write tools](docs/api.md#the-write-tools))
+- `health_info_create` is one of two write tools, aimed at health-info and only
   registered when a collection is allowed; a row carrying `corrects_id` is the
   one way existing data is superseded, and everything is otherwise append-only
-  ([the write tool](docs/api.md#the-write-tool))
+  ([the write tools](docs/api.md#the-write-tools))
+- `health_info_propose` queues one row for the owner to retract. It writes a
+  proposal and never a delete: the destructive click stays his, and one row per
+  call means a single injected line cannot widen into a plan to empty a
+  collection ([the write tools](docs/api.md#the-write-tools))
 - An account's own day: `tz` on `/settings` decides what a calendar date means for
   every source at once, and `TZ` is the deployment's fallback
   ([settings](docs/usage.md#day))
@@ -100,10 +105,13 @@ Every range tool reads: reads are `GET` by construction, and the build fails if
 a source read becomes a write. The composites and the per-source tools report
 what is missing, capped or switched off instead of answering with a quiet
 subset, and `refresh_cache` — clearing one source's namespace — is the only
-destructive tool. `health_info_create(fields, collection)` writes one health-info
-row when the settings document allows that collection; a `corrects_id` in the
-fields makes health-info supersede the named row, which is the only way stored
-data is ever replaced. The two singleton writes are deliberately not here:
+destructive tool. There are two write tools, neither of which deletes.
+`health_info_create(fields, collection)` writes one health-info row when the
+settings document allows that collection; a `corrects_id` in the fields makes
+health-info supersede the named row, which is the only way stored data is ever
+replaced. `health_info_propose(collection, row_id, reason)` asks the owner to
+retract a row instead: it queues one proposal on health-info's `/proposals`
+page, and the retraction runs in his own session when he clicks. The two singleton writes are deliberately not here:
 `PATCH /environment` (gym access, equipment) and `PUT /state/{domain}` ("no
 injuries") are the owner's own pages in health-info, no tool writes them, and a
 `memory` row is not a stand-in for one. The generated tool list, not any table in

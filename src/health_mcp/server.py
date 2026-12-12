@@ -67,11 +67,16 @@ COMPOSITE_EXPOSURE: dict[str, frozenset[str]] = {
     "get_workload": frozenset({"health-coach"}),
     "get_medicine_impact": frozenset({"health-coach"}),
     "health_info_create": frozenset({"health-coach"}),
+    "health_info_propose": frozenset({"health-coach"}),
 }
 
-# Every tool reads except two, and saying so is what lets a client auto-approve the reads
+# Every tool reads except three, and saying so is what lets a client auto-approve the reads
 # without also auto-approving those: absent hints mean "may write and may destroy".
-TOOL_KINDS: dict[str, str] = {"health_info_create": "create", "refresh_cache": "refresh"}
+TOOL_KINDS: dict[str, str] = {
+    "health_info_create": "create",
+    "health_info_propose": "create",
+    "refresh_cache": "refresh",
+}
 
 
 def tool_annotations(name: str) -> ToolAnnotations:
@@ -1818,6 +1823,91 @@ def health_info_create_tool(sources: Mapping[str, Source], settings: Settings) -
     return health_info_create
 
 
+def health_info_propose_tool(sources: Mapping[str, Source], settings: Settings) -> Any:
+    """The other write tool: one row per call, and the owner's click is what deletes it."""
+
+    async def health_info_propose(
+        collection: Annotated[
+            str,
+            Field(
+                description="health-info collection the row is in",
+                json_schema_extra={"enum": list(WRITE_COLLECTIONS)},
+            ),
+        ],
+        row_id: Annotated[
+            int,
+            Field(description="The row's id, as health_info_rows lists it for that collection"),
+        ],
+        reason: Annotated[
+            str,
+            Field(description="Why the row should go, in your own words; at most 2000 characters"),
+        ],
+    ) -> dict[str, Any]:
+        """Ask health-info's owner to retract one row. This call deletes nothing itself.
+
+        It writes one proposal, which queues the row on health-info's `/proposals` page: the
+        owner reads the reason you give and clicks, and the retraction then runs in his own
+        session under that row's own rules. Nothing in this server deletes, and there is no
+        endpoint that does, because a delete destroys content and an instruction injected
+        through a note or a workout name would then be destructive. So this is how a row that
+        should not exist at all goes: a duplicate, a test row, a row written into the wrong
+        collection.
+
+        It is not how a wrong row is fixed. A wrong row is corrected: `health_info_create` a
+        row of the same shape carrying `corrects_id` naming it, and every read then shows the
+        newer one. Propose only what nothing should have written.
+
+        One row per call, by design: several targets in one ask would let a single injected
+        line widen into a plan to empty a collection. Find the ids with `health_info_rows`,
+        and read a row before naming it.
+
+        A repeat ask for a row that already has an open proposal answers that proposal with
+        `replayed: true` and writes nothing, so a retried ask never queues twice. Once the
+        owner decides — `applied` or `dismissed` — the row is free for the next ask, and the
+        queue itself is his page rather than a tool here.
+
+        Answers carry `outcome`: `created` with the proposal it stored, `refused` when nothing
+        was queued (an unknown collection is refused here with the whole list, and an
+        upstream `422` names what was wrong instead — an id that is not this account's own
+        says so), and `unanswered` when the
+        proposal may be queued with its answer lost — in which case asking again is safe,
+        because the open proposal is found by row and not by key.
+        """
+        records = sources.get("records")
+        if not isinstance(records, RecordsSource):
+            return {
+                "error": "health-info is not configured",
+                "missing": ["records"],
+                "status": 422,
+                "code": "local_validation",
+                "outcome": "refused",
+                "created": None,
+            }
+        if collection not in WRITE_COLLECTIONS:
+            return {
+                "error": f"Unknown collection {collection!r}",
+                "allowed": list(WRITE_COLLECTIONS),
+                "status": 422,
+                "code": "local_validation",
+                "outcome": "refused",
+                "created": None,
+            }
+        if not reason.strip():
+            return {
+                "error": (
+                    "reason is empty: the owner decides on your words alone, so they have to "
+                    "say why the row should go"
+                ),
+                "status": 422,
+                "code": "local_validation",
+                "outcome": "refused",
+                "created": None,
+            }
+        return await records.create_proposal(collection, row_id, reason)
+
+    return health_info_propose
+
+
 def create_server(
     settings: Settings | None = None,
     *,
@@ -1837,6 +1927,7 @@ def create_server(
     registered: set[str] = set()
     hidden: set[str] = set()
     write_tool = health_info_create_tool(built, settings)
+    propose_tool = health_info_propose_tool(built, settings)
 
     @asynccontextmanager
     async def lifespan(_: FastMCP) -> AsyncIterator[None]:
@@ -2102,6 +2193,7 @@ def create_server(
             )
         if settings.writes_enabled() and isinstance(built.get("records"), RecordsSource):
             wanted["health_info_create"] = (write_tool, _selection(write_tool, settings))
+            wanted["health_info_propose"] = (propose_tool, _selection(propose_tool, settings))
         for name in sorted(registered - set(wanted)):
             mcp.disable(names={name})
             hidden.add(name)

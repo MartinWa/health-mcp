@@ -63,7 +63,7 @@ def test_both_sources_registers_exactly_the_documented_surface(tmp_path):
 
 
 def test_a_read_only_install_with_every_source_registers_forty_one_tools(tmp_path):
-    """Four source modules and the composites: 41 tools, the write tool not among them."""
+    """Four source modules and the composites: 41 tools, neither write tool among them."""
     from helpers import all_settings
 
     settings = all_settings(
@@ -78,8 +78,9 @@ def test_a_read_only_install_with_every_source_registers_forty_one_tools(tmp_pat
     assert "health_info_rows" in names
     assert "health_info_schema" in names
     assert "health_info_create" not in names
-    # The generator still counts the write tool unconditionally: the one known gap.
-    assert len(tools_module.names(None, all_sources=True)) == 42
+    assert "health_info_propose" not in names
+    # The generator still counts the write tools unconditionally: the one known gap.
+    assert len(tools_module.names(None, all_sources=True)) == 43
 
 
 def test_strong_only_install_registers_no_openwearables_tools(tmp_path):
@@ -88,9 +89,11 @@ def test_strong_only_install_registers_no_openwearables_tools(tmp_path):
     assert "get_lifting_summary" in names
     assert "get_weight_trend" not in names
     assert "get_overview" in names
-    for name in set(COMPOSITE_EXPOSURE) - {"health_info_create"}:
+    write_tools = {"health_info_create", "health_info_propose"}
+    for name in set(COMPOSITE_EXPOSURE) - write_tools:
         assert name in names
     assert "health_info_create" not in names
+    assert "health_info_propose" not in names
 
 
 def test_openwearables_only_install_registers_no_lifting_tools(tmp_path):
@@ -132,7 +135,8 @@ def test_exposure_sets_match_the_registered_surface(tmp_path):
     for agent in ("health", "health-coach"):
         exposed = set(tools_module.names(settings, agent=agent))
         assert exposed <= registered_names
-    assert set(COMPOSITE_EXPOSURE) - {"health_info_create"} <= registered_names
+    write_tools = {"health_info_create", "health_info_propose"}
+    assert set(COMPOSITE_EXPOSURE) - write_tools <= registered_names
     assert all(
         agents and agents <= {"health", "health-coach"} for agents in COMPOSITE_EXPOSURE.values()
     )
@@ -970,12 +974,13 @@ def test_a_panel_without_a_reading_cannot_take_the_day_from_a_source_that_measur
     assert out["last"]["systolic"] == 125.0
 
 
-def test_the_create_tool_is_the_one_that_is_not_a_read():
-    annotations = tool_annotations("health_info_create")
+def test_the_two_write_tools_are_the_only_ones_that_are_not_reads():
+    for name in ("health_info_create", "health_info_propose"):
+        annotations = tool_annotations(name)
 
-    assert annotations.read_only_hint is False
-    assert annotations.idempotent_hint is False
-    assert annotations.destructive_hint is False
+        assert annotations.read_only_hint is False
+        assert annotations.idempotent_hint is False
+        assert annotations.destructive_hint is False
 
 
 def test_every_source_in_the_order_is_accounted_for_even_when_it_is_not_built(tmp_path):
