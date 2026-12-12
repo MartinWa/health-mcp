@@ -150,6 +150,35 @@ def test_included_names_the_blocks_that_answered(tmp_path):
     ]
 
 
+def test_domains_reaches_context_unchanged(tmp_path):
+    """The owner's answer to a domain stores no row, so this block is the only readback.
+
+    `/summary` is spread into `context` whole, and a narrowing of that spread would drop the
+    one place "asked, and there are none" is distinguishable from "never asked".
+    """
+    calls: list[str] = []
+    domains: list[dict[str, Any]] = [
+        {"domain": "injuries", "state": "none", "updated_at": "2026-01-02T09:00:00Z"},
+        {"domain": "symptoms", "state": "unknown", "updated_at": None},
+    ]
+    summary = {"summary": {**SUMMARY["summary"], "domains": domains}}
+    settings = make_settings(tmp_path)
+
+    out = run(
+        compose_profile(
+            {
+                "records": profile_source(
+                    tmp_path, calls, summary=watched(calls, "summary", summary)
+                )
+            },
+            settings,
+        )
+    )
+
+    assert out["context"]["domains"] == domains
+    assert "domains" not in out, "domains belongs beside the other blocks, not at the top"
+
+
 def test_an_unknown_include_name_is_refused_with_the_valid_ones(tmp_path):
     from fastmcp import Client
     from fastmcp.exceptions import ToolError
