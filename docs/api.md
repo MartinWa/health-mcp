@@ -250,6 +250,14 @@ blocks — `context`, `environment`, `memory`, `constraints` — defaulting to a
 `context` is always fetched even when omitted: it is the one `/summary` call, and the
 memory counts, the gap list and the person block come from it.
 
+`context.domains` is one entry per domain an answer can settle — `state` is `present`,
+`none` or `unknown`, with `updated_at` saying when the owner answered. It is the only
+place a deliberate absence is readable: "no injuries" and "no symptoms" are the owner's
+answer rather than a lack of rows, an answer stores no row at all, and `health_info_rows`
+returns the same empty page whether the domain was answered `none` or never asked. A
+domain that only reading can settle never appears there; the list is `none`-eligible
+domains, which are the ones whose absence someone can state.
+
 Each block answers with a discriminator, so an omitted block, an empty one and a
 broken one never look alike:
 

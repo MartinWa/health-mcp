@@ -2007,7 +2007,11 @@ def create_server(
         """Authored context: person, goals, programme, constraints, environment, memory, gaps.
 
         `context` is the one `/summary` call: goals, programme, regimen, the constraint
-        state, the memory counts and what is not recorded yet. `include` saves the five
+        state, `domains`, the memory counts and what is not recorded yet. `domains` holds one
+        entry per domain an answer can settle — `state` is `present`, `none` or `unknown`,
+        plus `updated_at`, when the owner answered — and it is the only place "asked, and
+        there is none" is distinguishable from "never asked": an answer writes no row, so
+        `health_info_rows` answers the same empty page either way. `include` saves the five
         blocks that cost a request of their own — environment, allergies, injuries,
         conditions, memory — and never saves that call. A block that answers says
         `available: true` with `state: present` or `none`; one that does not says
