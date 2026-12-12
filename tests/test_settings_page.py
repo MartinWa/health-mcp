@@ -248,6 +248,11 @@ def test_an_absent_row_renders_every_category_and_the_writes_block(tmp_path, mon
     assert "Allowed writes" in response.text
     # A proposal ignores this list, so the card has to say so where the list is.
     assert "A retraction proposal is a request, not a write" in response.text
+    # Beside the grid, not a 16th cell in it: `.checks` is a CSS grid, so a paragraph left
+    # inside it renders as one more 17rem column next to the last collection. Both bounds
+    # matter — the page carries other hints, so the order alone does not place this one.
+    writes = response.text.split('aria-labelledby="writes-h">', 1)[1]
+    assert writes.index("</div>") < writes.index('class="hint"') < writes.index("</section>")
     for name in WRITE_COLLECTIONS:
         box = response.text.split(f'id="writes-{name}"', 1)[1].split(">", 1)[0]
         assert "checked" not in box

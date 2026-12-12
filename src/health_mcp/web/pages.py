@@ -460,12 +460,13 @@ def _writes(document: SettingsDocument) -> str:
             f'<input id="{ident}" type="checkbox" name="writes.collection" value="{name}"{checked}>'
             f"<span>{html.escape(name)}</span></label>"
         )
+    parts.append("</div>")
     parts.append(
         '<p class="hint">A retraction proposal is a request, not a write: the agent may name '
         "a row in any collection above, ticked or not, and nothing is removed until you click "
         "it on health-info&#39;s own /proposals page.</p>"
     )
-    parts.append("</div></section>")
+    parts.append("</section>")
     return "".join(parts)
 
 
