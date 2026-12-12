@@ -246,6 +246,8 @@ def test_an_absent_row_renders_every_category_and_the_writes_block(tmp_path, mon
     assert "checked" not in category_box(response.text, "body_weight")
     assert 'for="category-labs" title="No source that fills this is available"' in (response.text)
     assert "Allowed writes" in response.text
+    # A proposal ignores this list, so the card has to say so where the list is.
+    assert "A retraction proposal is a request, not a write" in response.text
     for name in WRITE_COLLECTIONS:
         box = response.text.split(f'id="writes-{name}"', 1)[1].split(">", 1)[0]
         assert "checked" not in box
