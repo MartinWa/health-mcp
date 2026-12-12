@@ -36,7 +36,7 @@ from .log import configure_logging
 from .sibling import IDEMPOTENCY_KEY_MAX
 from .sources.base import AGENTS_ALL, DateStr, MaxPoints, SeriesFlag, Source
 from .sources.openwearables import OpenWearablesSource
-from .sources.records import RecordsSource
+from .sources.records import ROWS, RecordsSource
 from .sources.strong import StrongSource
 from .store import CACHE_TTL_MINUTES, CacheStore
 from .utils import (
@@ -1884,6 +1884,19 @@ def health_info_propose_tool(sources: Mapping[str, Source], settings: Settings) 
                 "created": None,
             }
         if collection not in WRITE_COLLECTIONS:
+            if collection in ROWS:
+                return {
+                    "error": (
+                        f"{collection} rows are readable here, but health-info takes no "
+                        "retraction proposal for them: the owner removes one on that "
+                        "service's own page"
+                    ),
+                    "allowed": list(WRITE_COLLECTIONS),
+                    "status": 422,
+                    "code": "local_validation",
+                    "outcome": "refused",
+                    "created": None,
+                }
             return {
                 "error": f"Unknown collection {collection!r}",
                 "allowed": list(WRITE_COLLECTIONS),

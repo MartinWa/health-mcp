@@ -11,7 +11,7 @@ from helpers import make_settings, owner, records_envelope, records_source, writ
 from health_mcp.config import WRITE_COLLECTIONS, load_settings
 from health_mcp.server import create_server, health_info_create_tool, health_info_propose_tool
 from health_mcp.sibling import IDEMPOTENCY_KEY_MAX, MAX_TOOL_ROWS, SiblingClient
-from health_mcp.sources.records import MEMORY_LIMIT, RecordsSource
+from health_mcp.sources.records import MEMORY_LIMIT, ROWS, RecordsSource
 from health_mcp.store import CacheStore
 
 pytestmark = pytest.mark.django_db
@@ -1654,6 +1654,37 @@ def test_an_unknown_collection_is_refused_before_anything_is_sent(tmp_path, monk
     out = run(tool("visits", 4, "synthetic"))
 
     assert "visits" in out["error"]
+    assert out["allowed"] == list(WRITE_COLLECTIONS)
+    assert out["outcome"] == "refused"
+    assert out["created"] is None
+    assert sent == []
+
+
+@pytest.mark.parametrize("collection", ["labs", "practitioners"])
+def test_a_collection_that_is_readable_and_not_proposable_names_its_real_cause(
+    tmp_path, monkeypatch, collection
+):
+    """`health_info_rows` reads these two and the proposal route takes neither.
+
+    A duplicated lab import is the junk this feature exists for, so telling the caller the
+    collection does not exist contradicts the read it made a moment ago.
+    """
+    sent: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request.url.path)
+        return httpx.Response(201, json=PROPOSAL)
+
+    settings, tool = proposal_tool(tmp_path, monkeypatch, {"proposals": handler})
+
+    assert collection in ROWS
+    assert collection not in WRITE_COLLECTIONS
+
+    out = run(tool(collection, 4, "a duplicate import"))
+
+    assert collection in out["error"]
+    assert "Unknown collection" not in out["error"]
+    assert "no retraction proposal" in out["error"]
     assert out["allowed"] == list(WRITE_COLLECTIONS)
     assert out["outcome"] == "refused"
     assert out["created"] is None
