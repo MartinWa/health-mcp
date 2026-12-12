@@ -84,8 +84,9 @@ or a secret value is present (`bash scripts/pii_audit.sh`).
   this server, only ask.
   That includes health-info's two singleton writes — `PATCH /environment` and
   `PUT /state/{domain}` — which are the owner's own pages in that service and are not
-  exposed here. The `health-info` token does carry write scope upstream, which is why
-  it is the credential to protect.
+  exposed here. The `health-info` token does carry write scope upstream — `DELETE` on each
+  of the fifteen collections it can write, included — which is why it is the credential to
+  protect.
 - HTTP mode fails closed: with neither `MCP_BEARER_TOKENS` nor `MCP_BEARER_TOKEN` set it
   refuses to start, and so does it without `HEALTH_MCP_SECRET_KEY` or a valid
   `HEALTH_MCP_ENCRYPTION_KEYS`. Bearer tokens are stored as SHA-256 digests, compared in

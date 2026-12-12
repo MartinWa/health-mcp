@@ -111,7 +111,7 @@ health-info tools (`records` source):
 | `get_health_timeline`, `get_memory` | both | The event timeline, and the memory lookup (pinned first, `subject`/`contains`/`kind`/`status`/`pinned` filters, cap 25) |
 | `get_vocabulary` | both | The closed values health-info publishes: `enums` keyed by registry tuple, `write_fields` pairing each writable enum field to its tuple, `units`, measurement `context`, check-in `anchors` |
 | `health_info_rows` | both | One collection as it stands: a page of rows with their ids, newest local day first, so a second programme or appointment row is visible rather than ranked away. `window`, `truncated` and `fetch_truncated` say what was left out; a windowed route defaults to 30 days, and a collection whose route takes no window says the dates were ignored |
-| `health_info_schema` | both | health-info's own `/api/v1/openapi.json`, digested per collection: the POST body's fields, which of them are required, which collections take `corrects_id`, and whether this install allows a write |
+| `health_info_schema` | both | health-info's own `/api/v1/openapi.json`, digested per collection: the POST body's fields, which of them are required, which collections take `corrects_id`, which tool posts to each writable root, and whether this install allows a write |
 | `get_medicine_logs` | health-coach | Dose logs per substance, and one row per expected dose with its status |
 | `get_labs` | health-coach | Lab panels as recorded, never interpreted |
 | `get_measurement_trend` | both | One metric's per-day series over the merged resolver, for a metric with no tool of its own (`waist_cm`) |
@@ -399,7 +399,9 @@ then runs in his own session under the row's own rules.
 - Why not a delete: a `DELETE` destroys content, and an instruction injected through a
   note or a workout name would become destructive. This server has one write verb,
   `post`, and `tests/test_sources_readonly.py` fails the build if a `PUT`, `PATCH` or
-  `DELETE` appears anywhere. A proposal keeps the destructive click with the owner.
+  `DELETE` appears anywhere. A proposal keeps the destructive click with the owner. That is
+  this build's restriction rather than health-info's, which routes `DELETE` on each
+  collection it writes — so the credential, not this tool, is what bounds a leak.
 - One row per call, by design. Several targets in one ask would let a single injected
   line widen into a plan to empty a collection. `health_info_rows` lists the ids.
 - It is not how a wrong row is fixed: that is `health_info_create` with `corrects_id`.
@@ -410,7 +412,10 @@ then runs in his own session under the row's own rules.
   a duplicated lab import is readable here and cannot be proposed away, so that refusal
   names the real cause — the owner removes one on health-info's own page — rather than
   calling a collection the caller has just read from unknown.
-- `reason` is what the owner decides on, so a blank one is refused rather than queued.
+- `reason` is what the owner decides on, so a blank one is refused rather than queued, and
+  so is one past the 2000 characters health-info accepts — that service refuses a longer
+  one with a `422` rather than shortening it. A `row_id` below 1 is the same refusal: rows
+  are numbered from 1 there.
 - The answer is the create shape — `outcome`, `collection`, `location`, `created`,
   `warnings`, `contract_version` — because it stored one proposal row. A second ask for
   a row that already has one open answers that proposal with `200` and `replayed: true`
@@ -419,10 +424,12 @@ then runs in his own session under the row's own rules.
   `idempotency_key`: asking again is already safe without one. Deduplication is the open
   ask alone, so once the owner has dismissed one, a fresh ask queues again — 201, and
   nothing in that answer says the owner already said no.
-- An unknown collection is refused here, with the whole list beside it. A `422` from
-  upstream names the field instead: an id that is not this account's own says so. A `5xx`
-  is `unanswered`, and asking again finds the open proposal rather than queueing a
-  second.
+- An upstream `422` names the field instead of the list: a row id this account does not
+  own, a blood-pressure panel's own component — those are measurements in their own right,
+  `systolic_bp` and `diastolic_bp`, with no delete of their own, so the panel is the target —
+  or a row a correction has already superseded, which is the create tool's to replace. A
+  `5xx` is `unanswered`, and asking again finds the open proposal rather than queueing a
+  second while that ask is still open.
 
 
 ## Caching

@@ -448,9 +448,11 @@ would never shorten it, so refusing first only saves a round trip for the same a
 `health_info_propose(collection, row_id, reason)` asks the owner to retract one row, and
 is registered on the same switch as the create tool. It writes no health data: it queues
 a proposal, which appears on health-info's `/proposals` page, and the retraction runs in
-the owner's own session when he clicks. Nothing here deletes, and nothing upstream lets a
-token delete — which is why an injected instruction in a note or a workout name cannot
-turn into a deletion.
+the owner's own session when he clicks. This server deletes nothing: it has one write verb,
+`post`, and an injected instruction in a note or a workout name cannot turn into a deletion
+here. That is this build's restriction rather than health-info's — that service exposes
+`DELETE` on each of the fifteen collections to the same bearer token, so a token that
+leaked is worth revoking whatever this side offers.
 
 Use it for a row that should not exist at all: a duplicate, a test row, a row written into
 the wrong collection. It is not how a wrong row is fixed — that is `health_info_create`
