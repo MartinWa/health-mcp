@@ -234,6 +234,17 @@ def _value_problem(spec: dict[str, Any], value: Any) -> str | None:
             return "too_long"
         if isinstance(spec.get("min_length"), int) and len(value) < spec["min_length"]:
             return "too_short"
+    if isinstance(value, list):
+        if isinstance(spec.get("min_items"), int) and len(value) < spec["min_items"]:
+            return "too_short"
+        if isinstance(spec.get("max_items"), int) and len(value) > spec["max_items"]:
+            return "too_long"
+        items = spec.get("items")
+        if isinstance(items, dict):
+            for entry in value:
+                problem = _value_problem(items, entry)
+                if problem is not None:
+                    return problem
     return None
 
 
@@ -243,16 +254,23 @@ def _nested_problems(name: str, spec: dict[str, Any], value: Any) -> dict[str, s
     The branch is the one health-info publishes under that discriminator, so an unknown
     type, a field the shape requires and a value its own bounds refuse are all named here.
     """
-    rules = spec.get("rules")
-    if not isinstance(rules, dict) or not isinstance(value, dict):
+    if not isinstance(value, dict):
         return {}
-    kind = str(value.get("type"))
-    shapes = rules.get("shapes")
-    fields = shapes.get(kind) if isinstance(shapes, dict) else None
-    if not isinstance(fields, dict):
-        return {f"{name}.type": "member"}
+    rules = spec.get("rules")
+    if isinstance(rules, dict):
+        kind = str(value.get("type"))
+        shapes = rules.get("shapes")
+        fields = shapes.get(kind) if isinstance(shapes, dict) else None
+        if not isinstance(fields, dict):
+            return {f"{name}.type": "member"}
+        needed = (rules.get("required") or {}).get(kind) or []
+    else:
+        fields = spec.get("fields")
+        if not isinstance(fields, dict):
+            return {}
+        needed = spec.get("required") or []
     problems: dict[str, str] = {}
-    for inner in (rules.get("required") or {}).get(kind) or []:
+    for inner in needed:
         if inner not in value:
             problems[f"{name}.{inner}"] = "required"
     for inner, inner_spec in fields.items():
@@ -896,6 +914,13 @@ class RecordsSource:
         problems = _row_problems(creation, supplied) if creation and supplied else {}
         if problems:
             raise _row_refusal(collection, problems, creation)
+        if supplied:
+            # The checks a real write runs besides the shape, so a probe cannot answer green
+            # for a row this side would refuse before sending it.
+            if "corrects_id" in supplied:
+                await self._require_correctable(collection)
+            if collection == "measurements":
+                await self._measurement_body(dict(supplied))
         answer: dict[str, Any] = {
             "outcome": "probed",
             "collection": collection,
@@ -1606,6 +1631,13 @@ def _field_shape(spec: dict[str, Any], document: dict[str, Any], depth: int = 1)
                 out[key] = source[key]
     if "default" in schema:
         out["default"] = schema["default"]
+    for source in [schema, *branches]:
+        if isinstance(source.get("items"), dict):
+            out["items"] = _field_shape(source["items"], document, depth + 1)
+            for key in ("minItems", "maxItems"):
+                if isinstance(source.get(key), int):
+                    out["min_items" if key == "minItems" else "max_items"] = source[key]
+            break
     objects = [
         source
         for source in [schema, *branches]

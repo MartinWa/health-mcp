@@ -315,9 +315,12 @@ POSTs one row into one health-info collection; it never updates and never delete
 - A probe may carry the row it means to send: every field of it is checked against that
   shape and refused here by name, all problems at once — `{"substance": "required",
   "strength": "type", "medication_id": "unknown", "schedule.every_days": "range"}` —
-  rather than blessed. The check is this build's reading of the document, so a row it
-  lets through can still be refused upstream: `checked: true` and the `check` sentence
-  beside it say so.
+  rather than blessed. That is the closed set, the numeric bound, the string or array
+  length, the array entry, a nested shape's own required fields, and then the checks a
+  real write runs before sending: the metric code a `measurements` row names, and a
+  `corrects_id` the schema does not declare. The check is this build's reading of the
+  document, so a row it lets through can still be refused upstream: `checked: true` and
+  the `check` sentence beside it say so.
 - `pinned` in a `memory` row is refused: pinning is the owner's own gesture.
 - `health_info_rows` is what is already stored and `health_info_schema` is the body a
   collection accepts, so a write can be built from the tool surface alone.

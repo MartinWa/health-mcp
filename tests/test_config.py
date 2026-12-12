@@ -299,6 +299,28 @@ def test_a_document_without_a_zone_keeps_the_deployments(tmp_path, monkeypatch):
     }
 
 
+@pytest.mark.django_db
+def test_a_tz_in_the_env_file_is_read_like_an_exported_one(tmp_path, monkeypatch):
+    """The deployment's zone is the same statement written to a file as exported."""
+    from helpers import owner, write_settings
+
+    from health_mcp.config import load_settings
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("TZ", raising=False)
+    (tmp_path / ".env").write_text("TZ=America/Bogota\n", encoding="utf-8")
+    owner()
+    write_settings({"writes": {"collections": []}})
+
+    settings = load_settings(owner())
+
+    assert settings.tz == "America/Bogota"
+    assert settings.timezone_note() == {
+        "timezone": "America/Bogota",
+        "timezone_source": "environment",
+    }
+
+
 def test_an_unnamed_zone_becomes_health_infos_own_for_the_account(tmp_path, monkeypatch):
     """Nothing named a day, so the one health-info already draws the dose grid in is it."""
     monkeypatch.setenv("TZ", "Europe/Lisbon")
@@ -313,8 +335,8 @@ def test_an_unnamed_zone_becomes_health_infos_own_for_the_account(tmp_path, monk
         "timezone": "Pacific/Auckland",
         "timezone_source": "health-info account",
         "environment_timezone": "Europe/Lisbon",
-        "timezone_note": "health-info's zone for this account is the day; TZ is the deployment "
-        "default",
+        "timezone_note": "health-info's zone for this account is the day, over the deployment's "
+        "TZ: set the zone on the settings page to override it",
     }
 
 

@@ -722,6 +722,9 @@ async def merged_blood_pressure(
     truncated: set[str] = set()
     failed: dict[str, str] = {}
     clamped: dict[str, Any] = {}
+    # One day boundary for the whole answer: a zone adopted between two reads of the setting
+    # would filter days in one zone and bucket them in another.
+    tz = settings.tz
     for name in holders:
         source = sources[name]
         reader: Any = getattr(source, "blood_pressure_panels", None)
@@ -732,9 +735,7 @@ async def merged_blood_pressure(
             call: Any = reader(start_date, end_date)
             fetched, capped, note = await call
             panels[name] = [
-                pair
-                for pair in _panel_pairs(fetched, settings.tz)
-                if start_date <= pair[0] <= end_date
+                pair for pair in _panel_pairs(fetched, tz) if start_date <= pair[0] <= end_date
             ]
         except Exception as exc:
             failed[name] = str(exc) or type(exc).__name__
@@ -760,7 +761,7 @@ async def merged_blood_pressure(
         for day, panel in panels.get(name) or ()
         if owner.get(day) == name
     ]
-    out = A.blood_pressure(kept, settings.tz, start_date, end_date)
+    out = A.blood_pressure(kept, tz, start_date, end_date)
     used = [name for name in considered if name in panels and name in set(owner.values())]
     out["source"] = used[0] if len(used) == 1 else "merged"
     out["sources_used"] = used
@@ -1743,7 +1744,10 @@ def health_info_create_tool(sources: Mapping[str, Source], settings: Settings) -
         with `outcome: probed` and `created` null. Send the row you mean to write beside the
         probe and every field of it is checked against that shape rather than blessed, each
         problem named at once: a missing required field, an unknown key, a value outside a
-        closed set or a bound, a schedule type health-info does not publish. The check is
+        closed set or a bound, an array entry outside its own bound, a schedule type
+        health-info does not publish — and then the checks a write runs before sending, so a
+        `measurements` row names a metric code that service lists and a `corrects_id` only
+        where the schema declares one. The check is
         this build's reading of the published document and not that service's, so a row it
         lets through can still be refused upstream; the answer's `checked` and `check` say
         so. An unknown field or a mismatched unit on a real write

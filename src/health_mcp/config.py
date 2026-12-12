@@ -651,25 +651,29 @@ class Settings(BaseSettings):
                 "the settings document sets this account's day; TZ is the deployment default"
                 if self._tz_source == "settings document"
                 else (
-                    "health-info's zone for this account is the day; TZ is the deployment "
-                    "default"
+                    "health-info's zone for this account is the day, over the deployment's "
+                    "TZ: set the zone on the settings page to override it"
                 )
             )
         return note
 
     def timezone_configured(self) -> bool:
-        """Whether a zone was named anywhere: the settings document, or the deployment's `TZ`."""
-        return self._tz_source != "default"
+        """Whether this account named its own day on the settings page.
+
+        A `TZ` in the environment does not count: it is the deployment's default, and
+        health-info's zone for the account is the more specific statement of the two.
+        """
+        return self._tz_source == "settings document"
 
     def adopt_account_timezone(self, zone: str | None) -> bool:
-        """health-info's own zone for this account is the day, where nothing named one.
+        """health-info's own zone for this account is the day, unless the page named one.
 
         That service already draws this account's expected-dose grid in that zone, so one
-        boundary answers both. An explicit setting always wins, and a name this process
-        cannot place is left alone rather than raising in every later calendar conversion:
-        the note goes on saying which zone is in use.
+        boundary answers both. A stored zone always wins, and the deployment's `TZ` is
+        recorded beside the answer rather than replaced silently; a name this process cannot
+        place is left alone rather than raising in every later calendar conversion.
         """
-        if self._tz_source != "default" or not zone:
+        if self.timezone_configured() or not zone:
             return False
         try:
             ZoneInfo(zone)
@@ -925,7 +929,11 @@ def load_settings(user: Any) -> Settings:
     settings = Settings(**overrides)
     settings._document = document
     settings._unreadable_tokens = frozenset(unreadable)
+    # `.env` names `TZ` without passing through `overrides`, and the deployment's own zone is
+    # the same statement however it arrives.
     settings._environment_tz = overrides.get("tz")
+    if settings._environment_tz is None and "tz" in settings.model_fields_set:
+        settings._environment_tz = settings.tz
     if document.tz:
         settings.tz = document.tz
         settings._tz_source = "settings document"

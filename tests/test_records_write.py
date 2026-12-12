@@ -1372,6 +1372,55 @@ def test_a_probe_of_a_row_the_shape_accepts_says_the_check_is_local(tmp_path, mo
     assert "can still be refused upstream" in out["check"]
 
 
+def test_a_probe_refuses_a_measurement_metric_health_info_does_not_list(tmp_path, monkeypatch):
+    """A dry run that answered yes for a row a real write refuses here is worse than none."""
+    monkeypatch.chdir(tmp_path)
+    write_settings({"writes": {"collections": ["measurements"]}})
+    settings = load_settings(owner())
+    posted: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        posted.append(request.method)
+        return httpx.Response(201, json=ROW, headers={"location": "x"})
+
+    source = source_with(tmp_path, {"openapi.json": MEDICATIONS_IN, "measurements": handler})
+
+    out = run(
+        health_info_create_tool({"records": source}, settings)(
+            {"__probe__": True, "metric": "bogus", "value": 80}, "measurements"
+        )
+    )
+
+    assert out["outcome"] == "refused"
+    assert out["code"] == "local_validation"
+    assert "bogus" in out["error"]
+    assert posted == []
+
+
+@pytest.mark.parametrize(
+    ("schedule", "field", "code"),
+    [
+        ({"type": "weekly", "days_of_week": [9]}, "schedule.days_of_week", "range"),
+        ({"type": "weekly", "days_of_week": []}, "schedule.days_of_week", "too_short"),
+    ],
+)
+def test_a_probe_checks_an_array_entry_and_its_length(tmp_path, monkeypatch, schedule, field, code):
+    """A weekday outside 1..7 and an empty weekday list are both refused upstream."""
+    monkeypatch.chdir(tmp_path)
+    write_settings({"writes": {"collections": ["medications"]}})
+    settings = load_settings(owner())
+    source = source_with(tmp_path, {"openapi.json": MEDICATIONS_IN})
+
+    out = run(
+        health_info_create_tool({"records": source}, settings)(
+            {"__probe__": True, "substance": "synthetic", "schedule": schedule}, "medications"
+        )
+    )
+
+    assert out["outcome"] == "refused"
+    assert out["fields"] == {field: code}
+
+
 def test_a_probe_flag_that_is_false_is_forwarded_rather_than_answered(tmp_path):
     """`__probe__: false` is a field like any other: truthiness once answered it as a probe."""
     posted: list[bytes] = []

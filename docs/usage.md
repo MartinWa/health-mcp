@@ -387,9 +387,12 @@ union's own rules, without posting anything. Send the row you mean to write besi
 every field of it is checked against that shape rather than blessed, all problems named at
 once: a `cycle` with no `on_days` comes back as `{"schedule.on_days": "required"}`, an
 unknown key as `{"medication_id": "unknown"}`, and a value outside its bound as
-`{"schedule.every_days": "range"}`. The answer says `checked: true` because the check is
-this build's reading of health-info's document and not that service's word, so a row it
-lets through can still be refused upstream.
+`{"schedule.every_days": "range"}`, a weekday outside 1..7 as `{"schedule.days_of_week":
+"range"}`. It also runs what a write checks before sending — the metric code a
+`measurements` row names, a `corrects_id` the schema does not declare — so a row the probe
+refuses is a row the write would have refused. The answer says `checked: true` because the
+check is this build's reading of health-info's document and not that service's word, so a
+row it lets through can still be refused upstream.
 
 What belongs where: `memory` holds the agent's own conclusions, `symptoms` and
 `checkins` hold events, `measurements` holds numbers, and the rest follow health-info's
