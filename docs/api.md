@@ -226,11 +226,11 @@ text of the stamp: `/expected-doses` writes the installation offset and `/doses`
 `2026-11-02T07:00:00Z` on the other.
 
 `unlogged_today` is the count of `unlogged` slots on the installation's current day, for
-a client that only reads scalars. The day boundaries in one answer are not one boundary:
-the grid and the `adherence` block are health-info's, bucketed in that account's own
-zone, while this count is this server's local day — `get_status` names both zones in
-`timezone_note` when they differ, so a slot owed across a zone's midnight is read with
-that in view rather than as a contradiction. A health-info that does not serve the route
+a client that only reads scalars. That day is health-info's own zone for the account
+unless a zone is set on `/settings`, so the grid and this count are on one boundary; a
+stored zone that differs from health-info's makes them two — `get_status` names both
+zones in `timezone_note` when they differ, so a slot owed across that midnight is read
+with it in view rather than as a contradiction. A health-info that does not serve the route
 answers `slots: []` with `slots_unavailable` naming the error, and every other key of
 the answer is unchanged. `truncated.expected_doses` means the grid read hit the page
 ceiling, so `unlogged` is a lower bound.
@@ -304,22 +304,20 @@ POSTs one row into one health-info collection; it never updates and never delete
   that answer: the refusal names the field and the list, which a schema error cannot.
 - `fields` of `{"__probe__": true}` asks the shape instead of writing one: the answer
   is that collection's `required` fields, its `fields`, whether it takes `corrects_id`
-  and the cross-field `rules` this build knows of it, with `outcome: probed` and
-  `created` null. A probe is never
-  forwarded to health-info, which knows no such field, and never posts a row. The
-  schedule union, its required fields and its bounds are in health-info's published
-  document — `components.schemas.ScheduleDaily` and its siblings — so the probe's
-  `fields` is that shape as served: an `interval` needs `every_days` 1..365, a `weekly`
-  at least one weekday, a `cycle` `on_days` with `off_days`, a `prn` `max_per_day`
-  1..24, and `daily` asks for nothing. The `rules` block beside it is this build's own
-  reading of the same union, and its numbers are the one thing no test here can check:
-  that registry is not importable from this side, so diff it against that service's
-  write contract when the two move apart.
-- A probe may carry the row it means to send as well: a supplied `schedule` is checked
-  against those rules and refused here by name — `{"schedule": "member"}` for a type
-  health-info does not publish, `{"schedule.on_days": "required"}` for a shape missing
-  one of its required fields — rather than blessed. Every other key beside the probe is
-  informational only.
+  and the `rules` of any field health-info publishes as a union chosen by `type`, with
+  `outcome: probed` and `created` null. A probe is never forwarded to health-info, which
+  knows no such field, and never posts a row. Everything it answers is read from that
+  service's published document rather than a table here: the medicine schedule's five
+  shapes are `components.schemas.ScheduleDaily` and its siblings, so `rules.types` lists
+  the types the document lists, `rules.required` says what each shape needs beside its
+  `type`, and `rules.shapes` carries that shape's own fields with their own bounds. A
+  shape renamed or re-bounded upstream changes this answer on the next read.
+- A probe may carry the row it means to send: every field of it is checked against that
+  shape and refused here by name, all problems at once — `{"substance": "required",
+  "strength": "type", "medication_id": "unknown", "schedule.every_days": "range"}` —
+  rather than blessed. The check is this build's reading of the document, so a row it
+  lets through can still be refused upstream: `checked: true` and the `check` sentence
+  beside it say so.
 - `pinned` in a `memory` row is refused: pinning is the owner's own gesture.
 - `health_info_rows` is what is already stored and `health_info_schema` is the body a
   collection accepts, so a write can be built from the tool surface alone.

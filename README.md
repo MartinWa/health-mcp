@@ -60,7 +60,8 @@ bearer token reaches one account's data and no other
   call means a single injected line cannot widen into a plan to empty a
   collection ([the write tools](docs/api.md#the-write-tools))
 - An account's own day: `tz` on `/settings` decides what a calendar date means for
-  every source at once, and `TZ` is the deployment's fallback
+  every source at once; left blank, health-info's own zone for that account is the
+  default, and `TZ` is the deployment's fallback
   ([settings](docs/usage.md#day))
 - Two exposure sets, `health` and `health-coach`: a client's tool list is its set
   alone, which `uv run python -m health_mcp.tools --names --agent <set>` prints

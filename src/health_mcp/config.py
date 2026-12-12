@@ -58,6 +58,9 @@ LEGACY_SETTINGS_FILE = "data/settings.json"
 # The account a run with no request serves: stdio and the command line have no caller.
 DEFAULT_USER_VARIABLE = "HEALTH_MCP_USER"
 SECRET_KEY_MIN_LENGTH = 32
+# The `timezone_source` of a zone health-info keeps for the account: it is the day the
+# server uses when neither the settings document nor the deployment's `TZ` names one.
+ACCOUNT_ZONE_SOURCE = "health-info account"
 ENCRYPTION_KEYS_VARIABLE = "HEALTH_MCP_ENCRYPTION_KEYS"
 GENERATE_ENCRYPTION_KEY = (
     'python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"'
@@ -441,8 +444,8 @@ class SettingsDocument(BaseModel):
     priority: dict[str, list[str]] = Field(default_factory=dict)
     writes: WritesBlock = Field(default_factory=WritesBlock)
     context: ContextBlock = Field(default_factory=ContextBlock)
-    # The account's own day. Blank means the deployment's `TZ`, which is what an install
-    # that never opens this field keeps using.
+    # The account's own day. Blank names none here, so the server takes health-info's zone
+    # for the account and only falls back to the deployment's `TZ` when that read fails.
     tz: str | None = None
 
     @field_validator("tz")
@@ -646,8 +649,35 @@ class Settings(BaseSettings):
             note["environment_timezone"] = self._environment_tz
             note["timezone_note"] = (
                 "the settings document sets this account's day; TZ is the deployment default"
+                if self._tz_source == "settings document"
+                else (
+                    "health-info's zone for this account is the day; TZ is the deployment "
+                    "default"
+                )
             )
         return note
+
+    def timezone_configured(self) -> bool:
+        """Whether a zone was named anywhere: the settings document, or the deployment's `TZ`."""
+        return self._tz_source != "default"
+
+    def adopt_account_timezone(self, zone: str | None) -> bool:
+        """health-info's own zone for this account is the day, where nothing named one.
+
+        That service already draws this account's expected-dose grid in that zone, so one
+        boundary answers both. An explicit setting always wins, and a name this process
+        cannot place is left alone rather than raising in every later calendar conversion:
+        the note goes on saying which zone is in use.
+        """
+        if self._tz_source != "default" or not zone:
+            return False
+        try:
+            ZoneInfo(zone)
+        except Exception:
+            return False
+        self.tz = zone
+        self._tz_source = ACCOUNT_ZONE_SOURCE
+        return True
 
     def source_enabled(self, name: str) -> bool:
         """A source the document switches off is not built, whatever its credentials."""
@@ -856,7 +886,9 @@ def load_settings(user: Any) -> Settings:
     source at all — not its url, not its token. `read_setting` is not consulted for a source
     field, so a token's `_FILE` companion is never read either. Every other field uses the
     environment first, except `tz`: the account's own zone is the more specific statement,
-    so a document that names one wins and `TZ` is only the default it falls back to.
+    so a document that names one wins and `TZ` is only the default it falls back to. Where
+    neither names one, `adopt_account_timezone` takes health-info's zone once the server can
+    read it, which is why `tz` and `_tz_source` are readable before that happens.
     """
     document = read_settings(user)
     overrides = _environment_overrides()

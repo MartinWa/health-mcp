@@ -101,13 +101,17 @@ class OpenWearablesSource:
     ):
         self.settings = settings
         self.cache = cache
-        self.tz = settings.tz
         self.user_id = settings.ow_user_id or ""
         self._client = client or OpenWearablesClient(
             settings.ow_base_url or "",
             settings.ow_api_key.get_secret_value() if settings.ow_api_key else "",
         )
         self._owns_client = client is None
+
+    @property
+    def tz(self) -> str:
+        """The day this source buckets in, read per call: a zone adopted after it was built."""
+        return self.settings.tz
 
     async def close(self) -> None:
         if self._owns_client:

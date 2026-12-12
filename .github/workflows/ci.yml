@@ -97,9 +97,9 @@ jobs:
           pull: true
           provenance: false
           tags: health-mcp:ci
-          # A sentinel rather than the package version: check_container.sh compares
-          # this label with what /healthz reports, so a Dockerfile that stops
-          # plumbing HEALTH_MCP_VERSION fails CI instead of shipping a stale number.
+          # A sentinel rather than a version: check_container.sh compares this label
+          # with what /healthz reports, so a Dockerfile that stops plumbing
+          # HEALTH_MCP_VERSION fails CI instead of shipping 0.0.0+unknown.
           build-args: |
             HEALTH_MCP_VERSION=ci-sentinel
             APT_EPOCH=${{ steps.apt_epoch.outputs.week }}

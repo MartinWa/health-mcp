@@ -175,50 +175,6 @@ CORRECTING_COLLECTIONS: frozenset[str] = frozenset(
 # WRITE_COLLECTIONS, and `allowed_here` alone would read as nothing writing there at all.
 PROPOSAL_COLLECTION = "proposals"
 
-# The cross-field rules of one nested field, as this build holds them for the two answers the
-# published document does not give on its own.
-#
-# health-info publishes the union itself: `components.schemas.ScheduleDaily` and its siblings
-# carry the type discriminator, the `every_days` 1..365 bound and the rest, wired onto its write
-# schema and pinned by its own contract tests. That document is the authority, and no write here
-# depends on this table being right. What this table supplies is the `rules` a probe reports
-# beside the published shape, and the check a schedule sent with a probe is judged by: a probe
-# that blessed a shape health-info refuses would be the false green it exists to remove.
-#
-# The types and bounds are that service's `SCHEDULE_TYPE`, `INTERVAL_DAYS`, `WEEKDAYS`,
-# `CYCLE_ON_DAYS`, `CYCLE_OFF_DAYS` and `PRN_PER_DAY`, in its own order, so the two can be read
-# side by side. Nothing here can check them: that registry is not importable from this side, so
-# a bound changed upstream is invisible to every test below, which pin only that each type is
-# answered and each named field is one the document publishes. Diff those six constants when
-# that service's write contract moves; a shared contract test has to live where both tables do.
-#
-# Every type is answered, an empty list included: a rule that named no required field would
-# bless a shape health-info refuses. A probe that carries a schedule is checked against this
-# table for the same reason, and refused by name where it does not fit.
-WRITE_RULES: dict[str, dict[str, Any]] = {
-    "medications": {
-        "schedule": {
-            "types": ["daily", "interval", "weekly", "cycle", "prn"],
-            "required": {
-                "interval": ["every_days"],
-                "weekly": ["days_of_week"],
-                "cycle": ["on_days", "off_days"],
-                "prn": ["max_per_day"],
-                "daily": [],
-            },
-            "bounds": {
-                "every_days": "1..365",
-                "days_of_week": "1..7, Monday is 1, at least one",
-                "on_days": "1..365",
-                "off_days": "0..365",
-                "max_per_day": "1..24",
-                "times": "HH:MM, 24-hour",
-            },
-            "optional_on_every_type": ["times", "with_food"],
-        },
-    },
-}
-
 # What a `measurements` row must carry, said once: the probe answers it instead of a field
 # list alone, and the local refusal before a POST is the same sentence.
 MEASUREMENT_METRIC_NOTE = (
@@ -236,35 +192,120 @@ def _local_refusal(message: str, fields: dict[str, str] | None = None) -> Siblin
     return SiblingValidationError(message, status=422, code="local_validation", fields=fields)
 
 
-def _schedule_refusal(collection: str, fields: dict[str, Any]) -> SiblingValidationError | None:
-    """A supplied schedule these rules refuse, or None where there is nothing to check.
+JSON_TYPES: dict[str, Any] = {
+    "integer": int,
+    "number": (int, float),
+    "string": str,
+    "boolean": bool,
+    "array": list,
+    "object": dict,
+}
 
-    Only a `schedule` that is an object is checked: `{"type": "hourly"}` is a type health-info
-    does not publish, and a `cycle` with no `on_days` is a shape it answers with a `422` of its
-    own. Both are refused here instead, in that service's own per-field words — `member` and
-    `required` — so a probe that would have blessed either costs no round trip to find out.
-    """
-    rule = (WRITE_RULES.get(collection) or {}).get("schedule")
-    schedule = fields.get("schedule")
-    if not isinstance(rule, dict) or not isinstance(schedule, dict):
-        return None
-    kind = schedule.get("type")
-    types = [str(name) for name in rule.get("types") or []]
-    if kind not in types:
-        return _local_refusal(
-            f"the schedule type {kind!r} is not one health-info accepts; it accepts "
-            f"{', '.join(types)}",
-            fields={"schedule": "member"},
-        )
-    needed = (rule.get("required") or {}).get(str(kind)) or []
-    missing = [str(name) for name in needed if name not in schedule]
-    if missing:
-        return _local_refusal(
-            f"a {kind} schedule needs {', '.join(missing)}, which health-info publishes as "
-            "required of that type",
-            fields={f"schedule.{name}": "required" for name in missing},
-        )
+
+def _typed(value: Any, kind: str) -> bool:
+    """Whether a JSON value is that type; `true` is not an integer, whatever Python says."""
+    expected = JSON_TYPES.get(kind)
+    if expected is None:
+        return True
+    if kind == "integer" and isinstance(value, bool):
+        return False
+    return isinstance(value, expected)
+
+
+def _value_problem(spec: dict[str, Any], value: Any) -> str | None:
+    """One value against one published field, in health-info's own per-field words."""
+    kinds = [kind for kind in str(spec.get("type") or "").split(" | ") if kind]
+    if value is None:
+        return None if not kinds or "null" in kinds else "type"
+    allowed = [kind for kind in kinds if kind != "null"]
+    if allowed and not any(_typed(value, kind) for kind in allowed):
+        return "type"
+    closed = spec.get("enum")
+    if isinstance(closed, list) and value not in closed:
+        return "member"
+    number = isinstance(value, (int, float)) and not isinstance(value, bool)
+    low, high = spec.get("minimum"), spec.get("maximum")
+    if number and isinstance(low, (int, float)) and value < low:
+        return "range"
+    if number and isinstance(high, (int, float)) and value > high:
+        return "range"
+    if isinstance(value, str):
+        if isinstance(spec.get("max_length"), int) and len(value) > spec["max_length"]:
+            return "too_long"
+        if isinstance(spec.get("min_length"), int) and len(value) < spec["min_length"]:
+            return "too_short"
     return None
+
+
+def _nested_problems(name: str, spec: dict[str, Any], value: Any) -> dict[str, str]:
+    """A nested shape's own fields, checked against the branch its `type` names.
+
+    The branch is the one health-info publishes under that discriminator, so an unknown
+    type, a field the shape requires and a value its own bounds refuse are all named here.
+    """
+    rules = spec.get("rules")
+    if not isinstance(rules, dict) or not isinstance(value, dict):
+        return {}
+    kind = str(value.get("type"))
+    shapes = rules.get("shapes")
+    fields = shapes.get(kind) if isinstance(shapes, dict) else None
+    if not isinstance(fields, dict):
+        return {f"{name}.type": "member"}
+    problems: dict[str, str] = {}
+    for inner in (rules.get("required") or {}).get(kind) or []:
+        if inner not in value:
+            problems[f"{name}.{inner}"] = "required"
+    for inner, inner_spec in fields.items():
+        if inner in value and isinstance(inner_spec, dict):
+            problem = _value_problem(inner_spec, value[inner])
+            if problem is not None:
+                problems[f"{name}.{inner}"] = problem
+    for inner in value:
+        if inner != "type" and inner not in fields:
+            problems[f"{name}.{inner}"] = "unknown"
+    return problems
+
+
+def _row_problems(creation: dict[str, Any], fields: dict[str, Any]) -> dict[str, str]:
+    """Per field, why the published write schema would refuse this row.
+
+    Only what that document states is checked: a required field left out, a key it does not
+    declare, a value outside a closed set or a bound, and the cross-field rules of a nested
+    shape. Everything it leaves open is that service's to answer, so a row this side blesses
+    can still be refused upstream — which is why the tool says the check is local.
+    """
+    shapes = creation.get("fields")
+    shapes = shapes if isinstance(shapes, dict) else {}
+    problems: dict[str, str] = {}
+    for name in creation.get("required") or []:
+        if str(name) not in fields:
+            problems[str(name)] = "required"
+    for name, spec in shapes.items():
+        if name not in fields or not isinstance(spec, dict):
+            continue
+        if (problem := _value_problem(spec, fields[name])) is not None:
+            problems[str(name)] = problem
+            continue
+        problems.update(_nested_problems(str(name), spec, fields[name]))
+    for name in fields:
+        if name != "__probe__" and name not in shapes:
+            problems[str(name)] = "unknown"
+    return problems
+
+
+def _row_refusal(
+    collection: str, problems: dict[str, str], creation: dict[str, Any]
+) -> SiblingValidationError:
+    """One refusal naming every field that would be, in health-info's own words."""
+    said = "; ".join(f"{name} is {code}" for name, code in sorted(problems.items()))
+    message = f"health-info's published write schema would refuse this {collection} row: {said}"
+    for name, code in problems.items():
+        field, _, inner = name.partition(".")
+        rules = (creation.get("rules") or {}).get(field)
+        if inner == "type" and code == "member" and isinstance(rules, dict):
+            kinds = ", ".join(str(kind) for kind in rules.get("types") or [])
+            message += f"; the {field} types it accepts are {kinds}"
+    return _local_refusal(message, fields=problems)
 
 
 # The collections a row can be read from, each with what its route accepts. Hand-written
@@ -344,7 +385,6 @@ class RecordsSource:
     ):
         self.settings = settings
         self.cache = cache
-        self.tz = settings.tz
         self._client = client or SiblingClient(
             NAME,
             settings.records_api_url or "",
@@ -352,6 +392,11 @@ class RecordsSource:
             deadline=settings.sibling_deadline,
         )
         self._owns_client = client is None
+
+    @property
+    def tz(self) -> str:
+        """The day this source buckets in, read per call: a zone adopted after it was built."""
+        return self.settings.tz
 
     async def close(self) -> None:
         if self._owns_client:
@@ -826,20 +871,16 @@ class RecordsSource:
     async def _probe(self, collection: str, fields: dict[str, Any] | None = None) -> dict[str, Any]:
         """What one collection accepts, without sending a row to find out.
 
-        The field list is health-info's own write schema and the cross-field rules this build
-        knows of it, so a probe answers what the published document alone leaves open: the
-        `rules` block names `every_days` as required of an interval schedule and `on_days` with
-        `off_days` of a cycle.
+        The field list is health-info's own write schema, and a field it publishes as a
+        discriminated union is answered with that union's `rules` beside it: the shapes it
+        accepts, what each one requires, and the bounds of its own fields.
 
-        `fields` is the probe call's own body apart from `__probe__`, and only a supplied
-        `schedule` is read: it is checked against those rules and refused by name rather than
-        blessed, which is what a probe is for. Every other key is informational — answering it
-        would mean restating each collection's schema here — and a probe that carries none
-        answers the shape alone.
+        `fields` is the probe call's own body apart from `__probe__`. A row sent there is
+        checked against that shape and refused by name rather than blessed, which is what a
+        probe is for; a probe that carries none answers the shape alone. The check is this
+        side's reading of the document, so a row it lets through can still be refused
+        upstream, and it says that where it answers one.
         """
-        refusal = _schedule_refusal(collection, fields or {})
-        if refusal is not None:
-            raise refusal
         document = await self._document("openapi.json")
         try:
             collections = _write_surface(document, set(self.settings.write_collections()))
@@ -849,6 +890,12 @@ class RecordsSource:
             raise _local_refusal(f"{collection} could not be probed: {exc}") from exc
         entry = collections.get(collection) or {}
         creation = entry.get("creation") or {}
+        supplied = {
+            str(name): value for name, value in (fields or {}).items() if name != "__probe__"
+        }
+        problems = _row_problems(creation, supplied) if creation and supplied else {}
+        if problems:
+            raise _row_refusal(collection, problems, creation)
         answer: dict[str, Any] = {
             "outcome": "probed",
             "collection": collection,
@@ -860,8 +907,18 @@ class RecordsSource:
             "required": creation.get("required"),
             "fields": creation.get("fields"),
             "accepts_corrects_id": bool(creation.get("accepts_corrects_id")),
-            "rules": WRITE_RULES.get(collection),
+            "rules": creation.get("rules"),
+            "checked": bool(creation and supplied),
         }
+        if creation and supplied:
+            answer["check"] = (
+                "checked against the shape health-info publishes, not by that service: a row "
+                "this one lets through can still be refused upstream"
+            )
+        elif not creation:
+            answer["check"] = (
+                f"{collection} publishes no write shape, so nothing about a row was checked"
+            )
         if collection == "measurements":
             answer["metric"] = MEASUREMENT_METRIC_NOTE
         return answer
@@ -1531,12 +1588,17 @@ def _field_shape(spec: dict[str, Any], document: dict[str, Any], depth: int = 1)
     pydantic renders `int | None` as an `anyOf` of the type and `null`, so the branch that
     names a type is the one to read; a closed set is either on the schema or inside a branch.
     An object field keeps one level of its own `properties`, because `schedule` answering
-    `{"type": "object"}` is a shape no caller can fill in.
+    `{"type": "object"}` is a shape no caller can fill in. A union of shapes chosen by `type`
+    reads as `object`, and its own per-type rules ride along beside it.
     """
     schema = _resolve(spec, document)
     branches = [branch for branch in schema.get("anyOf") or [] if isinstance(branch, dict)]
     branches = [_resolve(branch, document) for branch in branches] or [schema]
-    types = [str(branch["type"]) for branch in branches if branch.get("type")]
+    types = [
+        "object" if branch.get("oneOf") else str(branch["type"])
+        for branch in branches
+        if branch.get("type") or branch.get("oneOf")
+    ]
     out: dict[str, Any] = {"type": " | ".join(types) or "any"}
     for source in [schema, *branches]:
         for key in ("enum", "max_length", "min_length", "maximum", "minimum"):
@@ -1564,14 +1626,92 @@ def _field_shape(spec: dict[str, Any], document: dict[str, Any], depth: int = 1)
     return out
 
 
-def _creation(
-    operation: dict[str, Any], document: dict[str, Any], collection: str | None = None
-) -> dict[str, Any]:
+def _literal(spec: Any) -> str | None:
+    """The one value a discriminator property allows, if it allows exactly one."""
+    if not isinstance(spec, dict):
+        return None
+    const = spec.get("const")
+    if isinstance(const, str):
+        return const
+    closed = spec.get("enum")
+    if isinstance(closed, list) and len(closed) == 1 and isinstance(closed[0], str):
+        return closed[0]
+    return None
+
+
+def _shapes(spec: Any, document: dict[str, Any]) -> list[dict[str, Any]]:
+    """The typed shapes a field is one of, each resolved against this one document.
+
+    pydantic renders `Schedule | None` as an `anyOf` of the discriminator and `null`, so the
+    `oneOf` inside that branch is the one to read; a field that is one object answers itself.
+    """
+    schema = _resolve(spec, document)
+    candidates = [schema]
+    branches = schema.get("anyOf")
+    if isinstance(branches, list):
+        candidates.extend(_resolve(branch, document) for branch in branches)
+    for candidate in candidates:
+        inner = candidate.get("oneOf") if isinstance(candidate, dict) else None
+        if isinstance(inner, list):
+            return [branch for branch in (_resolve(item, document) for item in inner) if branch]
+    return candidates
+
+
+def _union_shapes(spec: Any, document: dict[str, Any]) -> dict[str, Any] | None:
+    """Each shape a field allows, by its `type`, with what that shape requires and takes.
+
+    health-info models the five medicine schedule shapes behind one discriminator, so the
+    fields of each arrive here with its own bounds. A field that is no such union answers
+    None and gets no `rules` key.
+    """
+    shapes: dict[str, Any] = {}
+    for shape in _shapes(spec, document):
+        properties = shape.get("properties")
+        if not isinstance(properties, dict):
+            continue
+        kind = _literal(properties.get("type"))
+        if kind is None:
+            continue
+        shapes[kind] = {
+            "required": [str(name) for name in shape.get("required") or [] if str(name) != "type"],
+            "fields": {
+                str(name): _field_shape(item, document)
+                for name, item in properties.items()
+                if name != "type"
+            },
+        }
+    return shapes if len(shapes) > 1 else None
+
+
+def _shape_rules(spec: Any, document: dict[str, Any]) -> dict[str, Any] | None:
+    """One nested field's rules, read from the shapes health-info publishes.
+
+    Nothing is transcribed: a shape added or changed upstream arrives with the next read of
+    the document, and the fields it names are the ones that service's own schema carries.
+    """
+    shapes = _union_shapes(spec, document)
+    if shapes is None:
+        return None
+    needed = {name for shape in shapes.values() for name in shape["required"]}
+    shared = None
+    for shape in shapes.values():
+        names = set(shape["fields"])
+        shared = names if shared is None else shared & names
+    return {
+        "types": list(shapes),
+        "required": {kind: shape["required"] for kind, shape in shapes.items()},
+        "shapes": {kind: shape["fields"] for kind, shape in shapes.items()},
+        "optional_on_every_type": sorted((shared or set()) - needed),
+    }
+
+
+def _creation(operation: dict[str, Any], document: dict[str, Any]) -> dict[str, Any]:
     """The POST body of one route: the fields it takes and the ones it insists on.
 
     Every step tolerates a body that is not the shape OpenAPI describes, because a document
-    this build only reads must never fail the tool it answers. A field carrying a rule this
-    build knows of it — `medications.schedule` today — says so under its own `rules`.
+    this build only reads must never fail the tool it answers. A field published as a
+    discriminated union — `medications.schedule` today — says so under its own `rules`, and
+    under `rules` on the collection beside its fields.
     """
     body = operation.get("requestBody")
     content = body.get("content") if isinstance(body, dict) else None
@@ -1579,18 +1719,22 @@ def _creation(
     schema = _resolve(media.get("schema") if isinstance(media, dict) else {}, document)
     required = [str(name) for name in schema.get("required") or []]
     properties = schema.get("properties")
-    fields = {
-        str(name): _field_shape(spec, document)
-        for name, spec in (properties.items() if isinstance(properties, dict) else ())
-    }
-    for name, rule in (WRITE_RULES.get(collection or "") or {}).items():
-        if name in fields:
-            fields[name]["rules"] = rule
-    return {
+    properties = properties if isinstance(properties, dict) else {}
+    fields = {str(name): _field_shape(spec, document) for name, spec in properties.items()}
+    rules: dict[str, Any] = {}
+    for name, spec in properties.items():
+        derived = _shape_rules(spec, document)
+        if derived is not None:
+            rules[str(name)] = derived
+            fields[str(name)]["rules"] = derived
+    answer: dict[str, Any] = {
         "required": required,
         "fields": fields,
         "accepts_corrects_id": "corrects_id" in fields,
     }
+    if rules:
+        answer["rules"] = rules
+    return answer
 
 
 def _write_surface(document: dict[str, Any], allowed: set[str]) -> dict[str, Any]:
@@ -1636,7 +1780,7 @@ def _collections(document: dict[str, Any], allowed: set[str]) -> dict[str, Any]:
             entry["written_by"] = tool
         post = operations.get("post")
         if isinstance(post, dict):
-            entry["creation"] = _creation(post, document, name)
+            entry["creation"] = _creation(post, document)
         collections[name] = entry
     return collections
 

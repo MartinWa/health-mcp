@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import copy
+import sys
+from typing import Any
 
 import httpx
 import pytest
@@ -16,7 +19,7 @@ from health_mcp.sibling import (
     PROPOSAL_REASON_MAX,
     SiblingClient,
 )
-from health_mcp.sources.records import MEMORY_LIMIT, ROWS, RecordsSource
+from health_mcp.sources.records import MEMORY_LIMIT, ROWS, RecordsSource, _write_surface
 from health_mcp.store import CacheStore
 
 pytestmark = pytest.mark.django_db
@@ -1055,28 +1058,60 @@ MEDICATIONS_IN = {
                     "strength": {"anyOf": [{"type": "number"}, {"type": "null"}]},
                     "schedule": {
                         "anyOf": [
-                            {"$ref": "#/components/schemas/ScheduleIn"},
+                            {"$ref": "#/components/schemas/Schedule"},
                             {"type": "null"},
                         ]
                     },
                 },
             },
-            "ScheduleIn": {
+            "Schedule": {
+                "oneOf": [
+                    {"$ref": "#/components/schemas/ScheduleDaily"},
+                    {"$ref": "#/components/schemas/ScheduleInterval"},
+                    {"$ref": "#/components/schemas/ScheduleWeekly"},
+                    {"$ref": "#/components/schemas/ScheduleCycle"},
+                    {"$ref": "#/components/schemas/SchedulePrn"},
+                ],
+                "discriminator": {"propertyName": "type"},
+            },
+            "ScheduleDaily": {
                 "type": "object",
                 "required": ["type"],
                 "properties": {
-                    "type": {"type": "string"},
-                    "every_days": {
+                    "type": {"const": "daily"},
+                    "times": {
                         "anyOf": [
-                            {"type": "integer", "maximum": 365, "minimum": 1},
+                            {"type": "array", "items": {"type": "string"}},
                             {"type": "null"},
                         ]
                     },
-                    "days_of_week": {
+                    "with_food": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                },
+            },
+            "ScheduleInterval": {
+                "type": "object",
+                "required": ["type", "every_days"],
+                "properties": {
+                    "type": {"const": "interval"},
+                    "every_days": {"type": "integer", "maximum": 365, "minimum": 1},
+                    "times": {
                         "anyOf": [
-                            {"type": "array", "items": {"type": "integer"}},
+                            {"type": "array", "items": {"type": "string"}},
                             {"type": "null"},
                         ]
+                    },
+                    "with_food": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                },
+            },
+            "ScheduleWeekly": {
+                "type": "object",
+                "required": ["type", "days_of_week"],
+                "properties": {
+                    "type": {"const": "weekly"},
+                    "days_of_week": {
+                        "type": "array",
+                        "items": {"type": "integer", "maximum": 7, "minimum": 1},
+                        "minItems": 1,
                     },
                     "times": {
                         "anyOf": [
@@ -1084,21 +1119,34 @@ MEDICATIONS_IN = {
                             {"type": "null"},
                         ]
                     },
-                    "on_days": {
+                    "with_food": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                },
+            },
+            "ScheduleCycle": {
+                "type": "object",
+                "required": ["type", "on_days", "off_days"],
+                "properties": {
+                    "type": {"const": "cycle"},
+                    "on_days": {"type": "integer", "maximum": 365, "minimum": 1},
+                    "off_days": {"type": "integer", "maximum": 365, "minimum": 0},
+                    "times": {
                         "anyOf": [
-                            {"type": "integer", "maximum": 365, "minimum": 1},
+                            {"type": "array", "items": {"type": "string"}},
                             {"type": "null"},
                         ]
                     },
-                    "off_days": {
+                    "with_food": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                },
+            },
+            "SchedulePrn": {
+                "type": "object",
+                "required": ["type", "max_per_day"],
+                "properties": {
+                    "type": {"const": "prn"},
+                    "max_per_day": {"type": "integer", "maximum": 24, "minimum": 1},
+                    "times": {
                         "anyOf": [
-                            {"type": "integer", "maximum": 365, "minimum": 0},
-                            {"type": "null"},
-                        ]
-                    },
-                    "max_per_day": {
-                        "anyOf": [
-                            {"type": "integer", "maximum": 24, "minimum": 1},
+                            {"type": "array", "items": {"type": "string"}},
                             {"type": "null"},
                         ]
                     },
@@ -1146,9 +1194,9 @@ def test_a_probe_answers_the_shape_without_sending_a_row(tmp_path, monkeypatch):
     assert out["created"] is None
     assert out["required"] == ["substance"]
     assert out["accepts_corrects_id"] is False
-    assert out["fields"]["schedule"]["required"] == ["type"]
-    assert out["fields"]["schedule"]["fields"]["every_days"]["maximum"] == 365
+    assert out["fields"]["schedule"]["type"] == "object | null"
     rules = out["fields"]["schedule"]["rules"]
+    assert rules["types"] == ["daily", "interval", "weekly", "cycle", "prn"]
     assert rules["required"] == {
         "interval": ["every_days"],
         "weekly": ["days_of_week"],
@@ -1156,12 +1204,13 @@ def test_a_probe_answers_the_shape_without_sending_a_row(tmp_path, monkeypatch):
         "prn": ["max_per_day"],
         "daily": [],
     }
-    assert rules["bounds"]["on_days"] == "1..365"
-    assert rules["bounds"]["off_days"] == "0..365"
-    assert rules["bounds"]["max_per_day"] == "1..24"
-    assert rules["bounds"]["times"].startswith("HH:MM")
-    # The probe's own block is the same table, so one source answers both.
-    assert out["rules"]["schedule"] == rules
+    assert rules["shapes"]["interval"]["every_days"]["maximum"] == 365
+    assert rules["shapes"]["cycle"]["off_days"]["minimum"] == 0
+    assert rules["shapes"]["prn"]["max_per_day"]["maximum"] == 24
+    assert rules["optional_on_every_type"] == ["times", "with_food"]
+    # The probe's own block is the same rules, so one source answers both.
+    assert out["rules"] == {"schedule": rules}
+    assert out["checked"] is False
     assert sent == []
 
 
@@ -1174,7 +1223,11 @@ def test_a_probe_of_a_schedule_type_names_the_fields_that_type_needs(tmp_path, m
 
     out = run(
         health_info_create_tool({"records": source}, settings)(
-            {"__probe__": True, "schedule": {"type": "cycle", "on_days": 28, "off_days": 7}},
+            {
+                "__probe__": True,
+                "substance": "synthetic",
+                "schedule": {"type": "cycle", "on_days": 28, "off_days": 7},
+            },
             "medications",
         )
     )
@@ -1183,8 +1236,8 @@ def test_a_probe_of_a_schedule_type_names_the_fields_that_type_needs(tmp_path, m
     schedule = out["fields"]["schedule"]["rules"]
     assert schedule["types"] == ["daily", "interval", "weekly", "cycle", "prn"]
     assert schedule["required"]["cycle"] == ["on_days", "off_days"]
-    assert schedule["bounds"]["on_days"] == "1..365"
-    assert schedule["bounds"]["off_days"] == "0..365"
+    assert schedule["shapes"]["cycle"]["on_days"]["minimum"] == 1
+    assert schedule["shapes"]["cycle"]["off_days"]["minimum"] == 0
 
 
 def test_a_probe_of_a_daily_schedule_still_answers_the_shape(tmp_path, monkeypatch):
@@ -1196,7 +1249,8 @@ def test_a_probe_of_a_daily_schedule_still_answers_the_shape(tmp_path, monkeypat
 
     out = run(
         health_info_create_tool({"records": source}, settings)(
-            {"__probe__": True, "schedule": {"type": "daily"}}, "medications"
+            {"__probe__": True, "substance": "synthetic", "schedule": {"type": "daily"}},
+            "medications",
         )
     )
 
@@ -1220,7 +1274,8 @@ def test_a_probe_refuses_a_schedule_type_health_info_does_not_publish(tmp_path, 
 
     out = run(
         health_info_create_tool({"records": source}, settings)(
-            {"__probe__": True, "schedule": {"type": "hourly"}}, "medications"
+            {"__probe__": True, "substance": "synthetic", "schedule": {"type": "hourly"}},
+            "medications",
         )
     )
 
@@ -1228,8 +1283,8 @@ def test_a_probe_refuses_a_schedule_type_health_info_does_not_publish(tmp_path, 
     assert out["status"] == 422
     assert out["code"] == "local_validation"
     assert out["created"] is None
-    assert out["fields"] == {"schedule": "member"}
-    assert "hourly" in out["error"]
+    assert out["fields"] == {"schedule.type": "member"}
+    assert "daily, interval, weekly, cycle, prn" in out["error"]
     assert posted == []
 
 
@@ -1242,7 +1297,8 @@ def test_a_probe_refuses_a_cycle_that_names_no_on_days(tmp_path, monkeypatch):
 
     out = run(
         health_info_create_tool({"records": source}, settings)(
-            {"__probe__": True, "schedule": {"type": "cycle"}}, "medications"
+            {"__probe__": True, "substance": "synthetic", "schedule": {"type": "cycle"}},
+            "medications",
         )
     )
 
@@ -1253,6 +1309,67 @@ def test_a_probe_refuses_a_cycle_that_names_no_on_days(tmp_path, monkeypatch):
         "schedule.off_days": "required",
     }
     assert "on_days" in out["error"]
+
+
+def test_a_probe_checks_the_whole_row_and_names_every_field_at_once(tmp_path, monkeypatch):
+    """A dry run is worth a call only if the bad row is refused before it exists."""
+    monkeypatch.chdir(tmp_path)
+    write_settings({"writes": {"collections": ["medications"]}})
+    settings = load_settings(owner())
+    posted: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        posted.append(request.method)
+        return httpx.Response(201, json=ROW, headers={"location": "x"})
+
+    source = source_with(tmp_path, {"openapi.json": MEDICATIONS_IN, "medications": handler})
+
+    out = run(
+        health_info_create_tool({"records": source}, settings)(
+            {
+                "__probe__": True,
+                "strength": "synthetic",
+                "medication_id": 3,
+                "schedule": {"type": "interval", "every_days": 400},
+            },
+            "medications",
+        )
+    )
+
+    assert out["outcome"] == "refused"
+    assert out["status"] == 422
+    assert out["code"] == "local_validation"
+    assert out["created"] is None
+    assert out["fields"] == {
+        "substance": "required",
+        "strength": "type",
+        "medication_id": "unknown",
+        "schedule.every_days": "range",
+    }
+    assert posted == []
+
+
+def test_a_probe_of_a_row_the_shape_accepts_says_the_check_is_local(tmp_path, monkeypatch):
+    """A green local check is not health-info's blessing, and the answer says so."""
+    monkeypatch.chdir(tmp_path)
+    write_settings({"writes": {"collections": ["medications"]}})
+    settings = load_settings(owner())
+    source = source_with(tmp_path, {"openapi.json": MEDICATIONS_IN})
+
+    out = run(
+        health_info_create_tool({"records": source}, settings)(
+            {
+                "__probe__": True,
+                "substance": "synthetic",
+                "schedule": {"type": "interval", "every_days": 3},
+            },
+            "medications",
+        )
+    )
+
+    assert out["outcome"] == "probed"
+    assert out["checked"] is True
+    assert "can still be refused upstream" in out["check"]
 
 
 def test_a_probe_flag_that_is_false_is_forwarded_rather_than_answered(tmp_path):
@@ -1846,3 +1963,62 @@ def test_the_proposal_tool_publishes_the_collections_and_takes_no_key(tmp_path, 
     assert "idempotency_key" not in tool.parameters["properties"]
     assert "deletes nothing" in (tool.description or "")
     assert "corrects_id" in (tool.description or "")
+
+
+# The one write field this build reads as a shape of its own: health-info publishes the
+# medicine schedule as a discriminated union, so it arrives as a `oneOf` of five shapes with
+# `rules` beside them and no `properties` map of its own.
+FREE_FORM_EXEMPT: frozenset[tuple[str, str]] = frozenset({("medications", "schedule")})
+
+
+def free_form_write_fields(document: dict[str, Any], allowed: set[str]) -> list[str]:
+    """Every published write field that is an object with no declared shape, by name."""
+    loose: list[str] = []
+    for collection, entry in sorted(_write_surface(document, allowed).items()):
+        fields = (entry.get("creation") or {}).get("fields") or {}
+        for field, shape in sorted(fields.items()):
+            if "object" not in str(shape.get("type") or "").split(" | "):
+                continue
+            if "fields" in shape or "additionalProperties" in shape:
+                continue
+            if (collection, field) in FREE_FORM_EXEMPT:
+                continue
+            loose.append(f"{collection}.{field}")
+    return loose
+
+
+def test_no_published_write_field_is_a_free_form_object():
+    """An untyped blob is a field nobody can fill in and nothing can refuse.
+
+    Declare the shape in health-info's write schema, or name the field in
+    FREE_FORM_EXEMPT with the reason it is a blob. `medications.schedule` is the one
+    exception: the union of five shapes, read from `rules` rather than from `properties`,
+    and `measurements.components` needs none — a typed map declares its values.
+    """
+    loose = free_form_write_fields(MEDICATIONS_IN, set(WRITE_COLLECTIONS))
+
+    assert loose == [], (
+        f"health-info publishes {', '.join(loose)} as a free-form object: declare the shape "
+        "in its write schema, or add the field to FREE_FORM_EXEMPT with the reason"
+    )
+
+
+def test_the_guard_names_the_collection_and_the_field_it_refuses():
+    """A blob dropped into a published shape is caught here, not by a caller's 422."""
+    document = copy.deepcopy(MEDICATIONS_IN)
+    document["components"]["schemas"]["MedicationIn"]["properties"]["metadata"] = {"type": "object"}
+
+    assert free_form_write_fields(document, set(WRITE_COLLECTIONS)) == ["medications.metadata"]
+
+
+def test_the_schedule_exception_is_named_rather_than_passed_over(monkeypatch):
+    """The union declares no properties, so the exemption is what keeps the guard honest."""
+    monkeypatch.setattr(sys.modules[__name__], "FREE_FORM_EXEMPT", frozenset())
+    schedule = MEDICATIONS_IN["components"]["schemas"]["MedicationIn"]["properties"]["schedule"]
+
+    assert "properties" not in schedule["anyOf"][0]
+    published = _write_surface(MEDICATIONS_IN, set(WRITE_COLLECTIONS))
+    assert published["medications"]["creation"]["fields"]["schedule"]["type"] == "object | null"
+    assert free_form_write_fields(MEDICATIONS_IN, set(WRITE_COLLECTIONS)) == [
+        "medications.schedule"
+    ]

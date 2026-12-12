@@ -297,3 +297,44 @@ def test_a_document_without_a_zone_keeps_the_deployments(tmp_path, monkeypatch):
         "timezone": "Europe/Lisbon",
         "timezone_source": "environment",
     }
+
+
+def test_an_unnamed_zone_becomes_health_infos_own_for_the_account(tmp_path, monkeypatch):
+    """Nothing named a day, so the one health-info already draws the dose grid in is it."""
+    monkeypatch.setenv("TZ", "Europe/Lisbon")
+    settings = Settings(_env_file=None, cache_dir=str(tmp_path))
+    settings._environment_tz = "Europe/Lisbon"
+
+    assert settings.timezone_configured() is False
+    assert settings.adopt_account_timezone("Pacific/Auckland") is True
+
+    assert settings.tz == "Pacific/Auckland"
+    assert settings.timezone_note() == {
+        "timezone": "Pacific/Auckland",
+        "timezone_source": "health-info account",
+        "environment_timezone": "Europe/Lisbon",
+        "timezone_note": "health-info's zone for this account is the day; TZ is the deployment "
+        "default",
+    }
+
+
+def test_a_named_zone_is_never_replaced_by_health_infos(tmp_path, monkeypatch):
+    """An explicit setting always wins, which is why the read is skipped entirely."""
+    monkeypatch.chdir(tmp_path)
+    settings = Settings(_env_file=None, cache_dir=str(tmp_path), tz="Pacific/Auckland")
+    settings._tz_source = "settings document"
+
+    assert settings.timezone_configured() is True
+    assert settings.adopt_account_timezone("Europe/Berlin") is False
+    assert settings.tz == "Pacific/Auckland"
+    assert settings.timezone_note()["timezone_source"] == "settings document"
+
+
+@pytest.mark.parametrize("zone", [None, "", "Mars/Olympus"])
+def test_a_zone_this_process_cannot_place_is_left_alone(tmp_path, zone):
+    """A name no ZoneInfo holds would raise in every later calendar conversion."""
+    settings = Settings(_env_file=None, cache_dir=str(tmp_path))
+
+    assert settings.adopt_account_timezone(zone) is False
+    assert settings.tz == "UTC"
+    assert settings.timezone_note() == {"timezone": "UTC", "timezone_source": "default"}

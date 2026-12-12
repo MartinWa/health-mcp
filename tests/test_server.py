@@ -410,6 +410,8 @@ def test_status_short_circuits_the_context_read_when_health_info_reports_not_ok(
 
     async def go():
         async with Client(mcp) as client:
+            # The lifespan reads the account's zone once, which is not the read under test.
+            calls.clear()
             return await client.call_tool("get_status", {})
 
     out = run(go()).data
@@ -1431,4 +1433,97 @@ def test_a_reload_carries_the_accounts_day_and_where_it_came_from(tmp_path, monk
         "environment_timezone": "UTC",
         "timezone_note": "the settings document sets this account's day; TZ is the deployment "
         "default",
+    }
+
+
+def test_the_server_takes_health_infos_zone_when_the_settings_name_none(tmp_path, monkeypatch):
+    """One day boundary: the grid's own zone is the day, not the deployment's fallback."""
+    from fastmcp import Client
+
+    monkeypatch.chdir(tmp_path)
+    settings = make_settings(tmp_path, tz="UTC")
+    source = records_source(
+        tmp_path,
+        {
+            "health": {"status": "ok", "registry_version": 1},
+            "summary": {"summary": {"person": {"timezone": "Pacific/Auckland"}}},
+        },
+        settings=settings,
+    )
+    mcp = create_server(settings, sources={"records": source})
+
+    async def go():
+        async with Client(mcp) as client:
+            return await client.call_tool("get_status", {})
+
+    out = run(go()).data
+
+    assert out["timezone"] == "Pacific/Auckland"
+    assert out["timezone_source"] == "health-info account"
+    assert out["today"] == today_local("Pacific/Auckland")
+    assert out["account_timezone"] == "Pacific/Auckland"
+    # The two zones in one call agree, so there is no note explaining a disagreement.
+    assert "timezone_note" not in out
+    # Every source reads the live settings, so the grid moved with the adopted zone.
+    assert source.tz == "Pacific/Auckland"
+
+
+def test_an_unreachable_health_info_keeps_the_day_it_falls_back_to(tmp_path, monkeypatch):
+    """Nothing is invented when the read fails: the fallback is named as it always was."""
+    from fastmcp import Client
+
+    monkeypatch.chdir(tmp_path)
+    settings = make_settings(tmp_path, tz="UTC")
+    source = records_source(
+        tmp_path, {"health": {"status": "ok", "registry_version": 1}}, settings=settings
+    )
+    mcp = create_server(settings, sources={"records": source})
+
+    async def go():
+        async with Client(mcp) as client:
+            return await client.call_tool("get_status", {})
+
+    out = run(go()).data
+
+    assert out["timezone"] == "UTC"
+    assert out["timezone_source"] == "default"
+    assert "account_timezone" not in out
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_reload_keeps_health_infos_zone_where_the_save_names_none(tmp_path, monkeypatch):
+    """A save must not drop the account's day back to the deployment's `TZ`."""
+    monkeypatch.chdir(tmp_path)
+    # No `TZ` and no stored zone: the day is the model's own default until the read answers.
+    monkeypatch.delenv("TZ", raising=False)
+    owner()
+    write_settings({"sources": {"records": {"url": "https://records.test"}}})
+    set_source_config(owner(), "records", token="records-token")
+    settings = make_settings(
+        tmp_path,
+        tz="UTC",
+        records_api_url="https://records.test",
+        records_api_token="records-token",
+    )
+
+    def build(fresh, cache, *, plan=None):
+        return {
+            "records": records_source(
+                tmp_path,
+                {
+                    "health": {"status": "ok", "registry_version": 1},
+                    "summary": {"summary": {"person": {"timezone": "Pacific/Auckland"}}},
+                },
+                settings=fresh,
+            )
+        }
+
+    monkeypatch.setattr(registry, "build_sources", build)
+    mcp = create_server(settings)
+    run(mcp.reload_sources(owner()))
+
+    assert settings.tz == "Pacific/Auckland"
+    assert settings.timezone_note() == {
+        "timezone": "Pacific/Auckland",
+        "timezone_source": "health-info account",
     }
