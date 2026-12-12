@@ -382,6 +382,11 @@ POSTs one row into one health-info collection; it never updates and never delete
   `health_info_propose` are `read_only: false`, non-destructive and not idempotent;
   `refresh_cache` is `read_only: false`, `destructive: true`, idempotent; every other
   tool is `read_only: true` and idempotent.
+- `destructive: false` on the proposal tool describes the call, not what the call can lead
+  to: it queues one request, and nothing is removed until the owner clicks. So a client
+  that auto-approves non-destructive writes will send these without a prompt, which is
+  intended — the gate that matters is that click rather than the prompt, and asking twice
+  for one decision would teach a caller to approve retractions reflexively.
 
 ### Asking instead: `health_info_propose(collection, row_id, reason)`
 
