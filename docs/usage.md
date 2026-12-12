@@ -461,8 +461,10 @@ plan to empty a collection.
 `reason` is what the owner decides on, so it is required and a blank one is refused rather
 than queued. Asking twice for a row that already has an open proposal answers that
 proposal with `replayed: true` and queues nothing, so a retry is safe without an
-`idempotency_key` — this tool takes none. The rest of the answer is the create shape, and
-a `422` names what was wrong.
+`idempotency_key` — this tool takes none. That covers the open ask only: once the owner has
+dismissed one, a fresh ask queues again without telling you he already said no, so read the
+row and the reason before repeating a question he has answered. The rest of the answer is
+the create shape, and a `422` names what was wrong.
 
 ## From a token
 

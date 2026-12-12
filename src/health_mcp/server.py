@@ -1862,9 +1862,10 @@ def health_info_propose_tool(sources: Mapping[str, Source], settings: Settings) 
         and read a row before naming it.
 
         A repeat ask for a row that already has an open proposal answers that proposal with
-        `replayed: true` and writes nothing, so a retried ask never queues twice. Once the
-        owner decides — `applied` or `dismissed` — the row is free for the next ask, and the
-        queue itself is his page rather than a tool here.
+        `replayed: true` and writes nothing, so a retried ask never queues twice while the
+        ask is still open. Once the owner decides — `applied` or `dismissed` — the row is
+        free for the next ask, which queues a fresh one, and the queue itself is his page
+        rather than a tool here.
 
         Answers carry `outcome`: `created` with the proposal it stored, `refused` when nothing
         was queued (an unknown collection is refused here with the whole list, and an

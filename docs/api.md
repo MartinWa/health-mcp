@@ -401,9 +401,11 @@ then runs in his own session under the row's own rules.
 - The answer is the create shape — `outcome`, `collection`, `location`, `created`,
   `warnings`, `contract_version` — because it stored one proposal row. A second ask for
   a row that already has one open answers that proposal with `200` and `replayed: true`
-  and writes nothing, so a retried ask never queues twice. That is a row's answer, not a
-  key's, which is why this tool takes no `idempotency_key`: asking again is already
-  safe without one.
+  and writes nothing, so a retried ask never queues twice while the ask is still open.
+  That is a row's answer, not a key's, which is why this tool takes no
+  `idempotency_key`: asking again is already safe without one. Deduplication is the open
+  ask alone, so once the owner has dismissed one, a fresh ask queues again — 201, and
+  nothing in that answer says the owner already said no.
 - An unknown collection is refused here, with the whole list beside it. A `422` from
   upstream names the field instead: an id that is not this account's own says so. A `5xx`
   is `unanswered`, and asking again finds the open proposal rather than queueing a
