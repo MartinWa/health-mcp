@@ -37,6 +37,11 @@ MAX_TOOL_ROWS = 500
 # without paying a round trip for an answer it already has.
 IDEMPOTENCY_KEY_MAX = 64
 
+# What health-info accepts of a proposal's `reason` (`ProposalIn.reason`, `max_length=2000`).
+# It refuses a longer one with a `422` rather than slicing it, so this side refuses it first
+# for the same reason as the key above.
+PROPOSAL_REASON_MAX = 2000
+
 
 class SiblingError(RuntimeError):
     def __init__(

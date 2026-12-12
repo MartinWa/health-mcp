@@ -33,7 +33,7 @@ from .config import (
     read_setting,
 )
 from .log import configure_logging
-from .sibling import IDEMPOTENCY_KEY_MAX
+from .sibling import IDEMPOTENCY_KEY_MAX, PROPOSAL_REASON_MAX
 from .sources.base import AGENTS_ALL, DateStr, MaxPoints, SeriesFlag, Source
 from .sources.openwearables import OpenWearablesSource
 from .sources.records import ROWS, RecordsSource
@@ -1840,18 +1840,24 @@ def health_info_propose_tool(sources: Mapping[str, Source], settings: Settings) 
         ],
         reason: Annotated[
             str,
-            Field(description="Why the row should go, in your own words; at most 2000 characters"),
+            Field(
+                description=(
+                    "Why the row should go, in your own words; at most "
+                    f"{PROPOSAL_REASON_MAX} characters, which is health-info's own ceiling"
+                )
+            ),
         ],
     ) -> dict[str, Any]:
         """Ask health-info's owner to retract one row. This call deletes nothing itself.
 
         It writes one proposal, which queues the row on health-info's `/proposals` page: the
         owner reads the reason you give and clicks, and the retraction then runs in his own
-        session under that row's own rules. Nothing in this server deletes, and there is no
-        endpoint that does, because a delete destroys content and an instruction injected
-        through a note or a workout name would then be destructive. So this is how a row that
-        should not exist at all goes: a duplicate, a test row, a row written into the wrong
-        collection.
+        session under that row's own rules. This server issues no delete and has no tool for
+        one, because a delete destroys content and an instruction injected through a note or a
+        workout name would then be destructive. That is this server's restriction, not
+        health-info's: that service routes `DELETE` on the collections it accepts rows for, so
+        a proposal is the only way a row that should not exist at all goes from this tool: a
+        duplicate, a test row, a row written into the wrong collection.
 
         It is not how a wrong row is fixed. A wrong row is corrected: `health_info_create` a
         row of the same shape carrying `corrects_id` naming it, and every read then shows the
@@ -1863,9 +1869,10 @@ def health_info_propose_tool(sources: Mapping[str, Source], settings: Settings) 
 
         A repeat ask for a row that already has an open proposal answers that proposal with
         `replayed: true` and writes nothing, so a retried ask never queues twice while the
-        ask is still open. Once the owner decides — `applied` or `dismissed` — the row is
-        free for the next ask, which queues a fresh one, and the queue itself is his page
-        rather than a tool here.
+        ask is still open. Once the owner dismisses one the row is free for the next ask,
+        which queues a fresh one. Once he applies one the row is gone, so a further ask is
+        refused as a row this account does not have rather than queueing. The queue itself is
+        his page rather than a tool here.
 
         Answers carry `outcome`: `created` with the proposal it stored, `refused` when nothing
         was queued (an unknown collection is refused here with the whole list, and an
@@ -1879,6 +1886,17 @@ def health_info_propose_tool(sources: Mapping[str, Source], settings: Settings) 
             return {
                 "error": "health-info is not configured",
                 "missing": ["records"],
+                "status": 422,
+                "code": "local_validation",
+                "outcome": "refused",
+                "created": None,
+            }
+        if not settings.writes_enabled():
+            return {
+                "error": (
+                    "writes are switched off in this install's settings document, so no "
+                    "retraction ask is queued: a proposal is a write of its own row"
+                ),
                 "status": 422,
                 "code": "local_validation",
                 "outcome": "refused",
@@ -1906,11 +1924,35 @@ def health_info_propose_tool(sources: Mapping[str, Source], settings: Settings) 
                 "outcome": "refused",
                 "created": None,
             }
+        if row_id < 1:
+            return {
+                "error": (
+                    f"row_id is {row_id}: rows are numbered from 1, and health-info refuses "
+                    "a lower id with a 422 rather than costing this call a round trip"
+                ),
+                "status": 422,
+                "code": "local_validation",
+                "outcome": "refused",
+                "created": None,
+            }
         if not reason.strip():
             return {
                 "error": (
                     "reason is empty: the owner decides on your words alone, so they have to "
                     "say why the row should go"
+                ),
+                "status": 422,
+                "code": "local_validation",
+                "outcome": "refused",
+                "created": None,
+            }
+        if len(reason) > PROPOSAL_REASON_MAX:
+            return {
+                "error": (
+                    f"reason is {len(reason)} characters; health-info accepts at most "
+                    f"{PROPOSAL_REASON_MAX} and refuses a longer one with a 422 rather than "
+                    "shortening it, so this one is refused here instead of costing a round "
+                    "trip for the same answer"
                 ),
                 "status": 422,
                 "code": "local_validation",

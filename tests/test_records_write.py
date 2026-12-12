@@ -10,7 +10,12 @@ from helpers import make_settings, owner, records_envelope, records_source, writ
 
 from health_mcp.config import WRITE_COLLECTIONS, load_settings
 from health_mcp.server import create_server, health_info_create_tool, health_info_propose_tool
-from health_mcp.sibling import IDEMPOTENCY_KEY_MAX, MAX_TOOL_ROWS, SiblingClient
+from health_mcp.sibling import (
+    IDEMPOTENCY_KEY_MAX,
+    MAX_TOOL_ROWS,
+    PROPOSAL_REASON_MAX,
+    SiblingClient,
+)
 from health_mcp.sources.records import MEMORY_LIMIT, ROWS, RecordsSource
 from health_mcp.store import CacheStore
 
@@ -1709,6 +1714,73 @@ def test_a_proposal_with_no_reason_is_refused_because_the_owner_decides_on_the_w
     assert out["code"] == "local_validation"
     assert out["outcome"] == "refused"
     assert "reason" in out["error"]
+
+
+def test_a_proposal_is_refused_when_the_document_allows_no_writes(tmp_path, monkeypatch):
+    """An empty list means `apply_tools` never registers this tool, which is not a guarantee.
+
+    The closure is reachable by any caller holding it, so it asks the same document that
+    would have withheld it, exactly as `health_info_create` does.
+    """
+    sent: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request.url.path)
+        return httpx.Response(201, json=PROPOSAL)
+
+    settings = writing_settings(tmp_path, monkeypatch, writes={"collections": []})
+    tool = health_info_propose_tool(
+        {"records": source_with(tmp_path, {"proposals": handler})}, settings
+    )
+
+    assert settings.writes_enabled() is False
+
+    out = run(tool("memory", 4, "a duplicate"))
+
+    assert out["outcome"] == "refused"
+    assert out["status"] == 422
+    assert out["code"] == "local_validation"
+    assert "writes are switched off" in out["error"]
+    assert out["created"] is None
+    assert sent == []
+
+
+def test_a_proposal_naming_a_row_id_below_one_is_refused_here(tmp_path, monkeypatch):
+    """health-info bounds `row_id` at 1, so a zero is the same answer one round trip later."""
+    sent: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request.url.path)
+        return httpx.Response(201, json=PROPOSAL)
+
+    settings, tool = proposal_tool(tmp_path, monkeypatch, {"proposals": handler})
+
+    out = run(tool("memory", 0, "a duplicate"))
+
+    assert out["outcome"] == "refused"
+    assert out["status"] == 422
+    assert "row_id" in out["error"]
+    assert out["created"] is None
+    assert sent == []
+
+
+def test_a_reason_past_the_ceiling_is_refused_here_rather_than_shortened(tmp_path, monkeypatch):
+    """The tool's own schema promises 2000, so the local refusal has to keep that promise."""
+    sent: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request.url.path)
+        return httpx.Response(201, json=PROPOSAL)
+
+    settings, tool = proposal_tool(tmp_path, monkeypatch, {"proposals": handler})
+
+    out = run(tool("memory", 4, "x" * (PROPOSAL_REASON_MAX + 1)))
+
+    assert out["outcome"] == "refused"
+    assert out["status"] == 422
+    assert str(PROPOSAL_REASON_MAX) in out["error"]
+    assert out["created"] is None
+    assert sent == []
 
 
 def test_a_row_this_account_does_not_own_is_refused_with_the_status_upstream_gave(
