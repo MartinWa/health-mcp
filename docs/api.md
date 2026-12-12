@@ -12,8 +12,8 @@ uv run python -m health_mcp.tools --names --agent health-coach   # one exposure 
 ```
 
 This page covers what a tool list cannot express: authentication, which tool exists
-for what, the conventions every answer follows, the profile contract, the one write
-path and the cache.
+for what, the conventions every answer follows, the profile contract, the write tools
+and the cache.
 
 ## Authentication
 
@@ -55,7 +55,7 @@ client to its set is done in the client's tool selection, not by a server-side f
 
 Both sets share the general composites and the per-day reads. The health-coach set adds
 the coaching composites — adherence, goal progress, readiness, workload, medicine
-impact — the deeper Open Wearables reads, medicine logs and labs, and the write tool.
+impact — the deeper Open Wearables reads, medicine logs and labs, and the write tools.
 It is not a superset: `get_exercise_detail`, `get_lifting_records`, `get_lifting_sets`
 and `get_yearly_progress` are `health` only.
 
@@ -291,7 +291,7 @@ There are two, and neither deletes. Both are registered only when
 client given one of these tools can call it, so who *should* have it is the client's
 selection, not the server's.
 
-`health_info_create(fields, collection)` is the only path that adds a stored row. It
+`health_info_create(fields, collection)` is the only path that adds a stored health row. It
 POSTs one row into one health-info collection; it never updates and never deletes.
 
 - `collection` is required, with no default: a write that omits it lands nowhere

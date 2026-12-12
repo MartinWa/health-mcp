@@ -1677,7 +1677,7 @@ def compose_refresh(sources: Mapping[str, Source], source: str = "all") -> dict[
 
 
 def health_info_create_tool(sources: Mapping[str, Source], settings: Settings) -> Any:
-    """The one write tool: one collection per call, validated against the settings document."""
+    """The create tool: one collection per call, validated against the settings document."""
 
     async def health_info_create(
         fields: Annotated[

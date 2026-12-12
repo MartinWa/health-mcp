@@ -251,7 +251,7 @@ Which tools a client should see is decided per client, not per connection: the s
 registers every tool of every configured source, and the two exposure sets — `health`
 and `health-coach` — say which subset each client persona gets. The health-coach set
 adds adherence, goals, readiness, workload, medicine impact, the deeper Open
-Wearables reads and the write tool; [API](api.md#exposure-sets) lists both sets and
+Wearables reads and the write tools; [API](api.md#exposure-sets) lists both sets and
 the command that prints them.
 
 ## Composite tools
@@ -363,8 +363,8 @@ the person reading it.
 
 ## Writing with health_info_create
 
-`health_info_create(fields, collection)` is the only tool that adds a stored row, and it
-exists only when `writes.collections` is non-empty and health-info is configured. It
+`health_info_create(fields, collection)` is the only tool that adds a stored health row, and
+it exists only when `writes.collections` is non-empty and health-info is configured. It
 POSTs one row into one collection; nothing in this server updates or deletes.
 
 `collection` has no default: a write that omits it lands nowhere rather than in the one

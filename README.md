@@ -122,7 +122,7 @@ these pages, is authoritative — see [the API](docs/api.md).
 **Using the server**
 
 - [Usage](docs/usage.md): the tools, the settings page, priority and categories
-- [API](docs/api.md): the tool surface, exposure sets and the write tool
+- [API](docs/api.md): the tool surface, exposure sets and the write tools
 
 **Deploying and running the server**
 
