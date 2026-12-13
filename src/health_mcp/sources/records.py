@@ -43,6 +43,7 @@ from ..sibling import (
 from ..store import CacheStore
 from ..utils import (
     DEFAULT_WINDOW_DAYS,
+    MAX_RANGE_DAYS,
     local_day_str,
     parse_date,
     to_local_dates,
@@ -409,6 +410,14 @@ ROWS: dict[str, tuple[bool, tuple[str, ...]]] = {
         ("created_at", "due_at", "id", "importance", "kind", "observed_at", "status"),
     ),
 }
+
+# The collections people author ahead of the day. A default window that stopped at today
+# would hide the very row the question was about, so these reach forward instead.
+FORWARD_REACH: frozenset[str] = frozenset({"appointments", "events"})
+
+# How far ahead an undated read of those reaches. A year is the longest anyone books, and
+# both collections are sparse: the extra span fetches no extra page.
+FORWARD_WINDOW_DAYS = 365
 
 
 def configured(settings: Settings) -> bool:
@@ -1565,18 +1574,23 @@ class RecordsSource:
         sort: str | None = None,
         limit: PageLimit = None,
     ) -> dict[str, Any]:
-        """One collection as far as this read went, newest local day first, each id in hand.
+        """One collection as far as this read went, ordered by local day, each id in hand.
 
-        The dispatch is the `ROWS` table in this module rather than a guess: a collection
+        Newest day first, except that the nearest upcoming day leads for `appointments` and
+        `events`, whose window reaches a year ahead: "what is next" is that collection's first
+        row. The dispatch is the
+        `ROWS` table in this module rather than a guess: a collection
         whose route takes no window is read without one however the dates are filled, and a
         sort key that route does not offer is refused by name instead of dropped. Nothing
         here picks a winner among the rows, which is the point — a second programme row
         shows up as a second id, where a tool that ranks rows to one cannot say so.
 
         What was left out is stated rather than implied: `window` is the window that was
-        read, 30 days ending today when the caller gave no dates, and a route that takes no
-        window reads all it has; `truncated` means this read kept fewer rows than it fetched,
-        and `fetch_truncated` means upstream had more pages than the cap allowed.
+        read, 30 days ending today when the caller gave no dates — and ending a year ahead
+        for `appointments` and `events`, whose rows are authored before the day — and a route
+        that takes no window reads all it has; `truncated` means this read kept fewer rows
+        than it fetched, and `fetch_truncated` means upstream had more pages than the cap
+        allowed.
         """
         spec = ROWS.get(collection)
         if spec is None:
@@ -1591,20 +1605,29 @@ class RecordsSource:
                 "note": f"the {collection} block is switched off on the settings page",
             }
         windowed, keys = spec
+        today = today_local(self.tz)
         params: dict[str, Any] = {}
         window: dict[str, str] | None = None
         if windowed:
             try:
-                end = (
-                    parse_date(end_date)
-                    if end_date is not None
-                    else parse_date(today_local(self.tz))
-                )
+                today_date = parse_date(today)
+                named_end = parse_date(end_date) if end_date is not None else None
+                # The start anchors to today, so a forward collection keeps its 30 past days;
+                # a named end still anchors it, as it always did.
                 start = (
                     parse_date(start_date)
                     if start_date is not None
-                    else end - timedelta(days=DEFAULT_WINDOW_DAYS - 1)
+                    else (named_end or today_date) - timedelta(days=DEFAULT_WINDOW_DAYS - 1)
                 )
+                # Only an unanswered end reaches forward: a caller who named one meant it. The
+                # shared cap then bounds the days reached forward, never a span the caller named
+                # and never the end before today — a start too far back stays a refusal.
+                end = named_end or today_date
+                if collection in FORWARD_REACH and named_end is None:
+                    end = min(
+                        today_date + timedelta(days=FORWARD_WINDOW_DAYS),
+                        max(today_date, start + timedelta(days=MAX_RANGE_DAYS - 1)),
+                    )
                 validate_range(start.isoformat(), end.isoformat())
             except ValueError as exc:
                 return {"error": str(exc)}
@@ -1628,8 +1651,20 @@ class RecordsSource:
             )
         except Exception as exc:
             return {**self._error(exc), "available": False, "reason": "unavailable"}
-        ordered = _by_local_day(rows, self.tz)
+        days = local_days([{"at": _stamp(row)} for row in rows], self.tz)
+        by_day = _by_local_day(rows, days)
+        if collection in FORWARD_REACH:
+            by_day = _upcoming_first(by_day, today)
+        ordered = [row for row, _day in by_day]
         shown = ordered[:cap]
+        order = (
+            f"the nearest upcoming local day in {self.tz} first, then the past newest first, "
+            "id ascending inside a day; a row with no readable stamp keeps its upstream "
+            "place at the end"
+            if collection in FORWARD_REACH
+            else f"newest local day in {self.tz} first, then id ascending; a row with no "
+            "readable stamp keeps its upstream place at the end"
+        )
         answer: dict[str, Any] = {
             "available": True,
             "source": self.NAME,
@@ -1639,17 +1674,19 @@ class RecordsSource:
             "ids": [_identifier(row) for row in shown],
             "window": window,
             "sorted_by": sort or "the route's own default",
-            "order": (
-                f"newest local day in {self.tz} first, then id ascending; a row with no "
-                "readable stamp keeps its upstream place at the end"
-            ),
+            "order": order,
             "truncated": len(ordered) > cap,
             "fetch_truncated": more,
         }
         if not windowed and (start_date is not None or end_date is not None):
             answer["ignored_dates"] = {"start_date": start_date, "end_date": end_date}
         if not shown:
-            answer["note"] = f"this account has no {collection} rows"
+            # An empty window is not an empty account: a row dated after `end` is outside it.
+            answer["note"] = (
+                f"this account has no {collection} rows in the window"
+                if windowed
+                else f"this account has no {collection} rows"
+            )
         return answer
 
     async def health_info_schema(self) -> dict[str, Any]:
@@ -1719,16 +1756,32 @@ def _stamp(row: dict[str, Any]) -> str:
     return ""
 
 
-def _by_local_day(rows: list[dict[str, Any]], tz: str) -> list[dict[str, Any]]:
+def _by_local_day(rows: list[dict[str, Any]], days: list[str]) -> list[tuple[dict[str, Any], str]]:
     """Newest local day first, and the id ascending inside that day.
 
     Two sorts on purpose: the day has to descend while the id climbs, and one comparison
     cannot do both. A row whose stamp does not parse has no day, so it sorts after every
     dated row and keeps the order upstream gave it.
     """
-    days = local_days([{"at": _stamp(row)} for row in rows], tz)
     by_id = sorted(zip(rows, days, strict=True), key=lambda pair: _identifier(pair[0]))
-    return [row for row, _day in sorted(by_id, key=lambda pair: pair[1], reverse=True)]
+    return sorted(by_id, key=lambda pair: pair[1], reverse=True)
+
+
+def _upcoming_first(
+    keyed: list[tuple[dict[str, Any], str]], today: str
+) -> list[tuple[dict[str, Any], str]]:
+    """The nearest day from today onwards first, then the past newest first, id ascending.
+
+    A collection authored ahead of the day answers "what is next" from its first row, which
+    newest first cannot do once the window reaches into the future. A row with no readable
+    day has no place in that split, so it stays where `_by_local_day` left it, at the end.
+    """
+    ahead = sorted(
+        (pair for pair in keyed if pair[1] and pair[1] >= today),
+        key=lambda pair: (pair[1], _identifier(pair[0])),
+    )
+    behind = [pair for pair in keyed if not (pair[1] and pair[1] >= today)]
+    return [*ahead, *behind]
 
 
 def _resolve(spec: Any, document: dict[str, Any]) -> dict[str, Any]:

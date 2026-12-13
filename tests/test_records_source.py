@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import date, timedelta
 from pathlib import Path
 
 import httpx
@@ -1290,6 +1291,84 @@ def test_rows_reads_a_collection_whose_route_takes_no_window_and_says_it_ignored
     assert out["ignored_dates"] == {"start_date": "2026-01-01", "end_date": "2026-01-31"}
     assert out["ids"] == [4, 9]
     assert out["count"] == 2
+
+
+def test_an_empty_window_says_so_rather_than_calling_the_account_empty(tmp_path):
+    """A window ends today, so a future row is outside it: an empty read of one proves nothing."""
+    source = local_zone_source(
+        tmp_path,
+        {"appointments": lambda request: [], "medications": lambda request: []},
+    )
+
+    windowed = run(source.health_info_rows("appointments", "2026-01-01", "2026-01-05"))
+    unwindowed = run(source.health_info_rows("medications"))
+
+    assert windowed["note"] == "this account has no appointments rows in the window"
+    assert unwindowed["note"] == "this account has no medications rows"
+
+
+def test_a_forward_collection_reaches_a_year_ahead_and_the_rest_still_end_today(tmp_path):
+    """An appointment is authored before the day, so a window that stopped at today hid it."""
+    source = local_zone_source(
+        tmp_path,
+        {
+            "appointments": lambda request: [],
+            "events": lambda request: [],
+            "doses": lambda request: [],
+        },
+    )
+    today = date.fromisoformat(today_local("Europe/Berlin"))
+    past = (today - timedelta(days=29)).isoformat()
+    ahead = (today + timedelta(days=365)).isoformat()
+
+    appointment = run(source.health_info_rows("appointments"))
+    event = run(source.health_info_rows("events"))
+    dose = run(source.health_info_rows("doses"))
+    named = run(source.health_info_rows("appointments", end_date="2026-01-05"))
+    named_start = run(source.health_info_rows("appointments", start_date="2027-01-05"))
+    far_back = (today - timedelta(days=1600)).isoformat()
+    clamped = run(source.health_info_rows("appointments", start_date=far_back))
+    too_far = run(
+        source.health_info_rows("doses", start_date=(today - timedelta(days=2000)).isoformat())
+    )
+    cap_spent = run(
+        source.health_info_rows(
+            "appointments", start_date=(today - timedelta(days=1830)).isoformat()
+        )
+    )
+    named_span = run(source.health_info_rows("appointments", "2019-01-01", "2025-12-11"))
+
+    assert appointment["window"] == {"start": past, "end": ahead}
+    assert event["window"] == {"start": past, "end": ahead}
+    assert dose["window"] == {"start": past, "end": today.isoformat()}
+    assert named["window"] == {"start": "2025-12-07", "end": "2026-01-05"}
+    assert named_start["window"] == {"start": "2027-01-05", "end": ahead}
+    assert clamped["window"] == {
+        "start": far_back,
+        "end": (today + timedelta(days=229)).isoformat(),
+    }
+    assert "Date range too large" in too_far["error"]
+    assert "Date range too large" in cap_spent["error"]
+    assert "Date range too large" in named_span["error"]
+
+
+def test_a_forward_collection_leads_with_the_nearest_upcoming_row(tmp_path):
+    """Dated after today, newest first would bury next week's appointment under next year's."""
+    today = date.fromisoformat(today_local("Europe/Berlin"))
+    rows = [
+        {"id": 4, "at": (today - timedelta(days=3)).isoformat(), "status": "past"},
+        {"id": 9, "at": (today + timedelta(days=40)).isoformat(), "status": "far"},
+        {"id": 6, "at": (today + timedelta(days=2)).isoformat(), "status": "same-day, later id"},
+        {"id": 5, "at": (today + timedelta(days=2)).isoformat(), "status": "same-day, earlier id"},
+        {"id": 8, "at": today.isoformat(), "status": "today, the boundary"},
+        {"id": 2, "status": "undated"},
+    ]
+    source = local_zone_source(tmp_path, {"appointments": rows})
+
+    out = run(source.health_info_rows("appointments"))
+
+    assert out["ids"] == [8, 5, 6, 9, 4, 2]
+    assert "nearest upcoming" in out["order"]
 
 
 def test_rows_orders_newest_local_day_first_then_the_id_and_carries_every_id(tmp_path):
