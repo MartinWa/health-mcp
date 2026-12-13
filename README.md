@@ -18,8 +18,9 @@ services you already self-host behind one set of tools, so an assistant you talk
 answers from your records, on your host: how the night after a hard session went, what
 your blood pressure has done this month, which doses you still owe today.
 
-It sits in front of four optional upstream APIs — Open Wearables, strong-data,
-health-info and omron-data — and answers over about forty tools, three of which write
+It sits in front of four optional upstream APIs — [Open Wearables](https://github.com/the-momentum/open-wearables),
+[strong-data](https://github.com/MartinWa/strong-data), [health-info](https://github.com/MartinWa/health-info)
+and [omron-data](https://github.com/MartinWa/omron-data) — and answers over about forty tools, three of which write
 and none of which deletes. It runs over stdio for an MCP client on the same machine, or
 as a container behind a reverse proxy taking bearer tokens.
 
