@@ -1,7 +1,8 @@
 # Contributing
 
-Thanks for helping. Setup and the command list are in the [README](README.md); this
-page covers the rules and the paperwork.
+Thanks for helping. Setup and the command list are in the
+[development docs](docs/development.md#setup), and the layout and the agent rules are in
+[AGENTS.md](AGENTS.md); this page covers the rules and the paperwork.
 
 ## Before opening a pull request
 

@@ -68,6 +68,8 @@ upstream: `omron` (omron-data), `openwearables` (Open Wearables), `strong` (stro
 and `records` (health-info). Each card is collapsed until you follow its *Edit* link,
 which opens the form for that one source.
 
+![The sources page: one card per source with its status badge, and the omron-data card open as a form with Enabled, URL, Token, Save and Cancel](images/sources.png)
+
 A card carries:
 
 - **URL** — the upstream API's base URL. Every source needs one.
@@ -98,6 +100,8 @@ account's own row, written by this page and by `/sources`, and read whenever the
 serves that account. The page is one form with five sections — Categories, Context,
 Priority, Day, Writes — and a single *Save changes* button; *Saving applies the change
 to the running server.*
+
+![The settings page: a section per block, the categories as checkbox groups, and Save changes at the end](images/settings.png)
 
 ### Day
 
@@ -218,6 +222,8 @@ A refusal re-renders the page with the reason and changes nothing.
 `/tokens` issues the signed-in account's bearer tokens for `/mcp`. Give a token a name
 you will recognise (unique per account, at most 64 characters) and an optional expiry of
 1 to 3650 days; leave the expiry empty for one that does not expire on its own.
+
+![The tokens page: a row per token with its name, prefix, creation date, expiry and status, then a form to create one](images/tokens.png)
 
 A token belongs to the account that issued it and reaches that account's sources and
 nothing else, so issue one per client rather than sharing one between people: revoking it
@@ -369,149 +375,40 @@ never filters or averages by posture. Data with a silent mix of seated and stand
 readings is not comparable, so the answer states the mix and leaves the judgement to
 the person reading it.
 
-## Writing with health_info_create
+## The write tools
 
-`health_info_create(fields, collection)` is the only tool that adds a stored health row, and
-it exists only when `writes.collections` is non-empty and health-info is configured. It
-POSTs one row into one collection; nothing in this server updates a row or deletes
-anything.
+Three tools can change what health-info stores, and all three are registered only when
+the settings document allows writes and health-info is configured
+([writes](#writes), [the write contract](api.md#the-write-tools)).
 
-`collection` has no default: a write that omits it lands nowhere rather than in the one
-collection reserved for an agent's own conclusions. Three reads make a row buildable
-without guessing: the tool's schema lists every collection this build knows as an
-`enum`, `get_status.write_collections` is the subset this install ticks, and
-`health_info_schema` digests health-info's own OpenAPI document into each collection's
-POST body — its fields, which are required, which nests what, and which collections take
-`corrects_id` — while `health_info_rows` lists what is already stored, ids in hand.
+- `health_info_create(fields, collection)` appends one row. `collection` has no default,
+  because a write that omits it must land nowhere rather than in the one collection
+  reserved for the agent's own conclusions. Three reads make a row without guessing:
+  `health_info_schema` for the body a collection accepts, `get_vocabulary` for every
+  closed value one of its fields takes, `health_info_rows` for what is stored already,
+  ids in hand.
+- `health_info_propose(collection, row_id, reason)` asks the owner to retract a row that
+  should not exist at all — a duplicate, a test row, one written into the wrong
+  collection. It queues a proposal on health-info's `/proposals` page, where he reads
+  `reason` and clicks. One row per call, so a single injected line cannot widen into a
+  plan to empty a collection, and it is not how a wrong row is fixed: that is a
+  correction, below.
+- `set_domain_state(domain, state)` records a standing answer about one domain — that
+  nobody has asked yet (`unknown`), or that the owner knows he has nothing in it
+  (`none`) — so a domain holding no rows reads `none` because he said so rather than
+  because nothing was found. `get_profile` serves it back in `context.domains`.
+- A correction is a create whose row carries `corrects_id` naming the row to supersede.
+  The correcting row is appended and health-info does the superseding, which is the only
+  way data already stored is ever replaced; both rows stay in the audit.
 
-A probe is the cheap version of the same question: `fields` of `{"__probe__": true}`
-answers one collection's shape and, for a field health-info publishes as a union, that
-union's own rules, without reading or posting anything. Send the row you mean to write
-beside it and every field of it is checked against that shape rather than blessed, all
-problems named at once: a `cycle` with no `on_days` comes back as `{"schedule.on_days":
-"required"}`, an unknown key as `{"medication_id": "unknown"}`, and a value outside its
-bound as `{"schedule.every_days": "range"}`, a weekday outside 1..7 as
-`{"schedule.days_of_week": "range"}`. It also runs what a write checks before sending —
-the metric code a `measurements` row names, a `corrects_id` the schema does not declare —
-so a row the probe refuses is a row the write would have refused, and costs no call.
+What belongs where: `memory` holds the agent's own conclusions, `symptoms` and `checkins`
+hold events, `measurements` holds numbers, and the rest follow health-info's own
+documentation. The environment is not writable from here at all: gym access and equipment
+are the owner's own page in health-info, and a `memory` row is not a stand-in for it.
+Nothing on this side deletes anything — the destructive click stays with him.
 
-A row that survives those checks is a dry run, and `dry_run` says whose it was.
-`"health-info"` means the row went to that collection's own `/validate`: the create's
-checks, warnings and refusals, inside a transaction that is rolled back, so `accepted` is
-that service's verdict, `warnings` are its own words, and `would_create` the row a write
-would have stored. A refusal is carried untouched — `code`, `message`, `details`,
-`fields`, `allowed`, `required`, `unknown` — with `accepted: false`. An upstream that
-publishes no such route answers `dry_run: "local"`: the check is then this build's reading
-of the document, so a row it lets through can still be refused upstream. `created` is null
-either way, because a probe writes nothing.
-
-What belongs where: `memory` holds the agent's own conclusions, `symptoms` and
-`checkins` hold events, `measurements` holds numbers, and the rest follow health-info's
-own documentation. The environment and a domain's standing state are the owner's own:
-gym access and equipment are edited on health-info's environment page, "no injuries" is
-a domain state set there, and neither has a tool here. A `memory` row is not a stand-in
-for either. Four refusals are worth knowing before the first write:
-
-- A collection the settings document does not allow is refused with an error that
-  names the settings page. This is the allow list at work, not a bug.
-- `corrects_id` where that collection's write schema does not declare it is refused by
-  name, before anything is sent. Which collections those are is the document's answer,
-  not a list to memorise: `health_info_schema` reports `accepts_corrects_id` per
-  collection, and a probe reports the same for one, so a collection that has since
-  gained the field is written. Where the schema cannot be read the refusal says it could
-  not be checked rather than claiming the field is undeclared.
-- A `memory` row carrying `pinned` is refused: pinning is the owner's own gesture,
-  and the agent does not make it. Write the row without the field.
-- A `measurements` row is validated locally before anything is sent: a metric code
-  health-info does not list, or a shape the registry does not allow for that code,
-  comes back as a refusal naming the field, not as an upstream traceback. The codes are
-  `get_vocabulary`'s `metrics`, each with its unit and the `use` it accepts. An upstream
-  `422` names the field too.
-
-One carve-out lets stored data change: a row carrying `corrects_id` names an existing
-row, and health-info supersedes that row. This is the only way data already written is
-ever replaced, and it is still a POST — the server appends a correcting row and lets
-health-info do the superseding. Which collections take the field is that service's own
-write schema: `accepts_corrects_id` in `health_info_schema`, or in a probe of the one
-collection, is the answer to read. Without it, a correction is a second row beside the
-first, and the newest wins on every read.
-
-A refused write answers `status` and `code` when upstream sent them, and `outcome`:
-`refused` means nothing was stored — every `4xx`, including a `429` past its retries,
-which is rejected before the view runs, and a `422` with `code: local_validation`, which
-is one this side refused — and `unanswered` means the row may have committed with its
-answer lost, which is the POST answering with no status at all or a `5xx`. A read-back
-after `unanswered` says what landed; it does not make a re-send safe, because with no key
-a retry is a new row. The safe retry is one carrying the same `idempotency_key` the first
-attempt sent, and this side mints none: a key nobody sent would protect an attempt nobody
-named. `fields` splits a refusal per field, in health-info's own words where it sent
-them — a wrong type and an out-of-range value stay apart — and otherwise `invalid` for a
-field its `details` names, `unknown` for its `unknown` list, `required` for its
-`required` list. Those are the eleven words it emits — `required`, `unknown`, `type`,
-`member`, `range`, `format`, `precision`, `timezone`, `too_long`, `too_short`, `invalid`
-— and no word here is invented; an unmapped pydantic kind can still arrive verbatim, as
-`finite_number` does for an infinity.
-A successful write is `outcome: created` with the row under `created`, and every refusal
-carries `created: null`, so one key answers "did it land". The answer carries no
-`cache_age_hours`, because a write reads no cache — that figure belongs to a read.
-
-A write may carry `idempotency_key`, which names one attempt and is what makes a retry
-safe. Resend it and health-info answers the row that attempt already wrote instead of
-appending a second; that answer is still `outcome: created`, with `replayed: true` beside
-it, and nothing was written twice. A `200` with no key says no such thing, and carries no
-`replayed`. It is per attempt, so a new attempt needs a new key, and it is never derived
-from the row: a correction is a second row naming the first, and a body-derived key would
-swallow the correction as a duplicate. A blank key is refused here, because it would
-silently protect nothing. One longer than 64 characters is refused here too — health-info
-would answer it with a `422` whose `fields` says `{"Idempotency-Key": "too_long"}`, and
-would never shorten it, so refusing first only saves a round trip for the same answer.
-
-## Asking for a retraction
-
-`health_info_propose(collection, row_id, reason)` asks the owner to retract one row, and
-is registered on the same switch as the create tool. It writes no health data: it queues
-a proposal, which appears on health-info's `/proposals` page, and the retraction runs in
-the owner's own session when he clicks. This server deletes nothing: its two write verbs
-are `post` and `put`, and an injected instruction in a note or a workout name cannot turn
-into a deletion here. That is this build's restriction rather than health-info's — that service exposes
-`DELETE` on each of the fifteen collections to the same bearer token, so a token that
-leaked is worth revoking whatever this side offers.
-
-Use it for a row that should not exist at all: a duplicate, a test row, a row written into
-the wrong collection. It is not how a wrong row is fixed — that is `health_info_create`
-with `corrects_id`, which supersedes the row and leaves both in the audit. One row per
-call, because several targets in one ask would let a single injected line widen into a
-plan to empty a collection.
-
-`reason` is what the owner decides on, so it is required and a blank one is refused rather
-than queued. Asking twice for a row that already has an open proposal answers that
-proposal with `replayed: true` and queues nothing, so a retry is safe without an
-`idempotency_key` — this tool takes none. That covers the open ask only: once the owner has
-dismissed one, a fresh ask queues again without telling you he already said no, so read the
-row and the reason before repeating a question he has answered. The rest of the answer is
-the create shape, and a `422` names what was wrong.
-
-## Recording that a domain is empty
-
-`set_domain_state(domain, state)` records a standing answer about one domain, registered on
-the same switch as the other two write tools. `unknown` means nobody has asked yet, `none`
-means the owner knows he has nothing in it. It is the one write here that stores no row:
-health-info keeps it as the domain's own state, so a domain with no rows reads `none`
-because he said so rather than because nothing was found. `get_profile` serves it back in
-`context.domains`.
-
-Give it the domain name health-info itself uses. The ones that take an answer are that
-service's registry, not a list in this server, so a domain that cannot be empty — identity,
-the environment, the programme — is refused with `invalid_state` and the list of the ones
-that can. The same answer twice changes nothing.
-
-A stored answer carries `outcome: stored`, `domain`, `state`, `status` and
-`contract_version`; a refusal or an `unanswered` write carries `error`, `status`, `code`
-and `allowed` where health-info sent one, and no `domain`. An `unanswered` write is safe
-to send again, since the same body leaves the same state. That `state` is health-info's
-own derived answer rather than an echo of what was sent: `none` where the owner said so
-and nothing was recorded after, `present` where rows exist, `unknown` where nobody has
-answered. Sending `unknown` for a domain that holds rows therefore answers `present`.
+A probe, the dry run it runs, the refusal fields and `idempotency_key` are the contract,
+not the workflow: [the write tools](api.md#the-write-tools).
 
 ## From a token
 
