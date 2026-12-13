@@ -10,7 +10,7 @@
 A [Model Context Protocol](https://modelcontextprotocol.io) server for personal
 health data. It sits in front of four optional upstream APIs — Open Wearables,
 strong-data, health-info and omron-data — and unifies what they hold into about
-forty analysis tools — two of them write, and neither deletes — one SQLite file and
+forty analysis tools — three of them write, and none deletes — one SQLite file and
 three Django pages. It runs
 over stdio for a local MCP client, or as a container behind a reverse proxy
 taking bearer tokens.

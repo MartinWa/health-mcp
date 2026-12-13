@@ -194,10 +194,11 @@ tool's own schema lists the same closed set as an `enum`, so neither page repeat
 ([API](api.md#the-write-tools)). A proposal names a row in any of that set rather than
 being limited to the ticked subset, because it writes no health data. health-info's
 `practitioners` and `labs` are read-only with no write schema at all, and its
-`environment` and domain states are the owner's own pages rather than rows, so no amount
-of work here makes any of those writable. The list
+`environment` page is the owner's own rather than a row, so no amount of work here makes
+either of those writable; a domain's standing state is the one singleton that does have a
+tool, and it sets no row. The list
 is the switch: an empty list means writes are off — `get_status.writes_enabled` says so
-— and neither write tool is registered at all. There is no separate on/off key; a legacy
+— and no write tool is registered at all. There is no separate on/off key; a legacy
 `writes.enabled` in an old document is dropped, and an install that had it off keeps
 zero collections.
 

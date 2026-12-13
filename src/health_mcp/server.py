@@ -1049,12 +1049,16 @@ async def compose_profile(
                 out["environment"] = _unavailable("unavailable", str(exc) or type(exc).__name__)
             else:
                 block = page.get("environment")
-                block = block if isinstance(block, dict) else {}
-                out["environment"] = {
-                    "available": True,
-                    "state": block.get("state"),
-                    **{key: block.get(key) for key in ENVIRONMENT_FIELDS},
-                }
+                if not isinstance(block, dict):
+                    out["environment"] = _unavailable(
+                        "unavailable", "health-info answered no environment block"
+                    )
+                else:
+                    out["environment"] = {
+                        "available": True,
+                        "state": block.get("state"),
+                        **{key: block.get(key) for key in ENVIRONMENT_FIELDS},
+                    }
         if out["environment"]["available"]:
             included.append("environment")
 
@@ -2164,9 +2168,10 @@ def create_server(
         `health_info_rows` answers the same empty page either way. `include` saves the five
         blocks that cost a request of their own — environment, allergies, injuries,
         conditions, memory — and never saves that call. A block that answers says
-        `available: true` with `state: present` or `none`; one that does not says
-        `available: false` with a `reason`: unfilled (the owner never recorded it),
-        disabled (switched off on the settings page), unconfigured (health-info is not set
+        `available: true` with `state: present`, `none`, or `unknown` — the environment block
+        carries health-info's own reading of a page the owner may never have filled. One that
+        does not says `available: false` with a `reason`: unfilled (the owner never recorded
+        it), disabled (switched off on the settings page), unconfigured (health-info is not set
         up on /sources) or unavailable (with the error). `included` lists the blocks that
         answered, so an omitted block and an empty one never look alike. The constraint
         blocks and `memory` are capped at a row count, and every string at 400 characters;

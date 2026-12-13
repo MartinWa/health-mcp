@@ -113,7 +113,7 @@ without them, so export both first.
 - `src/health_mcp/client.py` — Open Wearables API client
 - `src/health_mcp/strong_client.py` — `strong-data` API client
 - `src/health_mcp/sibling.py` — shared client for the sibling apps (envelope,
-  paging, GET, and the one `post` that creates a row; no other verb)
+  paging, GET, and the two write verbs `post` and `put`; no other verb)
 - `src/health_mcp/store.py` — cache primitives: paths, one fixed five-minute freshness
   window, and the bounded sweep
 - `src/health_mcp/analysis.py` — pure shaping/statistics, no I/O

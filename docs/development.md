@@ -78,7 +78,7 @@ because those are exactly the files the scan must stay quiet about.
 | `src/health_mcp/sources/` | One module per source, wired through the `MODULES` registry in `__init__.py` and the contract in `base.py` |
 | `src/health_mcp/client.py` | Open Wearables API client |
 | `src/health_mcp/strong_client.py` | `strong-data` API client |
-| `src/health_mcp/sibling.py` | Shared client for the sibling apps: envelope, paging, GET, and the one `post` that creates a row — no other verb |
+| `src/health_mcp/sibling.py` | Shared client for the sibling apps: envelope, paging, GET, and the two write verbs `post` and `put` — no other verb |
 | `src/health_mcp/store.py` | Cache primitives: paths, one fixed five-minute freshness window, the bounded sweep |
 | `src/health_mcp/analysis.py` | Pure shaping and statistics, no I/O |
 | `src/health_mcp/utils.py` | Date validation, filtering, caps |

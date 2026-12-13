@@ -843,7 +843,11 @@ def test_the_environment_block_carries_what_the_owner_owns_and_nothing_else(tmp_
 
 
 def test_a_page_the_owner_has_not_filled_still_answers_the_block(tmp_path):
-    """`EnvironmentOut` makes every field required, so an unfilled page answers defaults."""
+    """A page that arrives carrying health-info's own defaults answers a block, not an error.
+
+    Reaching this needs a page the `/summary` `missing` list does not name as unfilled; it
+    pins what one looks like when it does arrive.
+    """
     unfilled = {
         "environment": {
             "state": "unknown",
@@ -883,6 +887,20 @@ def test_an_environment_the_source_refuses_still_carries_a_reason(tmp_path):
     assert out["environment"]["available"] is False
     assert out["environment"]["reason"] == "unavailable"
     assert out["environment"]["error"]
+    assert "environment" not in out["included"]
+
+
+def test_an_environment_page_without_its_block_answers_a_reason_not_seven_nulls(tmp_path):
+    """The filled page nests its fields one level down; a page that does not is not served."""
+    calls: list[str] = []
+    settings = make_settings(tmp_path)
+    source = profile_source(tmp_path, calls, environment=watched(calls, "environment", {}))
+
+    out = run(compose_profile({"records": source}, settings, ["context", "environment"]))
+
+    assert out["environment"]["available"] is False
+    assert out["environment"]["reason"] == "unavailable"
+    assert "gym_access" not in out["environment"]
     assert "environment" not in out["included"]
 
 

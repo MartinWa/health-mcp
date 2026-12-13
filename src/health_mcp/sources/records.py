@@ -938,15 +938,23 @@ class RecordsSource:
         `unknown` would outlive the write that changed it.
         """
         try:
-            # Encoded, so a domain naming a path separator cannot pick a different route;
+            # Encoded, dot segments included, so a domain cannot pick a different route;
             # which names are eligible stays health-info's own answer.
             payload, status = await self._client.put(
-                f"state/{quote(domain, safe='')}", {"state": state}
+                f"state/{quote(domain, safe='').replace('.', '%2E')}", {"state": state}
             )
         except Exception as exc:
             return self._write_error(exc)
+        finally:
+            # After an attempted write, not a locally refused one: it may have committed
+            # even when the answer was an error, and a cache failure changes nothing.
+            try:
+                self._invalidate()
+            except Exception:
+                pass
+        # A body that is the document itself answers the same fields a block would.
         stored = payload.get("state")
-        stored = stored if isinstance(stored, dict) else {}
+        stored = stored if isinstance(stored, dict) else payload
         answer: dict[str, Any] = {
             "outcome": "stored",
             "domain": stored.get("domain") or domain,
@@ -954,10 +962,6 @@ class RecordsSource:
             "status": status,
             "contract_version": payload.get("contract_version"),
         }
-        try:
-            self._invalidate()
-        except Exception:
-            pass
         return answer
 
     async def _probe(

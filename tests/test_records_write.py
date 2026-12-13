@@ -2443,3 +2443,48 @@ def test_a_domain_that_cannot_be_empty_answers_with_upstreams_own_list(tmp_path,
     assert out["outcome"] == "refused"
     assert out["code"] == "invalid_state"
     assert out["allowed"] == allowed
+
+
+def test_a_flat_state_document_answers_the_fields_a_block_would(tmp_path, monkeypatch):
+    """health-info may answer the document itself rather than a `state` block."""
+    settings = writing_settings(tmp_path, monkeypatch)
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=records_envelope(domain="injuries", state="none"))
+
+    out = run(state_tool(tmp_path, settings, handler)("injuries", "none"))
+
+    assert (out["outcome"], out["domain"], out["state"]) == ("stored", "injuries", "none")
+
+
+def test_a_domain_cannot_choose_the_route_it_is_sent_to(tmp_path, monkeypatch):
+    """`..` survives quoting, and httpx would drop the segment back to `/api/v1`."""
+    settings = writing_settings(tmp_path, monkeypatch)
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.raw_path.decode())
+        return httpx.Response(200, json=records_envelope(state={"domain": "..", "state": "none"}))
+
+    run(state_tool(tmp_path, settings, handler)("..", "none"))
+
+    assert seen == ["/api/v1/state/%2E%2E"]
+
+
+def test_a_lost_state_answer_still_drops_the_readback(tmp_path):
+    """The standing answer may have landed with its answer lost, so the cache goes anyway."""
+    reads = {"count": 0}
+
+    def adherence(_: httpx.Request) -> dict[str, object]:
+        reads["count"] += 1
+        return {"taken": reads["count"]}
+
+    def timing_out(_: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("timed out")
+
+    source = records_source(tmp_path, {"adherence": adherence, "state/injuries": timing_out})
+
+    assert run(source.adherence("2026-01-01", "2026-01-02"))["taken"] == 1
+    out = run(source.set_domain_state("injuries", "none"))
+    assert out["outcome"] == "unanswered"
+    assert run(source.adherence("2026-01-01", "2026-01-02"))["taken"] == 2

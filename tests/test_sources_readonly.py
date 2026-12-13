@@ -82,6 +82,12 @@ def test_nothing_anywhere_deletes_or_leaves_the_shared_client():
     assert scan(NEVER_OUTSIDE_CLIENT, skip=WRITABLE) == []
 
 
+def test_sources_records_holds_the_one_put_call_site():
+    """`put` is bound to the client and this one call, so a second is a second write path."""
+    hits = _scan(SRC / "sources" / "records.py", NEVER_OUTSIDE_CLIENT)
+    assert len(hits) == 1, hits
+
+
 def test_the_shared_client_exposes_get_put_and_post_and_nothing_else():
     import health_mcp.sibling as sibling
 
