@@ -68,13 +68,15 @@ COMPOSITE_EXPOSURE: dict[str, frozenset[str]] = {
     "get_medicine_impact": frozenset({"health-coach"}),
     "health_info_create": frozenset({"health-coach"}),
     "health_info_propose": frozenset({"health-coach"}),
+    "set_domain_state": AGENTS_ALL,
 }
 
-# Every tool reads except three, and saying so is what lets a client auto-approve the reads
+# Every tool reads except four, and saying so is what lets a client auto-approve the reads
 # without also auto-approving those: absent hints mean "may write and may destroy".
 TOOL_KINDS: dict[str, str] = {
     "health_info_create": "create",
     "health_info_propose": "create",
+    "set_domain_state": "state",
     "refresh_cache": "refresh",
 }
 
@@ -82,11 +84,12 @@ TOOL_KINDS: dict[str, str] = {
 def tool_annotations(name: str) -> ToolAnnotations:
     """What a client may assume about a tool before calling it."""
     kind = TOOL_KINDS.get(name, "read")
-    if kind == "create":
+    # A state is a set rather than an append, so repeating one changes nothing.
+    if kind in {"create", "state"}:
         return ToolAnnotations(
             read_only_hint=False,
             destructive_hint=False,
-            idempotent_hint=False,
+            idempotent_hint=kind == "state",
             open_world_hint=False,
         )
     if kind == "refresh":
@@ -1045,11 +1048,17 @@ async def compose_profile(
             except Exception as exc:
                 out["environment"] = _unavailable("unavailable", str(exc) or type(exc).__name__)
             else:
-                out["environment"] = {
-                    "available": True,
-                    "state": page.get("state"),
-                    **{key: page.get(key) for key in ENVIRONMENT_FIELDS},
-                }
+                block = page.get("environment")
+                if not isinstance(block, dict):
+                    out["environment"] = _unavailable(
+                        "unavailable", "health-info answered no environment block"
+                    )
+                else:
+                    out["environment"] = {
+                        "available": True,
+                        "state": block.get("state"),
+                        **{key: block.get(key) for key in ENVIRONMENT_FIELDS},
+                    }
         if out["environment"]["available"]:
             included.append("environment")
 
@@ -2008,6 +2017,61 @@ def health_info_propose_tool(sources: Mapping[str, Source], settings: Settings) 
     return health_info_propose
 
 
+def set_domain_state_tool(sources: Mapping[str, Source], settings: Settings) -> Any:
+    """The third write tool: the owner's standing answer about one domain, and no row."""
+
+    async def set_domain_state(
+        domain: Annotated[
+            str,
+            Field(
+                description=(
+                    "The domain this answer is about, by the name health-info's registry gives "
+                    "it. Only a domain that can be empty takes one; any other is refused with "
+                    "that service's own list of the ones that can"
+                )
+            ),
+        ],
+        state: Annotated[
+            str,
+            Field(
+                description=(
+                    "`unknown` for a domain nobody has asked about yet, `none` for one the owner "
+                    "knows holds nothing. Either replaces the last answer; both read back from "
+                    "get_profile's `context.domains`"
+                ),
+            ),
+        ],
+    ) -> dict[str, Any]:
+        """Record that one domain was never asked about, or has none.
+
+        This is the one answer that is not a row: health-info keeps it as the domain's own
+        standing state, so a domain holding no rows reads `none` because the owner said so
+        rather than because nothing was found. Nothing on the owner's pages is overwritten:
+        the write replaces only this state, and only for a domain that can be empty.
+
+        The domains that take it are health-info's registry, not a list here, so a domain that
+        cannot be answered this way is refused with the ones that can — and `invalid_state`
+        travels through with the service's own words rather than a second copy of them.
+
+        The `state` it answers is that service's own derived reading rather than an echo of
+        what was sent: a domain holding rows still reads `present`, and `unknown` means nobody
+        has answered yet.
+        """
+        records = sources.get("records")
+        if not isinstance(records, RecordsSource):
+            return {
+                "error": "health-info is not configured",
+                "missing": ["records"],
+                "status": 422,
+                "code": "local_validation",
+                "outcome": "refused",
+                "created": None,
+            }
+        return await records.set_domain_state(domain, state)
+
+    return set_domain_state
+
+
 def create_server(
     settings: Settings | None = None,
     *,
@@ -2028,6 +2092,7 @@ def create_server(
     hidden: set[str] = set()
     write_tool = health_info_create_tool(built, settings)
     propose_tool = health_info_propose_tool(built, settings)
+    state_tool = set_domain_state_tool(built, settings)
 
     @asynccontextmanager
     async def lifespan(_: FastMCP) -> AsyncIterator[None]:
@@ -2103,9 +2168,10 @@ def create_server(
         `health_info_rows` answers the same empty page either way. `include` saves the five
         blocks that cost a request of their own — environment, allergies, injuries,
         conditions, memory — and never saves that call. A block that answers says
-        `available: true` with `state: present` or `none`; one that does not says
-        `available: false` with a `reason`: unfilled (the owner never recorded it),
-        disabled (switched off on the settings page), unconfigured (health-info is not set
+        `available: true` with `state: present`, `none`, or `unknown` — the environment block
+        carries health-info's own reading of a page the owner may never have filled. One that
+        does not says `available: false` with a `reason`: unfilled (the owner never recorded
+        it), disabled (switched off on the settings page), unconfigured (health-info is not set
         up on /sources) or unavailable (with the error). `included` lists the blocks that
         answered, so an omitted block and an empty one never look alike. The constraint
         blocks and `memory` are capped at a row count, and every string at 400 characters;
@@ -2301,6 +2367,7 @@ def create_server(
         if settings.writes_enabled() and isinstance(built.get("records"), RecordsSource):
             wanted["health_info_create"] = (write_tool, _selection(write_tool, settings))
             wanted["health_info_propose"] = (propose_tool, _selection(propose_tool, settings))
+            wanted["set_domain_state"] = (state_tool, _selection(state_tool, settings))
         for name in sorted(registered - set(wanted)):
             mcp.disable(names={name})
             hidden.add(name)

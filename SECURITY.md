@@ -75,16 +75,17 @@ or a secret value is present (`bash scripts/pii_audit.sh`).
 
 ## What the server does and does not protect
 
-- Sources read with `GET` only, except the two `post` call sites in
-  `sources/records.py`, and `tests/test_sources_readonly.py` fails the build if that
-  changes. The write paths are `health_info_create` and `health_info_propose`: the first
-  creates one row, the second queues one retraction proposal, and neither issues `PUT`,
-  `PATCH` or `DELETE`. A proposal deletes nothing by itself — the owner's own click in
+- Sources read with `GET` only, except the three `post` call sites and the one `put`
+  in `sources/records.py`, and `tests/test_sources_readonly.py` fails the build if that
+  changes. The write paths are `health_info_create`, `health_info_propose` and
+  `set_domain_state`: the first creates one row, the second queues one retraction proposal,
+  the third records a domain's standing answer and writes no row, and none issues `PATCH`
+  or `DELETE`. A proposal deletes nothing by itself — the owner's own click in
   `health-info` performs the retraction — so a leaked token cannot remove a row through
   this server, only ask.
-  That includes health-info's two singleton writes — `PATCH /environment` and
-  `PUT /state/{domain}` — which are the owner's own pages in that service and are not
-  exposed here. The `health-info` token does carry write scope upstream — `DELETE` on each
+  `PATCH /environment` is not exposed: gym access and equipment are authored on that
+  service's own pages. `PUT /state/{domain}` is, through `set_domain_state`, and it writes
+  no health row: it replaces the owner's standing answer for a domain that can be empty. The `health-info` token does carry write scope upstream — `DELETE` on each
   of the fifteen collections it can write, included — which is why it is the credential to
   protect.
 - HTTP mode fails closed: with neither `MCP_BEARER_TOKENS` nor `MCP_BEARER_TOKEN` set it

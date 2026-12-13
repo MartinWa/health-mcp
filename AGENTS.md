@@ -21,25 +21,29 @@ Instructions for automated agents working in this repository.
   real workout/medicine values or fixtures derived from them. Examples and tests
   must be synthetic.
 - Reads are `GET` everywhere, and that is a property of this repository rather than of
-  the upstream APIs: `sources/` reads with `GET` only, except the three `post` call sites
-  in `sources/records.py` — the row, the proposal, and the probe's dry run, which posts a
-  row to health-info's `/validate` and writes nothing — and
+  the upstream APIs: `sources/` reads with `GET` only, except the four write call sites
+  in `sources/records.py` — the row and the proposal, which are `post`; the probe's dry run,
+  which posts a row to health-info's `/validate` and writes nothing; and the domain state,
+  the one `put`, which sets a document and writes no row — and
   `tests/test_sources_readonly.py` fails the build if that
-  changes. The one write verb is `post`, reached only from
-  `health_info_create` and `health_info_propose` via `sources/records.py`; the first
+  changes. Two write verbs, both named only in `sibling.py`: `post` and `put`. `post` is
+  reached only from `health_info_create` and `health_info_propose`; the first
   creates a row in a collection the settings document enables, the second queues one
-  proposal for the owner to retract, and nothing updates or deletes. One carve-out: a memory
+  proposal for the owner to retract. `put` is reached only from `set_domain_state`, and
+  records that a domain was never asked about or holds nothing: a standing answer, not a
+  row. Nothing updates a row and nothing deletes. One carve-out: a memory
   row carrying `corrects_id` makes health-info itself supersede the row it names, in that
   service's transaction from the same token — this code still posts one row and never
   patches one. `health-info` accepts writes from the same token we use, so do not add a
   second write path — a proposal is not one, since it writes a proposal row and no health
-  data — and do not add a source whose client can write. Authoring stays in
-  that service's own UI. That is settled for the two singleton routes rather than left
-  open: `PATCH /environment` (gym access, equipment) and `PUT /state/{domain}` ("no
-  injuries", "no symptoms") are authored on health-info's own pages, no tool here writes
-  them, and no `memory` row stands in for one. A record collection is corrected by
+  data, and the domain state is not one, since it replaces a standing answer and no row —
+  and do not add a source whose client can write. Authoring stays in
+  that service's own UI. That is settled for `PATCH /environment` (gym access, equipment)
+  rather than left open: it is authored on health-info's own pages, no tool here writes it,
+  and no `memory` row stands in for one. A record collection is corrected by
   appending a row that carries `corrects_id`; a singleton cannot be corrected by
-  appending at all, so it is not ours to write.
+  appending at all, so the one singleton this server sets is the domain state, which no
+  correction can express and no row records.
 - Accounts, sessions, the login lockout and the user admin are Django's — `contrib.auth`,
   `django-axes` and `django.contrib.admin`, as in the three sibling services. Do not
   hand-roll a password hash, a session cookie, a lockout or a user page beside them.
@@ -109,7 +113,7 @@ without them, so export both first.
 - `src/health_mcp/client.py` — Open Wearables API client
 - `src/health_mcp/strong_client.py` — `strong-data` API client
 - `src/health_mcp/sibling.py` — shared client for the sibling apps (envelope,
-  paging, GET, and the one `post` that creates a row; no other verb)
+  paging, GET, and the two write verbs `post` and `put`; no other verb)
 - `src/health_mcp/store.py` — cache primitives: paths, one fixed five-minute freshness
   window, and the bounded sweep
 - `src/health_mcp/analysis.py` — pure shaping/statistics, no I/O

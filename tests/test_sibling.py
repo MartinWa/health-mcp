@@ -148,6 +148,23 @@ def test_a_transient_503_is_retried_then_succeeds():
     assert attempts["count"] == 2
 
 
+def test_a_put_is_retried_on_a_transient_503_because_it_is_a_set():
+    """`post` refuses to retry a lost answer; a `put` can, since the same body is the same state."""
+    attempts = {"count": 0}
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            return httpx.Response(503, json=body(error={"code": "service_unavailable"}))
+        return httpx.Response(200, json=body(state={"domain": "injuries", "state": "none"}))
+
+    payload, status = run(client(handler).put("state/injuries", {"state": "none"}))
+
+    assert payload["state"]["state"] == "none"
+    assert status == 200
+    assert attempts["count"] == 2
+
+
 def test_paging_reports_truncation_when_has_more_is_unusable():
     def full_page(request: httpx.Request) -> httpx.Response:
         offset = int(request.url.params.get("offset", "0"))

@@ -6,12 +6,14 @@ The sibling services share one shape: one SQLite file, a bearer-token API under
 `items`/`count`/`has_more`. All three are wired as sources; this module transports
 that shape once so a source module only declares paths and parameters.
 
-Reads issue GET. `post` is the only write verb: it retries `429` and nothing else, and it
-exists for the two write tools in `sources/records.py` — the one that creates a row and the
-one that queues a retraction proposal — and for that probe's dry run, which posts the same
-body to the route health-info publishes for it and stores nothing. Nothing here updates or
-deletes: appending is a property of the code, not of the upstream API, which accepts writes
-from the same token.
+Reads issue GET. Two write verbs, and they differ on purpose. `post` appends: it retries
+`429` and nothing else, and it exists for the two tools in `sources/records.py` that create
+a row and queue a retraction proposal, and for the probe's dry run, which posts the same
+body to the route health-info publishes for it and stores nothing. `put` sets one document
+and is retried on a read's rule, because repeating it leaves the same state; its only call
+site sets a domain's standing answer, which stores no row. Nothing here updates a row or
+deletes one: appending is a property of the code, not of the upstream API, which accepts
+writes from the same token.
 """
 
 from __future__ import annotations
@@ -273,19 +275,21 @@ class SiblingClient:
         if delay > 0:
             await asyncio.sleep(delay)
 
-    async def get(
+    async def _send(
         self,
         path: str,
-        params: dict[str, Any] | None = None,
+        method: str,
         *,
+        params: dict[str, Any] | None = None,
+        body: dict[str, Any] | None = None,
         deadline: float | None = None,
         envelope: bool = True,
-    ) -> dict[str, Any]:
-        """Read one route. `envelope=False` is for a route that answers a document.
+    ) -> tuple[dict[str, Any], int]:
+        """One read or one set under one rule: the payload and the status that answered it.
 
-        `/openapi.json` is the API's own schema: it carries no `contract_version`, so the
-        envelope check would refuse the one route that describes every other. Everything
-        else — the retry rule, the deadline, the error shape — is the same read.
+        A `GET` and a `PUT` retry the same way because repeating either leaves the same
+        answer: a `429`, a `5xx` and a lost connection are all tried again. `post` keeps its
+        own attempt, since a repeated create may be a second row.
         """
         loop = asyncio.get_running_loop()
         stop = loop.time() + (self.deadline if deadline is None else deadline)
@@ -297,37 +301,71 @@ class SiblingClient:
                 raise SiblingUnavailable(
                     f"{self.name} exceeded its {self.deadline:g}s deadline calling /{path}"
                 )
+            url = f"/api/v1/{path.lstrip('/')}"
+            timeout = min(self.timeout, remaining)
             try:
-                response = await self._client.get(
-                    f"/api/v1/{path.lstrip('/')}",
-                    params=query,
-                    timeout=min(self.timeout, remaining),
-                )
+                if body is None:
+                    response = await self._client.get(url, params=query, timeout=timeout)
+                else:
+                    response = await self._client.put(url, json=body, timeout=timeout)
                 response.raise_for_status()
-                try:
-                    payload = response.json()
-                except ValueError as exc:
-                    raise SiblingUnavailable(
-                        f"{self.name} returned a body that is not JSON from /{path}"
-                    ) from exc
-                if not isinstance(payload, dict):
-                    raise SiblingError(f"Unexpected response envelope from {self.name}")
-                if envelope:
-                    self.check_envelope(payload)
-                return payload
             except httpx.HTTPStatusError as exc:
-                error = self._error(exc.response, "GET", path)
+                error = self._error(exc.response, method, path)
                 retryable = exc.response.status_code in RETRYABLE and attempt < self.max_retries
                 if not retryable:
                     raise error from exc
                 attempt += 1
                 await self._sleep(attempt, stop)
+                continue
             except httpx.HTTPError as exc:
                 if attempt < self.max_retries:
                     attempt += 1
                     await self._sleep(attempt, stop)
                     continue
                 raise SiblingUnavailable(f"{self.name} is unavailable: {exc}") from exc
+            try:
+                payload = response.json()
+            except ValueError as exc:
+                raise SiblingUnavailable(
+                    f"{self.name} returned a body that is not JSON from /{path}"
+                ) from exc
+            if not isinstance(payload, dict):
+                raise SiblingError(f"Unexpected response envelope from {self.name}")
+            if envelope:
+                self.check_envelope(payload)
+            return payload, response.status_code
+
+    async def get(
+        self,
+        path: str,
+        params: dict[str, Any] | None = None,
+        *,
+        deadline: float | None = None,
+        envelope: bool = True,
+    ) -> dict[str, Any]:
+        """Read one route. `envelope=False` is for a route that answers a document.
+
+        `/openapi.json` is the API's own schema: it carries no `contract_version`, so the
+        envelope check would refuse the one route that describes every other.
+        """
+        payload, _ = await self._send(
+            path, "GET", params=params, deadline=deadline, envelope=envelope
+        )
+        return payload
+
+    async def put(
+        self,
+        path: str,
+        body: dict[str, Any],
+        *,
+        deadline: float | None = None,
+    ) -> tuple[dict[str, Any], int]:
+        """Set one document health-info publishes as `PUT`: its payload and the status.
+
+        This is a set, not an append: the same body again leaves the same state, so it is
+        retried on a read's rule rather than the create's single attempt.
+        """
+        return await self._send(path, "PUT", body=body, deadline=deadline)
 
     async def post(
         self,
