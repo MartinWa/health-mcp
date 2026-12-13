@@ -465,14 +465,15 @@ when it was set.
 - `state` is `unknown` or `none`; anything else is the same refusal, naming the two.
 - The same answer twice changes nothing, which is why the tool is annotated idempotent.
 - Nothing else about a domain is written: no row is created, and no row's field is edited.
-- The answer is `outcome` (`stored`, or `refused` with `status` and `code`, or
-  `unanswered` when a retried `5xx` or a connection error outlasts the retries and the
-  answer was lost), `domain`, `state`, `status` and `contract_version`. An `unanswered`
-  write is safe to send again: the same body leaves the same state. `state` is health-info's own derived answer, so
-  it is what the domain now reads as rather than an echo of what was sent: `none` where the
-  owner said so and nothing was recorded after, `present` where rows exist, `unknown`
-  where nobody has answered. A `state` of `unknown` on a domain that holds rows therefore
-  answers `present`, and `get_profile`'s `context.domains` says the same.
+- A stored answer is `outcome: stored`, `domain`, `state`, `status` and `contract_version`.
+  A refusal is `error`, `status`, `code`, `allowed` where that service sent one, and
+  `outcome: refused`; an `unanswered` one is the same shape for a retried `5xx` or a
+  connection error that outlasts the retries, where the answer was lost. An `unanswered`
+  write is safe to send again: the same body leaves the same state. `state` is health-info's
+  own derived answer, so it is what the domain now reads as rather than an echo of what was
+  sent: `none` where the owner said so and nothing was recorded after, `present` where rows
+  exist, `unknown` where nobody has answered. A `state` of `unknown` on a domain that holds
+  rows therefore answers `present`, and `get_profile`'s `context.domains` says the same.
 
 
 ## Caching

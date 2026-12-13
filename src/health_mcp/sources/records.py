@@ -952,9 +952,8 @@ class RecordsSource:
                 self._invalidate()
             except Exception:
                 pass
-        # A body that is the document itself answers the same fields a block would.
         stored = payload.get("state")
-        stored = stored if isinstance(stored, dict) else payload
+        stored = stored if isinstance(stored, dict) else {}
         answer: dict[str, Any] = {
             "outcome": "stored",
             "domain": stored.get("domain") or domain,

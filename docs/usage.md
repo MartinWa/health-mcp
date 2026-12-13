@@ -505,13 +505,13 @@ service's registry, not a list in this server, so a domain that cannot be empty 
 the environment, the programme — is refused with `invalid_state` and the list of the ones
 that can. The same answer twice changes nothing.
 
-The answer carries `outcome` (`stored`, or `refused` with `status` and `code`, or
-`unanswered` when a retried `5xx` or a connection error outlasts the retries — safe to send
-again, since the same body leaves the same state), `domain` and
-`state`, and that `state` is health-info's own derived answer rather than an echo of what
-was sent: `none` where the owner said so and nothing was recorded after, `present` where
-rows exist, `unknown` where nobody has answered. Sending `unknown` for a domain that holds
-rows therefore answers `present`.
+A stored answer carries `outcome: stored`, `domain`, `state`, `status` and
+`contract_version`; a refusal or an `unanswered` write carries `error`, `status`, `code`
+and `allowed` where health-info sent one, and no `domain`. An `unanswered` write is safe
+to send again, since the same body leaves the same state. That `state` is health-info's
+own derived answer rather than an echo of what was sent: `none` where the owner said so
+and nothing was recorded after, `present` where rows exist, `unknown` where nobody has
+answered. Sending `unknown` for a domain that holds rows therefore answers `present`.
 
 ## From a token
 

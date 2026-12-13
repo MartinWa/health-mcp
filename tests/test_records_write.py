@@ -2445,18 +2445,6 @@ def test_a_domain_that_cannot_be_empty_answers_with_upstreams_own_list(tmp_path,
     assert out["allowed"] == allowed
 
 
-def test_a_flat_state_document_answers_the_fields_a_block_would(tmp_path, monkeypatch):
-    """health-info may answer the document itself rather than a `state` block."""
-    settings = writing_settings(tmp_path, monkeypatch)
-
-    def handler(_: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json=records_envelope(domain="injuries", state="none"))
-
-    out = run(state_tool(tmp_path, settings, handler)("injuries", "none"))
-
-    assert (out["outcome"], out["domain"], out["state"]) == ("stored", "injuries", "none")
-
-
 def test_a_domain_cannot_choose_the_route_it_is_sent_to(tmp_path, monkeypatch):
     """`..` survives quoting, and httpx would drop the segment back to `/api/v1`."""
     settings = writing_settings(tmp_path, monkeypatch)
