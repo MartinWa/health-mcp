@@ -3,8 +3,9 @@
 `health-info` accepts writes from the same bearer token this server uses, so the limit
 cannot come from upstream. It comes from here: only `sibling.py` (the client) and
 `sources/records.py` (its call sites, one of which posts to the dry run that writes
-nothing) may name a write verb, and no module may name
-`PUT`, `DELETE` or reach around the client.
+nothing) may name a write verb, and no module may name `PATCH`, `DELETE` or reach around
+the client. The one `PUT` is the client's own `put`, for the singleton state route: it is
+a set on a document, never an edit to a row, so it stays out of every other module.
 """
 
 from __future__ import annotations
@@ -28,10 +29,14 @@ WRITE_VERBS = re.compile(
 # Never allowed, in an allowed module or not: nothing here deletes, and nothing here
 # leaves the shared client for a hand-rolled request.
 NEVER = re.compile(
-    r"""["'](PUT|PATCH|DELETE)["']|\.(put|patch|delete)\b|\.(request|send|stream)\s*\("""
+    r"""["'](PATCH|DELETE)["']|\.(patch|delete)\b|\.(request|send|stream)\s*\("""
     r"""|urlopen|urllib\.request|http\.client|import socket""",
     re.IGNORECASE,
 )
+# `PUT` is the one verb one route needs, so it is bound to the client and its single call
+# site like `post`: a third module naming it is a second write path, which is the thing
+# this scan is here to prevent.
+NEVER_OUTSIDE_CLIENT = re.compile(r"""["']PUT["']|\.put\b""", re.IGNORECASE)
 WRITE_ATTRIBUTES = frozenset({"put", "patch", "delete", "request", "send", "stream"})
 # Django's request object is not an HTTP client: `request.method` and an HTML form's
 # `method="post"` are form plumbing, `request.POST` is the submitted body, and a route
@@ -74,15 +79,16 @@ def test_only_the_three_writable_modules_name_a_write_verb():
 
 def test_nothing_anywhere_deletes_or_leaves_the_shared_client():
     assert scan(NEVER) == []
+    assert scan(NEVER_OUTSIDE_CLIENT, skip=WRITABLE) == []
 
 
-def test_the_shared_client_exposes_get_and_post_and_nothing_else():
+def test_the_shared_client_exposes_get_put_and_post_and_nothing_else():
     import health_mcp.sibling as sibling
 
     client = sibling.SiblingClient("records", "https://records.test", "token")
     public = {name for name in dir(client) if not name.startswith("_")}
-    assert {"get", "post"} <= public
-    assert not public & WRITE_ATTRIBUTES
+    assert {"get", "put", "post"} <= public
+    assert not public & (WRITE_ATTRIBUTES - {"put"})
 
 
 def test_write_refusal_is_reported_with_the_method_and_the_path():

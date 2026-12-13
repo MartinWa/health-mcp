@@ -63,7 +63,7 @@ def test_both_sources_registers_exactly_the_documented_surface(tmp_path):
 
 
 def test_a_read_only_install_with_every_source_registers_forty_one_tools(tmp_path):
-    """Four source modules and the composites: 41 tools, neither write tool among them."""
+    """Four source modules and the composites: 41 tools, none of the write tools among them."""
     from helpers import all_settings
 
     settings = all_settings(
@@ -79,8 +79,9 @@ def test_a_read_only_install_with_every_source_registers_forty_one_tools(tmp_pat
     assert "health_info_schema" in names
     assert "health_info_create" not in names
     assert "health_info_propose" not in names
+    assert "set_domain_state" not in names
     # The generator still counts the write tools unconditionally: the one known gap.
-    assert len(tools_module.names(None, all_sources=True)) == 43
+    assert len(tools_module.names(None, all_sources=True)) == 44
 
 
 def test_strong_only_install_registers_no_openwearables_tools(tmp_path):
@@ -89,11 +90,12 @@ def test_strong_only_install_registers_no_openwearables_tools(tmp_path):
     assert "get_lifting_summary" in names
     assert "get_weight_trend" not in names
     assert "get_overview" in names
-    write_tools = {"health_info_create", "health_info_propose"}
+    write_tools = {"health_info_create", "health_info_propose", "set_domain_state"}
     for name in set(COMPOSITE_EXPOSURE) - write_tools:
         assert name in names
     assert "health_info_create" not in names
     assert "health_info_propose" not in names
+    assert "set_domain_state" not in names
 
 
 def test_openwearables_only_install_registers_no_lifting_tools(tmp_path):
@@ -135,7 +137,7 @@ def test_exposure_sets_match_the_registered_surface(tmp_path):
     for agent in ("health", "health-coach"):
         exposed = set(tools_module.names(settings, agent=agent))
         assert exposed <= registered_names
-    write_tools = {"health_info_create", "health_info_propose"}
+    write_tools = {"health_info_create", "health_info_propose", "set_domain_state"}
     assert set(COMPOSITE_EXPOSURE) - write_tools <= registered_names
     assert all(
         agents and agents <= {"health", "health-coach"} for agents in COMPOSITE_EXPOSURE.values()
@@ -976,13 +978,19 @@ def test_a_panel_without_a_reading_cannot_take_the_day_from_a_source_that_measur
     assert out["last"]["systolic"] == 125.0
 
 
-def test_the_two_write_tools_are_the_only_ones_that_are_not_reads():
+def test_the_three_write_tools_are_the_only_ones_that_are_not_reads():
     for name in ("health_info_create", "health_info_propose"):
         annotations = tool_annotations(name)
 
         assert annotations.read_only_hint is False
         assert annotations.idempotent_hint is False
         assert annotations.destructive_hint is False
+
+    # A state is set rather than appended, so the same answer again changes nothing.
+    state = tool_annotations("set_domain_state")
+    assert state.read_only_hint is False
+    assert state.destructive_hint is False
+    assert state.idempotent_hint is True
 
 
 def test_every_source_in_the_order_is_accounted_for_even_when_it_is_not_built(tmp_path):

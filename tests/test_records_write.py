@@ -13,7 +13,12 @@ import pytest
 from helpers import make_settings, owner, records_envelope, records_source, write_settings
 
 from health_mcp.config import WRITE_COLLECTIONS, load_settings
-from health_mcp.server import create_server, health_info_create_tool, health_info_propose_tool
+from health_mcp.server import (
+    create_server,
+    health_info_create_tool,
+    health_info_propose_tool,
+    set_domain_state_tool,
+)
 from health_mcp.sibling import (
     IDEMPOTENCY_KEY_MAX,
     MAX_TOOL_ROWS,
@@ -441,6 +446,7 @@ def test_the_tool_is_absent_when_writes_are_off(tmp_path, monkeypatch):
     names = {tool.name for tool in run(mcp.list_tools())}
     assert "health_info_create" not in names
     assert "health_info_propose" not in names
+    assert "set_domain_state" not in names
 
 
 def test_the_tool_is_registered_and_refuses_an_unknown_collection_by_name(tmp_path, monkeypatch):
@@ -2388,3 +2394,52 @@ def test_the_schedule_exception_is_named_rather_than_passed_over(monkeypatch):
     assert free_form_write_fields(MEDICATIONS_IN, set(WRITE_COLLECTIONS)) == [
         "medications.schedule"
     ]
+
+
+def state_tool(tmp_path, settings, handler):
+    source = RecordsSource(
+        settings, CacheStore(tmp_path / "cache"), client=post_client(tmp_path, handler)
+    )
+    return set_domain_state_tool({"records": source}, settings)
+
+
+def test_a_recorded_domain_state_is_sent_as_one_put_and_names_what_it_set(tmp_path, monkeypatch):
+    settings = writing_settings(tmp_path, monkeypatch)
+    seen: list[tuple[str, str, dict[str, Any]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.method, request.url.path, json.loads(request.content or b"{}")))
+        return httpx.Response(
+            200, json=records_envelope(state={"domain": "injuries", "state": "none"})
+        )
+
+    out = run(state_tool(tmp_path, settings, handler)("injuries", "none"))
+
+    assert seen == [("PUT", "/api/v1/state/injuries", {"state": "none"})]
+    assert out["outcome"] == "stored"
+    assert out["domain"] == "injuries"
+    assert out["state"] == "none"
+
+
+def test_a_domain_that_cannot_be_empty_answers_with_upstreams_own_list(tmp_path, monkeypatch):
+    settings = writing_settings(tmp_path, monkeypatch)
+    allowed = ["conditions", "injuries"]
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            422,
+            json=records_envelope(
+                error={
+                    "code": "invalid_state",
+                    "message": "This domain cannot be answered with a state.",
+                    "details": ["domain"],
+                    "allowed": allowed,
+                }
+            ),
+        )
+
+    out = run(state_tool(tmp_path, settings, handler)("environment", "none"))
+
+    assert out["outcome"] == "refused"
+    assert out["code"] == "invalid_state"
+    assert out["allowed"] == allowed

@@ -51,7 +51,7 @@ bearer token reaches one account's data and no other
   so a duplicate row is visible instead of ranked away, and `health_info_schema` digests
   health-info's own OpenAPI document into the body each collection accepts
   ([the write tools](docs/api.md#the-write-tools))
-- `health_info_create` is one of two write tools, aimed at health-info and only
+- `health_info_create` is one of three write tools, aimed at health-info and only
   registered when a collection is allowed; a row carrying `corrects_id` is the
   one way existing data is superseded, and everything is otherwise append-only
   ([the write tools](docs/api.md#the-write-tools))
@@ -106,16 +106,17 @@ Every range tool reads: reads are `GET` by construction, and the build fails if
 a source read becomes a write. The composites and the per-source tools report
 what is missing, capped or switched off instead of answering with a quiet
 subset, and `refresh_cache` — clearing one source's namespace — is the only
-destructive tool. There are two write tools, neither of which deletes.
+destructive tool. There are three write tools, none of which deletes.
 `health_info_create(fields, collection)` writes one health-info row when the
 settings document allows that collection; a `corrects_id` in the fields makes
 health-info supersede the named row, which is the only way stored data is ever
 replaced. `health_info_propose(collection, row_id, reason)` asks the owner to
 retract a row instead: it queues one proposal on health-info's `/proposals`
-page, and the retraction runs in his own session when he clicks. The two singleton writes are deliberately not here:
-`PATCH /environment` (gym access, equipment) and `PUT /state/{domain}` ("no
-injuries") are the owner's own pages in health-info, no tool writes them, and a
-`memory` row is not a stand-in for one. The generated tool list, not any table in
+page, and the retraction runs in his own session when he clicks. `set_domain_state(domain,
+state)` records that a domain was never asked about or holds nothing — a standing answer,
+not a row — and nothing else about the singletons is here: `PATCH /environment` (gym
+access, equipment) is the owner's own page in health-info, no tool writes it, and a
+`memory` row is not a stand-in for it. The generated tool list, not any table in
 these pages, is authoritative — see [the API](docs/api.md).
 
 ## Documentation

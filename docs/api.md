@@ -55,7 +55,9 @@ client to its set is done in the client's tool selection, not by a server-side f
 
 Both sets share the general composites and the per-day reads. The health-coach set adds
 the coaching composites — adherence, goal progress, readiness, workload, medicine
-impact — the deeper Open Wearables reads, medicine logs and labs, and the write tools.
+impact — the deeper Open Wearables reads, medicine logs and labs, and two of the three
+write tools. `set_domain_state` is in both sets, because recording that a domain holds
+nothing is an answer either persona may need to give.
 It is not a superset: `get_exercise_detail`, `get_lifting_records`, `get_lifting_sets`
 and `get_yearly_progress` are `health` only.
 
@@ -78,10 +80,10 @@ Composites, always registered and answering `missing` for whatever is not config
 | `get_data_quality` | both | Per source: cache entries, newest entry age against the TTL, and why a skipped source is skipped |
 | `refresh_cache` | both | Clear one source's cache namespace (`"all"` clears all of the caller's account); the one destructive tool |
 
-Two further tools — `health_info_create` and `health_info_propose` — are registered only
-when `writes.collections` is non-empty and health-info is configured, so they are absent
-from a read-only install and from this table's counts; both are documented under
-[the write tools](#the-write-tools).
+Three further tools — `health_info_create`, `health_info_propose` and
+`set_domain_state` — are registered only when `writes.collections` is non-empty and
+health-info is configured, so they are absent from a read-only install and from this
+table's counts; all three are documented under [the write tools](#the-write-tools).
 
 Open Wearables tools (`openwearables` source):
 
@@ -263,6 +265,9 @@ broken one never look alike:
 
 - `{"available": true, "state": "present", ...}` — the block was read and holds rows.
 - `{"available": true, "state": "none", ...}` — the block was read and holds none.
+- `{"available": true, "state": "unknown", ...}` — the environment block only, and only
+  when nobody has said whether the page was ever filled: its `state` is health-info's
+  standing answer for that domain, not row presence.
 - `{"available": false, "reason": "unfilled"}` — the owner never recorded it.
 - `{"available": false, "reason": "disabled"}` — switched off on `/settings`, or
   health-info switched off on `/sources`; no request is made.
@@ -281,13 +286,16 @@ out, and the reason is an upstream that is slow, not missing.
 
 The environment block serves `gym_access`, `equipment`, `work_pattern`, `work_load`,
 `cooks_for`, `cooking_facilities` and `notes`. The substance and region fields of the
-upstream page are deliberately never read.
+upstream page are deliberately never read. Its `state` is health-info's own answer about
+the domain rather than a count of fields: `unknown` until the owner says something, and an
+unfilled page still answers `available: true` with null fields.
 
 ## The write tools
 
-There are two, and neither deletes. Both are registered only when
-`writes.collections` is non-empty and health-info is configured, and both belong to the
-`health-coach` set. That label is metadata, like every other one, and not a filter: a
+There are three, and none deletes. All are registered only when
+`writes.collections` is non-empty and health-info is configured. `health_info_create` and
+`health_info_propose` belong to the `health-coach` set; `set_domain_state` belongs to
+both. That label is metadata, like every other one, and not a filter: a
 client given one of these tools can call it, so who *should* have it is the client's
 selection, not the server's.
 
@@ -382,13 +390,14 @@ POSTs one row into one health-info collection; it never updates and never delete
   built from a pydantic table, so an unmapped kind can still arrive verbatim, as
   `finite_number` does for an infinity. There is no `cache_age_hours` in that answer: a
   write reads no cache.
-- The environment and a domain's standing state are not writable from here at all.
-  `PATCH /environment` (gym access, equipment) and `PUT /state/{domain}` ("no
-  injuries") are the owner's own pages in health-info, and this server keeps its one
-  write verb rather than growing a second; a `memory` row is not a substitute for
-  either.
+- The environment is not writable from here at all: `PATCH /environment` (gym access,
+  equipment) is the owner's own page in health-info, and a `memory` row is not a
+  substitute for it. A domain's standing state is, through
+  `set_domain_state(domain, state)` — see below.
 - Tool annotations say what a client may assume: `health_info_create` and
   `health_info_propose` are `read_only: false`, non-destructive and not idempotent;
+  `set_domain_state` is `read_only: false`, non-destructive and idempotent, because the
+  same answer again changes nothing;
   `refresh_cache` is `read_only: false`, `destructive: true`, idempotent; every other
   tool is `read_only: true` and idempotent.
 - `destructive: false` on the proposal tool describes the call, not what the call can lead
@@ -406,9 +415,9 @@ service's `/proposals` page, where the owner reads `reason` and clicks. The retr
 then runs in his own session under the row's own rules.
 
 - Why not a delete: a `DELETE` destroys content, and an instruction injected through a
-  note or a workout name would become destructive. This server has one write verb,
-  `post`, and `tests/test_sources_readonly.py` fails the build if a `PUT`, `PATCH` or
-  `DELETE` appears anywhere. A proposal keeps the destructive click with the owner. That is
+  note or a workout name would become destructive. This server's write verbs are `post`
+  and `put`, and `tests/test_sources_readonly.py` fails the build if a `PATCH` or `DELETE`
+  appears anywhere, or a `put` outside the client and its one call site. A proposal keeps the destructive click with the owner. That is
   this build's restriction rather than health-info's, which routes `DELETE` on each
   collection it writes — so the credential, not this tool, is what bounds a leak.
 - One row per call, by design. Several targets in one ask would let a single injected
@@ -439,6 +448,31 @@ then runs in his own session under the row's own rules.
   or a row a correction has already superseded, which is the create tool's to replace. A
   `5xx` is `unanswered`, and asking again finds the open proposal rather than queueing a
   second while that ask is still open.
+
+
+### Recording that a domain is empty: `set_domain_state(domain, state)`
+
+`set_domain_state(domain, state)` records the owner's standing answer about one domain: that
+nobody has asked yet (`unknown`), or that he has nothing in it (`none`). It is the one write
+here that stores no row — health-info keeps it as the domain's own state — so a collection
+holding no rows reads `none` because the owner said so rather than because nothing was
+found. The readback is already in `get_profile`'s `context.domains`, beside the state and
+when it was set.
+
+- The domains that take one are health-info's registry, not a list here. Any other domain is
+  refused with `code: invalid_state` and that service's own `allowed` list, so the answer
+  never drifts from the set it describes.
+- `state` is `unknown` or `none`; anything else is the same refusal, naming the two.
+- The same answer twice changes nothing, which is why the tool is annotated idempotent.
+- Nothing else about a domain is written: no row is created, and no row's field is edited.
+- The answer is `outcome` (`stored`, or `refused` with `status` and `code`, or
+  `unanswered` when a retried `5xx` or a connection error outlasts the retries and the
+  answer was lost), `domain`, `state`, `status` and `contract_version`. An `unanswered`
+  write is safe to send again: the same body leaves the same state. `state` is health-info's own derived answer, so
+  it is what the domain now reads as rather than an echo of what was sent: `none` where the
+  owner said so and nothing was recorded after, `present` where rows exist, `unknown`
+  where nobody has answered. A `state` of `unknown` on a domain that holds rows therefore
+  answers `present`, and `get_profile`'s `context.domains` says the same.
 
 
 ## Caching

@@ -2,7 +2,7 @@
 
 Health MCP is a FastMCP server over Django that unifies personal health data from four
 optional upstream APIs — Open Wearables, strong-data, health-info and omron-data —
-behind about forty read-only analysis tools and two write tools. It runs over stdio for
+behind about forty read-only analysis tools and three write tools. It runs over stdio for
 an MCP client on the same machine, or as a container behind a reverse proxy taking
 bearer tokens. The browser side is small on purpose: three pages that configure the
 server, and nothing that renders the health data itself — the MCP client is the reader.
@@ -257,8 +257,9 @@ Which tools a client should see is decided per client, not per connection: the s
 registers every tool of every configured source, and the two exposure sets — `health`
 and `health-coach` — say which subset each client persona gets. The health-coach set
 adds adherence, goals, readiness, workload, medicine impact, the deeper Open
-Wearables reads and the write tools; [API](api.md#exposure-sets) lists both sets and
-the command that prints them.
+Wearables reads and two of the three write tools — `set_domain_state` is in both sets,
+since either persona may need to record that a domain holds nothing;
+[API](api.md#exposure-sets) lists both sets and the command that prints them.
 
 ## Composite tools
 
@@ -371,7 +372,8 @@ the person reading it.
 
 `health_info_create(fields, collection)` is the only tool that adds a stored health row, and
 it exists only when `writes.collections` is non-empty and health-info is configured. It
-POSTs one row into one collection; nothing in this server updates or deletes.
+POSTs one row into one collection; nothing in this server updates a row or deletes
+anything.
 
 `collection` has no default: a write that omits it lands nowhere rather than in the one
 collection reserved for an agent's own conclusions. Three reads make a row buildable
@@ -468,9 +470,9 @@ would never shorten it, so refusing first only saves a round trip for the same a
 `health_info_propose(collection, row_id, reason)` asks the owner to retract one row, and
 is registered on the same switch as the create tool. It writes no health data: it queues
 a proposal, which appears on health-info's `/proposals` page, and the retraction runs in
-the owner's own session when he clicks. This server deletes nothing: it has one write verb,
-`post`, and an injected instruction in a note or a workout name cannot turn into a deletion
-here. That is this build's restriction rather than health-info's — that service exposes
+the owner's own session when he clicks. This server deletes nothing: its two write verbs
+are `post` and `put`, and an injected instruction in a note or a workout name cannot turn
+into a deletion here. That is this build's restriction rather than health-info's — that service exposes
 `DELETE` on each of the fifteen collections to the same bearer token, so a token that
 leaked is worth revoking whatever this side offers.
 
@@ -487,6 +489,28 @@ proposal with `replayed: true` and queues nothing, so a retry is safe without an
 dismissed one, a fresh ask queues again without telling you he already said no, so read the
 row and the reason before repeating a question he has answered. The rest of the answer is
 the create shape, and a `422` names what was wrong.
+
+## Recording that a domain is empty
+
+`set_domain_state(domain, state)` records a standing answer about one domain, registered on
+the same switch as the other two write tools. `unknown` means nobody has asked yet, `none`
+means the owner knows he has nothing in it. It is the one write here that stores no row:
+health-info keeps it as the domain's own state, so a domain with no rows reads `none`
+because he said so rather than because nothing was found. `get_profile` serves it back in
+`context.domains`.
+
+Give it the domain name health-info itself uses. The ones that take an answer are that
+service's registry, not a list in this server, so a domain that cannot be empty — identity,
+the environment, the programme — is refused with `invalid_state` and the list of the ones
+that can. The same answer twice changes nothing.
+
+The answer carries `outcome` (`stored`, or `refused` with `status` and `code`, or
+`unanswered` when a retried `5xx` or a connection error outlasts the retries — safe to send
+again, since the same body leaves the same state), `domain` and
+`state`, and that `state` is health-info's own derived answer rather than an echo of what
+was sent: `none` where the owner said so and nothing was recorded after, `present` where
+rows exist, `unknown` where nobody has answered. Sending `unknown` for a domain that holds
+rows therefore answers `present`.
 
 ## From a token
 

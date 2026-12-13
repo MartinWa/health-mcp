@@ -3,7 +3,8 @@
 Person, environment, goals, programme, conditions, injuries, allergies, regimen,
 doses, measurements, symptoms, check-ins, notes, labs and memory live in that
 service, behind `/api/v1`. This module reads them, and creates one row per call
-when the settings document enables writes: it never updates and never deletes, and
+when the settings document enables writes: it never updates a row and never deletes, and
+the one document it sets is a domain's standing answer, which stores no row —
 `tests/test_sources_readonly.py` fails the build if that scope widens.
 
 The scheduling grid for expected doses and adherence lives there too, so this
@@ -23,6 +24,7 @@ import time
 from collections.abc import Sequence
 from datetime import timedelta
 from typing import Annotated, Any, ClassVar
+from urllib.parse import quote
 
 import pandas as pd
 from pydantic import Field
@@ -520,6 +522,12 @@ class RecordsSource:
             answer["code"] = code
         if isinstance(exc, SiblingError) and exc.fields:
             answer["fields"] = dict(exc.fields)
+        if isinstance(exc, SiblingError):
+            # health-info's own list of what a refused domain may be instead, where it sent
+            # one: `allowed` is its registry, not a set this build keeps.
+            allowed = exc.detail.get("allowed")
+            if isinstance(allowed, list) and allowed:
+                answer["allowed"] = [item for item in allowed if isinstance(item, str)]
         refused = not sent or (status is not None and 400 <= status < 500)
         answer["outcome"] = "refused" if refused else "unanswered"
         answer["created"] = None
@@ -917,6 +925,39 @@ class RecordsSource:
         }
         if status == 200:
             answer["replayed"] = True
+        return answer
+
+    async def set_domain_state(self, domain: str, state: str) -> dict[str, Any]:
+        """Record that one domain was never asked about, or has none. No row is written.
+
+        health-info refuses a domain it cannot answer this way with `invalid_state` beside the
+        domains it can, and both travel unchanged: that set is its own registry, and a copy
+        here would be a second list to keep in step with it.
+
+        The readback is `/summary`, which is cached, so a standing answer left there as
+        `unknown` would outlive the write that changed it.
+        """
+        try:
+            # Encoded, so a domain naming a path separator cannot pick a different route;
+            # which names are eligible stays health-info's own answer.
+            payload, status = await self._client.put(
+                f"state/{quote(domain, safe='')}", {"state": state}
+            )
+        except Exception as exc:
+            return self._write_error(exc)
+        stored = payload.get("state")
+        stored = stored if isinstance(stored, dict) else {}
+        answer: dict[str, Any] = {
+            "outcome": "stored",
+            "domain": stored.get("domain") or domain,
+            "state": stored.get("state"),
+            "status": status,
+            "contract_version": payload.get("contract_version"),
+        }
+        try:
+            self._invalidate()
+        except Exception:
+            pass
         return answer
 
     async def _probe(

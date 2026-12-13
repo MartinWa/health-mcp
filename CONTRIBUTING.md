@@ -10,14 +10,15 @@ issue first.
 
 ## Rules
 
-- Reads stay `GET`: `sources/` reads with `GET` only, except the three `post` call sites
-  in `sources/records.py` — the row, the proposal, and the probe's dry run against
-  health-info's `/validate`, which writes nothing. The write paths are
-  `health_info_create` and
-  `health_info_propose`, and a write verb may name only `sibling.py`,
-  `sources/records.py` and `asgi.py`; nothing may issue `PUT` or `DELETE`, and there are
-  no outbound calls beyond the configured sources. Authored context is written in
-  `health-info`'s own UI.
+- Reads stay `GET`: `sources/` reads with `GET` only, except the four write call sites
+  in `sources/records.py` — the row and the proposal, which are `post`; the probe's dry run
+  against health-info's `/validate`, which writes nothing; and the one `put`, which sets a
+  domain's standing state and writes no row. The write paths are
+  `health_info_create`, `health_info_propose` and `set_domain_state`, and a write verb may
+  name only `sibling.py` and `sources/records.py`; nothing may issue `PATCH` or
+  `DELETE`, and there are
+  no outbound calls beyond the configured sources. Authored context — gym access, equipment
+  and the singleton pages generally — is written in `health-info`'s own UI.
 - Dates crossing the tool boundary are `YYYY-MM-DD` and validated once in
   `health_mcp.utils`; installation-local calendar dates (`TZ`), never UTC-truncated.
 - New behaviour needs a test, existing tool names and result fields do not change

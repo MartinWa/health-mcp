@@ -62,17 +62,22 @@ MEMORY: dict[str, Any] = {
     "corrects_id": None,
     "tags": ["knee"],
 }
+# The page health-info serves, in the types its own `EnvironmentOut` publishes: the enums
+# are its registry's words and `cooks_for` a count, not free text.
 ENVIRONMENT: dict[str, Any] = {
     "state": "present",
-    "gym_access": True,
+    "gym_access": "full",
     "equipment": ["barbell", "rack"],
     "work_pattern": "shift",
     "work_load": "moderate",
-    "cooks_for": "two",
-    "cooking_facilities": ["oven"],
+    "cooks_for": 2,
+    "cooking_facilities": "full",
     "notes": None,
+    "country": "DE",
+    "region": "Berlin",
+    "urban_rural": "urban",
     "tobacco": "never",
-    "alcohol_units": 3,
+    "alcohol_units": "3",
 }
 
 
@@ -93,7 +98,7 @@ def watched(calls: list[str], path: str, body: Any) -> Any:
 def profile_source(tmp_path, calls: list[str], **overrides: Any) -> RecordsSource:
     routes: dict[str, Any] = {
         "summary": watched(calls, "summary", SUMMARY),
-        "environment": watched(calls, "environment", ENVIRONMENT),
+        "environment": watched(calls, "environment", {"environment": ENVIRONMENT}),
         "allergies": watched(calls, "allergies", [ALLERGY]),
         "injuries": watched(calls, "injuries", []),
         "conditions": watched(calls, "conditions", []),
@@ -820,20 +825,50 @@ def test_readiness_says_none_when_every_checkin_it_read_lands_outside_the_window
 def test_the_environment_block_carries_what_the_owner_owns_and_nothing_else(tmp_path):
     calls: list[str] = []
     equipment = [f"item-{index}" for index in range(18)]
-    page = {**ENVIRONMENT, "equipment": equipment}
+    page = {"environment": {**ENVIRONMENT, "equipment": equipment}}
     settings = make_settings(tmp_path)
     source = profile_source(tmp_path, calls, environment=watched(calls, "environment", page))
 
     out = run(compose_profile({"records": source}, settings, ["environment"]))
 
     block = out["environment"]
-    assert block["gym_access"] is True
+    assert block["gym_access"] == "full"
     assert block["equipment"] == equipment
     assert block["work_pattern"] == "shift"
+    assert block["cooks_for"] == 2
     assert block["state"] == "present"
     # The substance and location fields are a privacy call, not an oversight.
     for dropped in ("tobacco", "alcohol_units", "country", "region", "urban_rural"):
         assert dropped not in block
+
+
+def test_a_page_the_owner_has_not_filled_still_answers_the_block(tmp_path):
+    """`EnvironmentOut` makes every field required, so an unfilled page answers defaults."""
+    unfilled = {
+        "environment": {
+            "state": "unknown",
+            "gym_access": "",
+            "equipment": [],
+            "work_pattern": "unknown",
+            "work_load": "unknown",
+            "cooks_for": None,
+            "cooking_facilities": "",
+            "notes": "",
+        }
+    }
+    calls: list[str] = []
+    settings = make_settings(tmp_path)
+    source = profile_source(tmp_path, calls, environment=watched(calls, "environment", unfilled))
+
+    out = run(compose_profile({"records": source}, settings, ["environment"]))
+
+    block = out["environment"]
+    assert block["available"] is True
+    assert block["state"] == "unknown"
+    assert block["gym_access"] == ""
+    assert block["equipment"] == []
+    # `cooks_for` is the one field upstream leaves null: a count nobody gave.
+    assert block["cooks_for"] is None
 
 
 def test_an_environment_the_source_refuses_still_carries_a_reason(tmp_path):
@@ -936,7 +971,7 @@ def test_a_long_free_text_field_cannot_take_the_whole_profile_budget(tmp_path):
     source = profile_source(
         tmp_path,
         calls,
-        environment={**ENVIRONMENT, "notes": "n" * 20000},
+        environment={"environment": {**ENVIRONMENT, "notes": "n" * 20000}},
         injuries=[{"id": 1, "area": "knee", "limits": [{"kind": "avoid", "pattern": "p" * 20000}]}],
     )
 
