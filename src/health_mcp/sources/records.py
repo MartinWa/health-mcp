@@ -43,6 +43,7 @@ from ..sibling import (
 from ..store import CacheStore
 from ..utils import (
     DEFAULT_WINDOW_DAYS,
+    MAX_RANGE_DAYS,
     local_day_str,
     parse_date,
     to_local_dates,
@@ -363,14 +364,6 @@ def _row_refusal(
 # because health-info publishes no param schema per collection, and because the two facts a
 # caller needs — whether the route is windowed, and which sort keys it takes — are otherwise
 # only discoverable by paying a 422. The tuple is that route's own `sort_query` keys.
-# The collections people author ahead of the day. A default window that stopped at today
-# would hide the very row the question was about, so these reach forward instead.
-FORWARD_REACH: frozenset[str] = frozenset({"appointments", "events"})
-
-# How far ahead an undated read of those reaches. A year is the longest anyone books, and
-# both collections are sparse: the extra span fetches no extra page.
-FORWARD_WINDOW_DAYS = 365
-
 ROWS: dict[str, tuple[bool, tuple[str, ...]]] = {
     "goals": (
         False,
@@ -417,6 +410,14 @@ ROWS: dict[str, tuple[bool, tuple[str, ...]]] = {
         ("created_at", "due_at", "id", "importance", "kind", "observed_at", "status"),
     ),
 }
+
+# The collections people author ahead of the day. A default window that stopped at today
+# would hide the very row the question was about, so these reach forward instead.
+FORWARD_REACH: frozenset[str] = frozenset({"appointments", "events"})
+
+# How far ahead an undated read of those reaches. A year is the longest anyone books, and
+# both collections are sparse: the extra span fetches no extra page.
+FORWARD_WINDOW_DAYS = 365
 
 
 def configured(settings: Settings) -> bool:
@@ -1573,9 +1574,12 @@ class RecordsSource:
         sort: str | None = None,
         limit: PageLimit = None,
     ) -> dict[str, Any]:
-        """One collection as far as this read went, newest local day first, each id in hand.
+        """One collection as far as this read went, ordered by local day, each id in hand.
 
-        The dispatch is the `ROWS` table in this module rather than a guess: a collection
+        Newest day first, except that the nearest upcoming day leads for `appointments` and
+        `events`, whose window reaches a year ahead: "what is next" is that collection's first
+        row. The dispatch is the
+        `ROWS` table in this module rather than a guess: a collection
         whose route takes no window is read without one however the dates are filled, and a
         sort key that route does not offer is refused by name instead of dropped. Nothing
         here picks a winner among the rows, which is the point — a second programme row
@@ -1618,6 +1622,9 @@ class RecordsSource:
                     if start_date is not None
                     else (named_end or today) - timedelta(days=DEFAULT_WINDOW_DAYS - 1)
                 )
+                # A named start far enough back would otherwise spend the whole shared cap and
+                # be refused: shortening the window answers the read instead of failing it.
+                end = min(end, start + timedelta(days=MAX_RANGE_DAYS - 1))
                 validate_range(start.isoformat(), end.isoformat())
             except ValueError as exc:
                 return {"error": str(exc)}
@@ -1642,7 +1649,17 @@ class RecordsSource:
         except Exception as exc:
             return {**self._error(exc), "available": False, "reason": "unavailable"}
         ordered = _by_local_day(rows, self.tz)
+        if collection in FORWARD_REACH:
+            ordered = _upcoming_first(ordered, self.tz)
         shown = ordered[:cap]
+        order = (
+            f"the nearest upcoming local day in {self.tz} first, then the past newest first, "
+            "id ascending inside a day; a row with no readable stamp keeps its upstream "
+            "place at the end"
+            if collection in FORWARD_REACH
+            else f"newest local day in {self.tz} first, then id ascending; a row with no "
+            "readable stamp keeps its upstream place at the end"
+        )
         answer: dict[str, Any] = {
             "available": True,
             "source": self.NAME,
@@ -1652,10 +1669,7 @@ class RecordsSource:
             "ids": [_identifier(row) for row in shown],
             "window": window,
             "sorted_by": sort or "the route's own default",
-            "order": (
-                f"newest local day in {self.tz} first, then id ascending; a row with no "
-                "readable stamp keeps its upstream place at the end"
-            ),
+            "order": order,
             "truncated": len(ordered) > cap,
             "fetch_truncated": more,
         }
@@ -1747,6 +1761,24 @@ def _by_local_day(rows: list[dict[str, Any]], tz: str) -> list[dict[str, Any]]:
     days = local_days([{"at": _stamp(row)} for row in rows], tz)
     by_id = sorted(zip(rows, days, strict=True), key=lambda pair: _identifier(pair[0]))
     return [row for row, _day in sorted(by_id, key=lambda pair: pair[1], reverse=True)]
+
+
+def _upcoming_first(rows: list[dict[str, Any]], tz: str) -> list[dict[str, Any]]:
+    """The nearest day from today onwards first, then the past newest first, id ascending.
+
+    A collection authored ahead of the day answers "what is next" from its first row, which
+    newest first cannot do once the window reaches into the future. A row with no readable
+    day has no place in that split, so it stays where `_by_local_day` left it, at the end.
+    """
+    days = local_days([{"at": _stamp(row)} for row in rows], tz)
+    today = today_local(tz)
+    keyed = list(zip(rows, days, strict=True))
+    ahead = sorted(
+        (pair for pair in keyed if pair[1] and pair[1] >= today),
+        key=lambda pair: (pair[1], _identifier(pair[0])),
+    )
+    behind = [pair for pair in keyed if not (pair[1] and pair[1] >= today)]
+    return [row for row, _day in [*ahead, *behind]]
 
 
 def _resolve(spec: Any, document: dict[str, Any]) -> dict[str, Any]:

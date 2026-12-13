@@ -47,7 +47,9 @@ bearer token reaches one account's data and no other
   enum field a write can send to its tuple — so a write checks a value instead of
   guessing at one ([authored context](docs/usage.md#authored-context))
 - `health_info_rows` lists one collection as it stands — a page of rows with their ids,
-  newest local day first, and the window and truncation flags saying what it left out —
+  newest local day first (for `appointments` and `events`, whose window reaches a year
+  ahead, the nearest upcoming one first), and the window and truncation flags saying what
+  it left out —
   so a duplicate row is visible instead of ranked away, and `health_info_schema` digests
   health-info's own OpenAPI document into the body each collection accepts
   ([the write tools](docs/api.md#the-write-tools))
