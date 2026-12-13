@@ -26,6 +26,6 @@
 <main class="sheet">
 {% block body %}{% endblock %}
 </main>
-<footer class="foot">version {{ version }}</footer>
+<footer class="foot">{% if version %}version {{ version }}{% endif %}</footer>
 </body>
 </html>

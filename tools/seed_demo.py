@@ -24,7 +24,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", default="data/demo", help="a throwaway data directory")
     parser.add_argument("--user", default="demo")
-    parser.add_argument("--password", default="demo")
+    parser.add_argument("--password", default=None, help="generated and printed when omitted")
     args = parser.parse_args()
 
     data_dir = Path(args.data_dir).resolve()
@@ -47,7 +47,8 @@ def main() -> int:
 
     account, _ = User.objects.get_or_create(username=args.user)
     account.is_staff = account.is_superuser = account.is_active = True
-    account.set_password(args.password)
+    password = args.password or secrets.token_urlsafe(16)
+    account.set_password(password)
     account.save()
 
     save_settings(
@@ -66,7 +67,7 @@ def main() -> int:
     issue(account, "old-phone", days=90)
 
     print(f"data: {data_dir}")
-    print(f"user: {args.user}  password: {args.password}")
+    print(f"user: {args.user}  password: {password}")
     return 0
 
 

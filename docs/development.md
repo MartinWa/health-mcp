@@ -212,21 +212,25 @@ captured.
 
 ```sh
 uv run python tools/wordmark.py                     # the README wordmark pair
-export HEALTH_MCP_SECRET_KEY=...                    # any value; the demo account needs both
-export HEALTH_MCP_ENCRYPTION_KEYS=...
+export HEALTH_MCP_SECRET_KEY="$(uv run python -c 'import secrets; print(secrets.token_urlsafe(48))')"
+export HEALTH_MCP_ENCRYPTION_KEYS="$(uv run python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')"
 uv run python tools/seed_demo.py --data-dir data/demo
 ```
 
+Both keys are refused when absent, short or a placeholder, so generate them as in
+[setup](#setup); the demo account encrypts its source tokens with the second one.
+
 `tools/wordmark.py` draws the header brand as `ui.py` styles it — the word in `--text`
-with `mcp` in `--brand`, at 48 pixels on a transparent background, cropped to the
-glyphs — by rendering at four times that size and halving it, so the README's `<picture>`
-element can swap the two files with `prefers-color-scheme`. The face is Segoe UI Bold
-where it exists, the bold DejaVu face otherwise, which moves the metrics by a hair.
+with `mcp` in `--brand`, on a transparent background, cropped to the glyphs — with 96
+pixels of type in a file the README shows at `260` pixels wide, so the `<picture>` element
+can swap the two files with `prefers-color-scheme`. The face is Segoe UI Bold where it
+exists, the bold DejaVu face otherwise, which moves the metrics by a hair.
 
 `tools/seed_demo.py` writes a disposable account into a directory that must be thrown away
 afterwards: three sources on `example.com` and one left unconfigured, so the cards show the
 badge states, plus a settings document and two tokens. The account is a superuser so
-`/admin/` opens for it.
+`/admin/` opens for it, and its password is generated and printed unless `--password`
+names one.
 
 Serve that data, then capture with Playwright, one screenshot per page, at 1280 CSS pixels
 wide with the device pixel ratio at 2, halving the result back down so the text keeps its

@@ -1,8 +1,9 @@
 """Render the README wordmark pair from the header's own brand treatment.
 
 The pair is the `.brand` rule in `src/health_mcp/ui.py` as the page draws it: the word in
-`--text` with `mcp` in `--brand`, at 48 pixels, on a transparent background, cropped to
-the glyphs, at 2:1 pixels for a 260-pixel slot in the README.
+`--text` with `mcp` in `--brand`, on a transparent background, cropped to the glyphs. The
+README shows the result at 260 pixels wide, and the type is set twice that size so the
+browser downscales instead of upscaling.
 """
 
 from __future__ import annotations
@@ -12,7 +13,7 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
-BASE = 192  # 4x the 48 pixels the brand is drawn at, to be halved after rendering
+BASE = 192  # halved below, for 96 pixels of type in the saved file
 TRACKING = -0.01 * BASE  # .brand letter-spacing: -0.01em
 FIRST, SECOND = "health", "mcp"
 THEMES = {"light": ("#161b22", "#a8560c"), "dark": ("#e6eaf0", "#f9a03f")}
