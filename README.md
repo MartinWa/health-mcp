@@ -1,157 +1,155 @@
 <p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/wordmark-on-dark.png">
+    <img src="docs/images/wordmark-on-light.png" alt="health-mcp" width="260">
+  </picture>
+</p>
+
+<p align="center">
   <a href="https://github.com/MartinWa/health-mcp/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/MartinWa/health-mcp/actions/workflows/ci.yml/badge.svg?branch=main"></a>
   <a href="https://github.com/MartinWa/health-mcp/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/MartinWa/health-mcp?label=release"></a>
   <a href="https://github.com/MartinWa/health-mcp/pkgs/container/health-mcp"><img alt="Container image on GHCR" src="https://img.shields.io/badge/ghcr.io-health--mcp%3Alatest-2496ED?logo=docker&amp;logoColor=white"></a>
   <a href="LICENSE"><img alt="License: PolyForm Noncommercial 1.0.0" src="https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-blue"></a>
 </p>
 
-# Health MCP
+Ask your own health data a question. Health MCP is a
+[Model Context Protocol](https://modelcontextprotocol.io) server that puts the health
+services you already self-host behind one set of tools, so an assistant you talk to
+answers from your records, on your host: how the night after a hard session went, what
+your blood pressure has done this month, which doses you still owe today.
 
-A [Model Context Protocol](https://modelcontextprotocol.io) server for personal
-health data. It sits in front of four optional upstream APIs — Open Wearables,
-strong-data, health-info and omron-data — and unifies what they hold into about
-forty analysis tools — three of them write, and none deletes — one SQLite file and
-three Django pages. It runs
-over stdio for a local MCP client, or as a container behind a reverse proxy
-taking bearer tokens.
+It sits in front of four optional upstream APIs — Open Wearables, strong-data,
+health-info and omron-data — and answers over about forty tools, three of which write
+and none of which deletes. It runs over stdio for an MCP client on the same machine, or
+as a container behind a reverse proxy taking bearer tokens.
 
-The server keeps no authored data of its own: sources are configured on
-[`/sources`](docs/usage.md#configuring-sources) and the switches that shape every
-answer live on [`/settings`](docs/usage.md#settings). Everything else is reading
-and arithmetic. Each account has its own copy of both and its own MCP server, so a
-bearer token reaches one account's data and no other
-([accounts](docs/deployment.md#accounts-and-tokens)).
+Nothing is authored here and nothing is rendered here: sources are entered on
+[`/sources`](docs/usage.md#configuring-sources), the switches that shape every answer
+live on [`/settings`](docs/usage.md#settings), and both belong to the signed-in account,
+so a bearer token reaches one account's data and no other
+([accounts](docs/deployment.md#accounts-and-tokens)). Everything else is reading and
+arithmetic.
+
+## What you can ask
+
+"Was I recovered enough to train today" is `get_readiness`; "how does the last month of
+lifting compare with the four before it" is `get_workload`; "what did I conclude about my
+knee in March" is `get_memory`; "which doses do I still owe today" is `get_medicine_logs`.
+The composites answer across sources in one call, and they name what is missing, capped or
+switched off instead of returning a quiet subset —
+[the composite tools](docs/usage.md#composite-tools).
 
 - One container, one database file: accounts, sessions, bearer tokens and every
-  account's settings document and source tokens in one SQLite file, no sidecar, no
-  telemetry ([backup and recovery](docs/backup-and-recovery.md))
+  account's settings and source tokens in one SQLite file, no sidecar, no telemetry
+  ([backup and recovery](docs/backup-and-recovery.md))
 - Sources are optional and entered per account in one place, `/sources`: url, ids, an
   `enabled` tick and a token stored encrypted at rest — no environment variable
-  configures a source ([configuring sources](docs/usage.md#configuring-sources))
-- Composite tools that answer across sources: `get_overview`,
-  `get_daily_checkin`, `get_profile`, `get_readiness`, `get_workload` (ACWR),
-  `get_sleep_training_correlation` and the rest
-  ([composite tools](docs/usage.md#composite-tools))
-- Per-day source priority for multi-source metrics: the first source holding a
-  local day wins it, never averaged, and a change of source is reported as a
-  `seam` or a `switch` instead of hiding as a silent jump
+  configures a source, and a `reachable` badge tells you whether it answers
+  ([configuring sources](docs/usage.md#configuring-sources))
+- One account is one tenant: its own settings document, its own tokens, its own built
+  sources and its own cache, and an account's server never answers another's token
+  ([accounts and tokens](docs/deployment.md#accounts-and-tokens))
+- Per-day source priority for a metric several sources hold: the first source with a
+  local day wins it and nothing is averaged, while a change of source is reported as a
+  `seam` or a `switch` rather than hiding as a silent jump
   ([priority](docs/usage.md#priority-and-resolver))
-- `context.disabled` on `/settings` switches individual health-info blocks off —
-  allergies, conditions, injuries, check-ins, environment, memory — so a block
-  answers `available: false` and makes no request ([settings](docs/usage.md#settings))
-- `get_memory` looks up what was concluded before: pinned rows first, then open
-  follow-ups by due date, filtered by subject, text, kind or pinned
-  ([authored context](docs/usage.md#authored-context))
-- `get_vocabulary` answers the value sets health-info publishes — event kinds, injury
-  statuses and the rest, keyed by registry tuple, plus `write_fields` pairing each
-  enum field a write can send to its tuple — so a write checks a value instead of
-  guessing at one ([authored context](docs/usage.md#authored-context))
-- `health_info_rows` lists one collection as it stands — a page of rows with their ids,
-  newest local day first (for `appointments` and `events`, whose window reaches a year
-  ahead, the nearest upcoming one first), and the window and truncation flags saying what
-  it left out —
-  so a duplicate row is visible instead of ranked away, and `health_info_schema` digests
-  health-info's own OpenAPI document into the body each collection accepts
-  ([the write tools](docs/api.md#the-write-tools))
-- `health_info_create` is one of three write tools, aimed at health-info and only
-  registered when a collection is allowed; a row carrying `corrects_id` is the
-  one way existing data is superseded, and everything is otherwise append-only
-  ([the write tools](docs/api.md#the-write-tools))
-- `health_info_propose` queues one row for the owner to retract. It writes a
-  proposal and never a delete: the destructive click stays his, and one row per
-  call means a single injected line cannot widen into a plan to empty a
-  collection ([the write tools](docs/api.md#the-write-tools))
-- An account's own day: `tz` on `/settings` decides what a calendar date means for
-  every source at once; left blank, health-info's own zone for that account is the
-  default, and `TZ` is the deployment's fallback
-  ([settings](docs/usage.md#day))
-- Two exposure sets, `health` and `health-coach`: a client's tool list is its set
-  alone, which `uv run python -m health_mcp.tools --names --agent <set>` prints
-  ([exposure sets](docs/api.md#exposure-sets))
-- Django accounts, a login lockout and per-user bearer tokens on `/tokens`;
-  `/mcp` takes the bearer header only ([accounts and tokens](docs/deployment.md#accounts-and-tokens))
+- An account's own day: the zone on `/settings` decides what a calendar date means for
+  every source at once ([the day](docs/usage.md#day))
+- Two exposure sets, `health` and `health-coach`, so each client persona gets the tools
+  it should have ([exposure sets](docs/api.md#exposure-sets))
+- Three write tools, no delete: one health-info row, one proposal for the owner to
+  retract, and a domain's standing state ([the write tools](docs/api.md#the-write-tools))
+
+## What it looks like
+
+The browser side is small on purpose: an account signs in, and the three pages behind it
+configure the server. The MCP client is the reader, so nothing here renders health data —
+[accounts](docs/usage.md#accounts).
+
+![The sign-in page: one card with a username field, a password field and a sign-in button](docs/images/login.png)
+
+`/sources` holds one card per upstream with its status badge, and a card opens into the
+form that carries its url, its ids, its token and the `enabled` switch — no environment
+variable configures a source ([configuring sources](docs/usage.md#configuring-sources)).
+
+![The sources page: a card per source with a status badge, the omron-data card open as a form with Enabled, URL, Token and Save](docs/images/sources.png)
 
 ## Quick start
 
-Docker Engine with a current Compose release. The stack is the development one:
-HTTP on `127.0.0.1:8040`, the working copy bound in, `data/` on the host.
+Docker Engine with a current Compose release, on `amd64` or `arm64`, behind a
+TLS-terminating reverse proxy. The data directory is a bind mount the host owns, so give
+it to the UID and GID the container runs as:
 
 ```sh
-mkdir -p data
-cp .env.example .env         # TZ and the server's own settings; sources are entered on /sources
-cp .env.example .env.dev     # add HEALTH_MCP_SECRET_KEY, HEALTH_MCP_ENCRYPTION_KEYS and MCP_BEARER_TOKEN
-docker compose -f compose.development.yaml up --build
+mkdir -p data && sudo chown -R 1000:100 data
+docker run -d --name health-mcp \
+  -p 127.0.0.1:8000:8000 \
+  -v "$PWD/data:/app/data" \
+  -e MCP_TRANSPORT=http \
+  -e HEALTH_MCP_TRUSTED_PROXY=... \
+  -e HEALTH_MCP_SECRET_KEY="$(python -c 'import secrets; print(secrets.token_urlsafe(48))')" \
+  -e HEALTH_MCP_ENCRYPTION_KEYS="$(python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')" \
+  ghcr.io/<owner>/health-mcp:latest
+docker exec -it -e DJANGO_SETTINGS_MODULE=health_mcp.web.settings health-mcp \
+  python -m django createsuperuser
 ```
 
-Both keys are required in either transport: one boot path migrates the database
-before the transport is chosen, so even stdio refuses to start without them.
-Stdio, for an MCP client on the same machine:
-
-```sh
-HEALTH_MCP_SECRET_KEY="$(python -c 'import secrets; print(secrets.token_urlsafe(48))')" \
-HEALTH_MCP_ENCRYPTION_KEYS="$(python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')" \
-uv run python -m health_mcp.server
-```
-
-Then create the first account and configure sources on `/sources`:
-
-```sh
-docker compose -f compose.development.yaml exec app python manage.py createsuperuser
-```
-
-[Deployment](docs/deployment.md) covers the production container, the reverse
-proxy, bearer tokens and upgrades.
+Both keys are required in either transport, stdio included, because one boot path
+migrates the database before the transport is chosen. Then sign in at
+`http://127.0.0.1:8000/`, enter your sources on `/sources`
+([configuring sources](docs/usage.md#configuring-sources)), issue a token on `/tokens` and
+point your MCP client at `/mcp` ([connecting a client](docs/usage.md#connecting-an-mcp-client)).
+A reverse proxy, stdio and the remaining proxy variables are in
+[deployment](docs/deployment.md) and [usage](docs/usage.md).
 
 ## API
 
-Every range tool reads: reads are `GET` by construction, and the build fails if
-a source read becomes a write. The composites and the per-source tools report
-what is missing, capped or switched off instead of answering with a quiet
-subset, and `refresh_cache` — clearing one source's namespace — is the only
-destructive tool. There are three write tools, none of which deletes.
-`health_info_create(fields, collection)` writes one health-info row when the
-settings document allows that collection; a `corrects_id` in the fields makes
-health-info supersede the named row, which is the only way stored data is ever
-replaced. `health_info_propose(collection, row_id, reason)` asks the owner to
-retract a row instead: it queues one proposal on health-info's `/proposals`
-page, and the retraction runs in his own session when he clicks. `set_domain_state(domain,
-state)` records that a domain was never asked about or holds nothing — a standing answer,
-not a row — and nothing else about the singletons is here: `PATCH /environment` (gym
-access, equipment) is the owner's own page in health-info, no tool writes it, and a
-`memory` row is not a stand-in for it. The generated tool list, not any table in
-these pages, is authoritative — see [the API](docs/api.md).
+The surface is a tool catalogue, not one endpoint per resource, and the registered list is
+authoritative: `uv run python -m health_mcp.tools --names --all-sources` prints it. Reads
+are `GET` by construction and the build fails if a source read becomes a write.
+`health_info_create` posts one row into a collection the account's settings document
+allows, and a `corrects_id` in it is the only way stored data is ever replaced — the
+correcting row is appended and health-info supersedes the old one.
+`health_info_propose` queues one proposal for the owner to retract instead, so the
+destructive click stays his; `set_domain_state` records that a domain was never asked
+about or holds nothing, a standing answer rather than a row. `refresh_cache` is the only
+destructive tool. [docs/api.md](docs/api.md) has the catalogue, the exposure sets, the
+answer conventions and the write contract.
 
 ## Documentation
 
 **Using the server**
 
-- [Usage](docs/usage.md): the tools, the settings page, priority and categories
-- [API](docs/api.md): the tool surface, exposure sets and the write tools
+- [Usage](docs/usage.md) — accounts, sources, settings, tokens, connecting a client, and
+  the tools: the composites, the authored context, the write tools
+- [API](docs/api.md) — the tool catalogue, the conventions every answer follows, the
+  profile contract, the write tools, the cache
 
 **Deploying and running the server**
 
-- [Deployment](docs/deployment.md): environment variables, proxy, accounts, tokens
-- [Backup and recovery](docs/backup-and-recovery.md): what lives in the data directory
+- [Deployment](docs/deployment.md) — every variable, the image, the reverse proxy,
+  accounts and tokens, upgrades
+- [Backup and recovery](docs/backup-and-recovery.md) — what lives in the data directory,
+  and how to take and restore a copy
 
 **Developing**
 
-- [Development](docs/development.md): checks, tests, the development container
+- [Development](docs/development.md) — setup, the checks, the layout, the source
+  architecture, the development container
+- [Contributing](CONTRIBUTING.md) and the [security policy](SECURITY.md)
 
 ## Personal data
 
-This repository contains no health data and must never receive any: tests run on
-synthetic payloads, and every example in the documentation is synthetic. Keep
-`.env`, caches, database files and real exports out of the repository.
-[SECURITY.md](SECURITY.md) says what counts as personal data and how to report a
-vulnerability privately.
+This repository holds no health data and must never receive any: tests run on synthetic
+payloads and every example in the documentation is synthetic. Never commit an export, a
+database or backup file, a token, a `.env` file or a real hostname. [SECURITY.md](SECURITY.md#personal-data)
+says what counts as personal data and how to report a vulnerability privately.
 
 ## License
 
-PolyForm Noncommercial 1.0.0: source-available, not OSI open source. Run, modify
-and share it for any noncommercial purpose, including a home lab, a nonprofit or
-research use. Commercial use needs a separate license. See [LICENSE](LICENSE)
-and [NOTICE](NOTICE).
+PolyForm Noncommercial 1.0.0: source-available, not OSI open source. Run, modify and
+share it for any noncommercial purpose, including a home lab, a nonprofit or research
+use. Commercial use needs a separate license. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
-You keep your copyright and grant the project the rights to license your
-contributions under other terms when you sign the [CLA](CLA.md).
-[CONTRIBUTING.md](CONTRIBUTING.md) covers the rules and the release process.
+You keep your copyright and grant the project the rights to license your contributions
+under other terms when you sign the [CLA](CLA.md).

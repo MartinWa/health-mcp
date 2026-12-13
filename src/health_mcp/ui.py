@@ -21,6 +21,7 @@ STYLES = """
     --line-strong: #b3bdc9;
     --accent: #db7c14;
     --accent-ink: #08130d;
+    --brand: #a8560c;
     --focus: #0b57d0;
     --alert-ink: #8c1d18;
     --alert-bg: #fdeeec;
@@ -44,6 +45,7 @@ STYLES = """
       --line-strong: #3b4553;
       --accent: #f9a03f;
       --accent-ink: #08130d;
+      --brand: #f9a03f;
       --focus: #8ab4ff;
       --alert-ink: #ffc9c2;
       --alert-bg: #331b1a;
@@ -111,6 +113,10 @@ STYLES = """
   .brand {
     font-weight: 650;
     letter-spacing: -0.01em;
+  }
+
+  .brand span {
+    color: var(--brand);
   }
 
   .nav {

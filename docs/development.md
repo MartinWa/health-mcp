@@ -203,6 +203,52 @@ the first two of which HTTP mode refuses to start. The virtualenv lives at `/opt
 outside the bind mount, so the mounted `src/` is the editable install and `data/` stays
 on the host. Rebuild after a dependency change so the baked venv is refreshed.
 
+## Documentation images
+
+`docs/images/` holds the pictures `README.md` and `docs/usage.md` show, and `tools/` holds
+the two generators. Every picture comes from synthetic data or from the app's own styling,
+never from a real account: no health value, no real hostname and no credential is ever
+captured.
+
+```sh
+uv run python tools/wordmark.py                     # the README wordmark pair
+export HEALTH_MCP_SECRET_KEY=...                    # any value; the demo account needs both
+export HEALTH_MCP_ENCRYPTION_KEYS=...
+uv run python tools/seed_demo.py --data-dir data/demo
+```
+
+`tools/wordmark.py` draws the header brand as `ui.py` styles it — the word in `--text`
+with `mcp` in `--brand`, at 48 pixels on a transparent background, cropped to the
+glyphs — by rendering at four times that size and halving it, so the README's `<picture>`
+element can swap the two files with `prefers-color-scheme`. The face is Segoe UI Bold
+where it exists, the bold DejaVu face otherwise, which moves the metrics by a hair.
+
+`tools/seed_demo.py` writes a disposable account into a directory that must be thrown away
+afterwards: three sources on `example.com` and one left unconfigured, so the cards show the
+badge states, plus a settings document and two tokens. The account is a superuser so
+`/admin/` opens for it.
+
+Serve that data, then capture with Playwright, one screenshot per page, at 1280 CSS pixels
+wide with the device pixel ratio at 2, halving the result back down so the text keeps its
+antialiasing:
+
+```sh
+MCP_TRANSPORT=http MCP_HOST=127.0.0.1 MCP_PORT=8055 \
+  HEALTH_MCP_DATA_DIR=data/demo uv run python -m health_mcp.server
+```
+
+| File | Page |
+| --- | --- |
+| `login.png` | `/accounts/login/`, signed out |
+| `sources.png` | `/sources?edit=omron`, the card open |
+| `settings.png` | `/settings`, the whole page |
+| `tokens.png` | `/tokens` |
+
+Keep every file under 300 KB; a palette of 256 colours is invisible on these flat pages
+and is what keeps the tall one there. `tests/test_repo_hygiene.py` fails a heavier file, a
+picture the documentation names but the directory does not hold, and a picture that
+nothing names.
+
 ## Releasing
 
 Releasing is tag-driven and documented in [CONTRIBUTING.md](../CONTRIBUTING.md#releases):
