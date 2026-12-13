@@ -1605,26 +1605,29 @@ class RecordsSource:
                 "note": f"the {collection} block is switched off on the settings page",
             }
         windowed, keys = spec
+        today = today_local(self.tz)
         params: dict[str, Any] = {}
         window: dict[str, str] | None = None
         if windowed:
             try:
-                today = parse_date(today_local(self.tz))
+                today_date = parse_date(today)
                 named_end = parse_date(end_date) if end_date is not None else None
-                # Only an unanswered end reaches forward: a caller who named one meant it.
-                end = named_end or today + timedelta(
-                    days=FORWARD_WINDOW_DAYS if collection in FORWARD_REACH else 0
-                )
                 # The start anchors to today, so a forward collection keeps its 30 past days;
                 # a named end still anchors it, as it always did.
                 start = (
                     parse_date(start_date)
                     if start_date is not None
-                    else (named_end or today) - timedelta(days=DEFAULT_WINDOW_DAYS - 1)
+                    else (named_end or today_date) - timedelta(days=DEFAULT_WINDOW_DAYS - 1)
                 )
-                # A named start far enough back would otherwise spend the whole shared cap and
-                # be refused: shortening the window answers the read instead of failing it.
-                end = min(end, start + timedelta(days=MAX_RANGE_DAYS - 1))
+                # Only an unanswered end reaches forward: a caller who named one meant it. The
+                # shared cap then bounds the days reached forward, never a span the caller named
+                # and never the end before today — a start too far back stays a refusal.
+                end = named_end or today_date
+                if collection in FORWARD_REACH and named_end is None:
+                    end = min(
+                        today_date + timedelta(days=FORWARD_WINDOW_DAYS),
+                        max(today_date, start + timedelta(days=MAX_RANGE_DAYS - 1)),
+                    )
                 validate_range(start.isoformat(), end.isoformat())
             except ValueError as exc:
                 return {"error": str(exc)}
@@ -1648,9 +1651,11 @@ class RecordsSource:
             )
         except Exception as exc:
             return {**self._error(exc), "available": False, "reason": "unavailable"}
-        ordered = _by_local_day(rows, self.tz)
+        days = local_days([{"at": _stamp(row)} for row in rows], self.tz)
+        by_day = _by_local_day(rows, days)
         if collection in FORWARD_REACH:
-            ordered = _upcoming_first(ordered, self.tz)
+            by_day = _upcoming_first(by_day, today)
+        ordered = [row for row, _day in by_day]
         shown = ordered[:cap]
         order = (
             f"the nearest upcoming local day in {self.tz} first, then the past newest first, "
@@ -1751,34 +1756,32 @@ def _stamp(row: dict[str, Any]) -> str:
     return ""
 
 
-def _by_local_day(rows: list[dict[str, Any]], tz: str) -> list[dict[str, Any]]:
+def _by_local_day(rows: list[dict[str, Any]], days: list[str]) -> list[tuple[dict[str, Any], str]]:
     """Newest local day first, and the id ascending inside that day.
 
     Two sorts on purpose: the day has to descend while the id climbs, and one comparison
     cannot do both. A row whose stamp does not parse has no day, so it sorts after every
     dated row and keeps the order upstream gave it.
     """
-    days = local_days([{"at": _stamp(row)} for row in rows], tz)
     by_id = sorted(zip(rows, days, strict=True), key=lambda pair: _identifier(pair[0]))
-    return [row for row, _day in sorted(by_id, key=lambda pair: pair[1], reverse=True)]
+    return sorted(by_id, key=lambda pair: pair[1], reverse=True)
 
 
-def _upcoming_first(rows: list[dict[str, Any]], tz: str) -> list[dict[str, Any]]:
+def _upcoming_first(
+    keyed: list[tuple[dict[str, Any], str]], today: str
+) -> list[tuple[dict[str, Any], str]]:
     """The nearest day from today onwards first, then the past newest first, id ascending.
 
     A collection authored ahead of the day answers "what is next" from its first row, which
     newest first cannot do once the window reaches into the future. A row with no readable
     day has no place in that split, so it stays where `_by_local_day` left it, at the end.
     """
-    days = local_days([{"at": _stamp(row)} for row in rows], tz)
-    today = today_local(tz)
-    keyed = list(zip(rows, days, strict=True))
     ahead = sorted(
         (pair for pair in keyed if pair[1] and pair[1] >= today),
         key=lambda pair: (pair[1], _identifier(pair[0])),
     )
     behind = [pair for pair in keyed if not (pair[1] and pair[1] >= today)]
-    return [row for row, _day in [*ahead, *behind]]
+    return [*ahead, *behind]
 
 
 def _resolve(spec: Any, document: dict[str, Any]) -> dict[str, Any]:

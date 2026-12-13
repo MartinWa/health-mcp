@@ -1328,6 +1328,10 @@ def test_a_forward_collection_reaches_a_year_ahead_and_the_rest_still_end_today(
     named_start = run(source.health_info_rows("appointments", start_date="2027-01-05"))
     far_back = (today - timedelta(days=1600)).isoformat()
     clamped = run(source.health_info_rows("appointments", start_date=far_back))
+    too_far = run(
+        source.health_info_rows("doses", start_date=(today - timedelta(days=2000)).isoformat())
+    )
+    named_span = run(source.health_info_rows("appointments", "2019-01-01", "2025-12-11"))
 
     assert appointment["window"] == {"start": past, "end": ahead}
     assert event["window"] == {"start": past, "end": ahead}
@@ -1338,6 +1342,8 @@ def test_a_forward_collection_reaches_a_year_ahead_and_the_rest_still_end_today(
         "start": far_back,
         "end": (today + timedelta(days=229)).isoformat(),
     }
+    assert "Date range too large" in too_far["error"]
+    assert "Date range too large" in named_span["error"]
 
 
 def test_a_forward_collection_leads_with_the_nearest_upcoming_row(tmp_path):
