@@ -363,6 +363,14 @@ def _row_refusal(
 # because health-info publishes no param schema per collection, and because the two facts a
 # caller needs — whether the route is windowed, and which sort keys it takes — are otherwise
 # only discoverable by paying a 422. The tuple is that route's own `sort_query` keys.
+# The collections people author ahead of the day. A default window that stopped at today
+# would hide the very row the question was about, so these reach forward instead.
+FORWARD_REACH: frozenset[str] = frozenset({"appointments", "events"})
+
+# How far ahead an undated read of those reaches. A year is the longest anyone books, and
+# both collections are sparse: the extra span fetches no extra page.
+FORWARD_WINDOW_DAYS = 365
+
 ROWS: dict[str, tuple[bool, tuple[str, ...]]] = {
     "goals": (
         False,
@@ -1574,9 +1582,11 @@ class RecordsSource:
         shows up as a second id, where a tool that ranks rows to one cannot say so.
 
         What was left out is stated rather than implied: `window` is the window that was
-        read, 30 days ending today when the caller gave no dates, and a route that takes no
-        window reads all it has; `truncated` means this read kept fewer rows than it fetched,
-        and `fetch_truncated` means upstream had more pages than the cap allowed.
+        read, 30 days ending today when the caller gave no dates — and ending a year ahead
+        for `appointments` and `events`, whose rows are authored before the day — and a route
+        that takes no window reads all it has; `truncated` means this read kept fewer rows
+        than it fetched, and `fetch_truncated` means upstream had more pages than the cap
+        allowed.
         """
         spec = ROWS.get(collection)
         if spec is None:
@@ -1595,15 +1605,18 @@ class RecordsSource:
         window: dict[str, str] | None = None
         if windowed:
             try:
-                end = (
-                    parse_date(end_date)
-                    if end_date is not None
-                    else parse_date(today_local(self.tz))
+                today = parse_date(today_local(self.tz))
+                named_end = parse_date(end_date) if end_date is not None else None
+                # Only an unanswered end reaches forward: a caller who named one meant it.
+                end = named_end or today + timedelta(
+                    days=FORWARD_WINDOW_DAYS if collection in FORWARD_REACH else 0
                 )
+                # The start anchors to today, so a forward collection keeps its 30 past days;
+                # a named end still anchors it, as it always did.
                 start = (
                     parse_date(start_date)
                     if start_date is not None
-                    else end - timedelta(days=DEFAULT_WINDOW_DAYS - 1)
+                    else (named_end or today) - timedelta(days=DEFAULT_WINDOW_DAYS - 1)
                 )
                 validate_range(start.isoformat(), end.isoformat())
             except ValueError as exc:
@@ -1649,7 +1662,12 @@ class RecordsSource:
         if not windowed and (start_date is not None or end_date is not None):
             answer["ignored_dates"] = {"start_date": start_date, "end_date": end_date}
         if not shown:
-            answer["note"] = f"this account has no {collection} rows"
+            # An empty window is not an empty account: a row dated after `end` is outside it.
+            answer["note"] = (
+                f"this account has no {collection} rows in the window"
+                if windowed
+                else f"this account has no {collection} rows"
+            )
         return answer
 
     async def health_info_schema(self) -> dict[str, Any]:
