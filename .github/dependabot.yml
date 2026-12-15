@@ -10,6 +10,9 @@ updates:
       default-days: 7
     allow:
       - dependency-type: all
+    groups:
+      python:
+        patterns: ["*"]
 
   - package-ecosystem: github-actions
     directory: /
