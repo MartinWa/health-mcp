@@ -40,7 +40,11 @@ jobs:
           version: ${{ env.UV_VERSION }}
           enable-cache: false
       - name: Install system tools for the audits
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ripgrep
+        # The runner image preinstalls a Microsoft apt source that intermittently answers
+        # 403 and is not needed here; ripgrep comes from Ubuntu.
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-* /etc/apt/sources.list.d/azure-cli*
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends ripgrep
       - name: Check dependency lockfile
         run: uv lock --check
       - name: Install the locked environment
