@@ -2,6 +2,7 @@ name: Dependency review
 
 on:
   pull_request:
+  # Inert: merge queue is offered to organization-owned repos only, and this one is user-owned.
   merge_group:
 
 permissions:

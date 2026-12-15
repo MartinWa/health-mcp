@@ -2,6 +2,7 @@ name: CI
 
 on:
   pull_request:
+  # Inert: merge queue is offered to organization-owned repos only, and this one is user-owned.
   merge_group:
   push:
     branches: [main]
@@ -43,7 +44,7 @@ jobs:
         # The runner image preinstalls a Microsoft apt source that intermittently answers
         # 403 and is not needed here; ripgrep comes from Ubuntu.
         run: |
-          sudo rm -f /etc/apt/sources.list.d/microsoft-* /etc/apt/sources.list.d/azure-cli*
+          (grep -rl packages.microsoft.com /etc/apt/sources.list.d/ || true) | sudo xargs -r rm -f
           sudo apt-get update && sudo apt-get install -y --no-install-recommends ripgrep
       - name: Check dependency lockfile
         run: uv lock --check
