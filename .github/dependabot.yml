@@ -11,8 +11,13 @@ updates:
     allow:
       - dependency-type: all
     groups:
-      python:
+      # A major upgrade gets its own PR so it is reviewed, and reverted, on its own.
+      python-minor-patch:
         patterns: ["*"]
+        update-types: [minor, patch]
+      python-major:
+        patterns: ["*"]
+        update-types: [major]
 
   - package-ecosystem: github-actions
     directory: /
