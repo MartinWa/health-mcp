@@ -10,8 +10,8 @@ FROM ${PYTHON_IMAGE} AS python-base
 # The epoch is here and not in the workflow because this is the one layer whose contents
 # depend on the wall clock: trivy's database is fetched fresh on every run, so a patch layer
 # reused from the build cache fails the audit - and ships in a release - the day Debian
-# publishes a security update. Keying the layer on the week rebuilds it, and only it, at
-# least that often. Every build passes the current week; the default is a cold build.
+# publishes a security update. Keying the layer on the day rebuilds it, and only it, at
+# least that often. Every build passes the current day; the default is a cold build.
 ARG APT_EPOCH=0
 RUN echo "debian patch epoch ${APT_EPOCH}" \
     && apt-get update \
