@@ -98,6 +98,7 @@ WRITE_COLLECTIONS: tuple[str, ...] = (
     "vaccinations",
     "doses",
     "measurements",
+    "labs",
     "symptoms",
     "checkins",
     "notes",

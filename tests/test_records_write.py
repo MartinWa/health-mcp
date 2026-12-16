@@ -2160,14 +2160,14 @@ def test_an_unknown_collection_is_refused_before_anything_is_sent(tmp_path, monk
     assert sent == []
 
 
-@pytest.mark.parametrize("collection", ["labs", "practitioners"])
+@pytest.mark.parametrize("collection", ["practitioners"])
 def test_a_collection_that_is_readable_and_not_proposable_names_its_real_cause(
     tmp_path, monkeypatch, collection
 ):
-    """`health_info_rows` reads these two and the proposal route takes neither.
+    """`health_info_rows` reads it and the proposal route does not take it.
 
-    A duplicated lab import is the junk this feature exists for, so telling the caller the
-    collection does not exist contradicts the read it made a moment ago.
+    A collection readable here and refused as unknown there contradicts the read the
+    caller made a moment ago, so the refusal names the real cause instead.
     """
     sent: list[str] = []
 

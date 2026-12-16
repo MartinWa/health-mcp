@@ -86,7 +86,7 @@ or a secret value is present (`bash scripts/pii_audit.sh`).
   `PATCH /environment` is not exposed: gym access and equipment are authored on that
   service's own pages. `PUT /state/{domain}` is, through `set_domain_state`, and it writes
   no health row: it replaces the owner's standing answer for a domain that can be empty. The `health-info` token does carry write scope upstream — `DELETE` on each
-  of the fifteen collections it can write, included — which is why it is the credential to
+  of the sixteen collections it can write, included — which is why it is the credential to
   protect.
 - HTTP mode fails closed: with neither `MCP_BEARER_TOKENS` nor `MCP_BEARER_TOKEN` set it
   refuses to start, and so does it without `HEALTH_MCP_SECRET_KEY` or a valid
