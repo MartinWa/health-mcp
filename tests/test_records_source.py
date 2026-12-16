@@ -1922,10 +1922,8 @@ def test_every_writable_collection_appears_with_the_body_its_post_takes(tmp_path
     """Keyed by the last path segment: a renamed or nested route must not drop a collection."""
     paths: dict[str, object] = {}
     schemas: dict[str, object] = {}
-    # health-info names one model against the pattern: a lab row is `LabIn`, not `LabsIn`.
-    schema_names = {"labs": "LabIn"}
     for name in WRITE_COLLECTIONS:
-        model = schema_names.get(name, f"{name.title()}In")
+        model = f"{name.title()}In"
         paths[f"/api/v1/{name}"] = {
             "post": {
                 "requestBody": {

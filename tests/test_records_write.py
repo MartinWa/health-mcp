@@ -811,6 +811,27 @@ def test_a_successful_write_says_created_rather_than_leaving_it_to_the_keys(tmp_
     assert out["created"] == {"id": 4}
 
 
+def test_a_lab_row_is_written_now_that_health_info_takes_one(tmp_path, monkeypatch):
+    """`labs` was readable and unanswered until that service published a POST for it."""
+    sent: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request.url.path)
+        return httpx.Response(201, json={"contract_version": "1.0", "item": {"id": 4}})
+
+    settings = writing_settings(tmp_path, monkeypatch, writes={"collections": ["labs"]})
+    source = source_with(tmp_path, {"labs": handler})
+    tool = health_info_create_tool({"records": source}, settings)
+
+    out = run(
+        tool({"panel": "synthetic", "analyte": "synthetic", "collected_at": "2026-01-01"}, "labs")
+    )
+
+    assert out["outcome"] == "created"
+    assert out["created"] == {"id": 4}
+    assert sent == ["/api/v1/labs"]
+
+
 def test_every_refusal_answers_outcome_and_a_null_created(tmp_path, monkeypatch):
     """Five refusals swallowed in one loop is why the shape has to be the same one."""
     settings = writing_settings(tmp_path, monkeypatch)
@@ -2160,9 +2181,8 @@ def test_an_unknown_collection_is_refused_before_anything_is_sent(tmp_path, monk
     assert sent == []
 
 
-@pytest.mark.parametrize("collection", ["practitioners"])
 def test_a_collection_that_is_readable_and_not_proposable_names_its_real_cause(
-    tmp_path, monkeypatch, collection
+    tmp_path, monkeypatch
 ):
     """`health_info_rows` reads it and the proposal route does not take it.
 
@@ -2177,12 +2197,12 @@ def test_a_collection_that_is_readable_and_not_proposable_names_its_real_cause(
 
     settings, tool = proposal_tool(tmp_path, monkeypatch, {"proposals": handler})
 
-    assert collection in ROWS
-    assert collection not in WRITE_COLLECTIONS
+    assert "practitioners" in ROWS
+    assert "practitioners" not in WRITE_COLLECTIONS
 
-    out = run(tool(collection, 4, "a duplicate import"))
+    out = run(tool("practitioners", 4, "a duplicate import"))
 
-    assert collection in out["error"]
+    assert "practitioners" in out["error"]
     assert "Unknown collection" not in out["error"]
     assert "no retraction proposal" in out["error"]
     assert out["allowed"] == list(WRITE_COLLECTIONS)
