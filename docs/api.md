@@ -425,11 +425,11 @@ then runs in his own session under the row's own rules.
 - It is not how a wrong row is fixed: that is `health_info_create` with `corrects_id`.
 - `collection` is one of the same set `health_info_create` publishes, and it is not
   filtered by `writes.collections` — an ask to retract a row is not a write into that
-  collection. An unknown name is refused here with the whole list beside it. `labs` and
-  `practitioners` are the two names `health_info_rows` reads and this route does not take:
-  a duplicated lab import is readable here and cannot be proposed away, so that refusal
-  names the real cause — the owner removes one on health-info's own page — rather than
-  calling a collection the caller has just read from unknown.
+  collection. An unknown name is refused here with the whole list beside it.
+  `practitioners` is the one name `health_info_rows` reads and this route does not take:
+  a practitioner row is readable here and cannot be proposed away, so that refusal names
+  the real cause — the owner removes one on health-info's own page — rather than calling a
+  collection the caller has just read from unknown.
 - `reason` is what the owner decides on, so a blank one is refused rather than queued, and
   so is one past the 2000 characters health-info accepts — that service refuses a longer
   one with a `422` rather than shortening it. A `row_id` below 1 is the same refusal: rows

@@ -1915,7 +1915,7 @@ def test_vocabulary_says_which_route_a_missing_metric_registry_is_on(tmp_path):
 def test_every_writable_collection_can_be_read_back():
     """A collection writable with no read path is a row no session can verify."""
     assert set(WRITE_COLLECTIONS) <= set(ROWS)
-    assert set(ROWS) - set(WRITE_COLLECTIONS) == {"labs", "practitioners"}
+    assert set(ROWS) - set(WRITE_COLLECTIONS) == {"practitioners"}
 
 
 def test_every_writable_collection_appears_with_the_body_its_post_takes(tmp_path):
@@ -1939,7 +1939,6 @@ def test_every_writable_collection_appears_with_the_body_its_post_takes(tmp_path
             "required": ["note"],
             "properties": {"note": {"type": "string"}},
         }
-    paths["/api/v1/labs"] = {"get": {"operationId": "list_labs"}}
     document = {"openapi": "3.1.0", "paths": paths, "components": {"schemas": schemas}}
     source = local_zone_source(
         tmp_path, {"openapi.json": lambda request: httpx.Response(200, json=document)}
@@ -1952,4 +1951,3 @@ def test_every_writable_collection_appears_with_the_body_its_post_takes(tmp_path
         assert entry["writable"] is True, name
         assert entry["creation"]["required"] == ["note"], name
         assert "note" in entry["creation"]["fields"], name
-    assert "creation" not in out["collections"]["labs"]
