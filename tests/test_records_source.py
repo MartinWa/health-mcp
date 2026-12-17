@@ -1536,6 +1536,35 @@ def test_a_route_that_marks_no_collection_is_not_one(tmp_path):
     assert out["collections"]["labs"]["methods"] == ["GET"]
 
 
+def test_two_paths_claiming_one_collection_are_not_arbitrated(tmp_path):
+    """Which of the two a write would reach is the document's claim, not a pick for this build."""
+    document = {
+        "openapi": "3.1.0",
+        "paths": {
+            "/api/v1/labs": {
+                "get": {
+                    "operationId": "list_labs",
+                    "x-collection": {"name": "labs", "writable": True},
+                }
+            },
+            "/api/v1/lab-results": {
+                "get": {
+                    "operationId": "list_labs_too",
+                    "x-collection": {"name": "labs", "writable": False},
+                }
+            },
+        },
+    }
+    source = local_zone_source(
+        tmp_path, {"openapi.json": lambda request: httpx.Response(200, json=document)}
+    )
+
+    out = run(source.health_info_schema())
+
+    assert out["available"] is False
+    assert "marks labs on two paths" in out["error"]
+
+
 def test_the_mark_names_the_collection_and_says_whether_it_takes_a_row(tmp_path):
     """Read from the mark: the path segment and the verbs are not asked."""
     document = {

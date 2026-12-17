@@ -1,0 +1,77 @@
+diff --git a/src/health_mcp/sources/records.py b/src/health_mcp/sources/records.py
+index d9f2c9d..9d74b3d 100644
+--- a/src/health_mcp/sources/records.py
++++ b/src/health_mcp/sources/records.py
+@@ -1297,7 +1297,7 @@ class RecordsSource:
+         at all are named in `panels_omitted` rather than reported as analytes that were
+         never measured.
+ 
+-        `analyte` is the route's own filter, sent as given: it matches without case and
++        `analyte` is the route's own filter, sent trimmed: it matches without case and
+         answers a code's whole family, so `alat`, `P-ALAT` and `S-ALAT` return the same
+         rows. What an unfamiliar spelling covers — one that service's table does not list,
+         folded to its family — is that service's reading of the codes this account stored,
+@@ -1949,8 +1949,9 @@ def _write_surface(document: dict[str, Any], allowed: set[str]) -> dict[str, Any
+     collections = _collections(document, allowed)
+     if not collections:
+         raise SiblingError(
+-            "health-info's document marks no collection with `x-collection`, so its write "
+-            "surface cannot be read (a copy cached before the marks may be what answered)"
++            "health-info's document marks no collection with `x-collection` on a list "
++            "operation, so its write surface cannot be read (a copy cached before the marks "
++            "may be what answered)"
+         )
+     return collections
+ 
+@@ -1977,6 +1978,11 @@ def _collections(document: dict[str, Any], allowed: set[str]) -> dict[str, Any]:
+         name = str(mark.get("name") or "")
+         if not name:
+             continue
++        if name in collections:
++            raise SiblingError(
++                f"health-info's document marks {name} on two paths, so which one it writes "
++                "cannot be read"
++            )
+         root = path.rstrip("/")
+         methods = sorted(verb.upper() for verb in operations if not verb.startswith("x-"))
+         entry: dict[str, Any] = {
+diff --git a/tests/test_records_source.py b/tests/test_records_source.py
+index c5f620a..27221e7 100644
+--- a/tests/test_records_source.py
++++ b/tests/test_records_source.py
+@@ -1536,6 +1536,35 @@ def test_a_route_that_marks_no_collection_is_not_one(tmp_path):
+     assert out["collections"]["labs"]["methods"] == ["GET"]
+ 
+ 
++def test_two_paths_claiming_one_collection_are_not_arbitrated(tmp_path):
++    """Which of the two a write would reach is the document's claim, not a pick for this build."""
++    document = {
++        "openapi": "3.1.0",
++        "paths": {
++            "/api/v1/labs": {
++                "get": {
++                    "operationId": "list_labs",
++                    "x-collection": {"name": "labs", "writable": True},
++                }
++            },
++            "/api/v1/lab-results": {
++                "get": {
++                    "operationId": "list_labs_too",
++                    "x-collection": {"name": "labs", "writable": False},
++                }
++            },
++        },
++    }
++    source = local_zone_source(
++        tmp_path, {"openapi.json": lambda request: httpx.Response(200, json=document)}
++    )
++
++    out = run(source.health_info_schema())
++
++    assert out["available"] is False
++    assert "marks labs on two paths" in out["error"]
++
++
+ def test_the_mark_names_the_collection_and_says_whether_it_takes_a_row(tmp_path):
+     """Read from the mark: the path segment and the verbs are not asked."""
+     document = {

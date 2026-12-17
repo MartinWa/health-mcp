@@ -1297,7 +1297,7 @@ class RecordsSource:
         at all are named in `panels_omitted` rather than reported as analytes that were
         never measured.
 
-        `analyte` is the route's own filter, sent as given: it matches without case and
+        `analyte` is the route's own filter, sent trimmed: it matches without case and
         answers a code's whole family, so `alat`, `P-ALAT` and `S-ALAT` return the same
         rows. What an unfamiliar spelling covers — one that service's table does not list,
         folded to its family — is that service's reading of the codes this account stored,
@@ -1949,8 +1949,9 @@ def _write_surface(document: dict[str, Any], allowed: set[str]) -> dict[str, Any
     collections = _collections(document, allowed)
     if not collections:
         raise SiblingError(
-            "health-info's document marks no collection with `x-collection`, so its write "
-            "surface cannot be read (a copy cached before the marks may be what answered)"
+            "health-info's document marks no collection with `x-collection` on a list "
+            "operation, so its write surface cannot be read (a copy cached before the marks "
+            "may be what answered)"
         )
     return collections
 
@@ -1977,6 +1978,11 @@ def _collections(document: dict[str, Any], allowed: set[str]) -> dict[str, Any]:
         name = str(mark.get("name") or "")
         if not name:
             continue
+        if name in collections:
+            raise SiblingError(
+                f"health-info's document marks {name} on two paths, so which one it writes "
+                "cannot be read"
+            )
         root = path.rstrip("/")
         methods = sorted(verb.upper() for verb in operations if not verb.startswith("x-"))
         entry: dict[str, Any] = {
