@@ -340,9 +340,9 @@ apart because one is a filter and the other is a page ceiling.
 
 `get_vocabulary` answers the closed values health-info publishes. `enums` is keyed by
 registry tuple, never by the field that accepts one, so that service publishes the pairing
-beside it: `write_fields` names, for every enum-typed field a write can send, the tuple
-that checks it — not only the obvious ones, because a measurement's `side` is `SIDE` while
-an injury's is `BODY_SIDE`. Look the field up there rather than guess a value and pay a
+beside it: `write_fields` names the tuple each enum-typed field is checked against — not
+only the obvious ones, because a measurement's `side` is `SIDE` while an injury's is
+`BODY_SIDE` — including fields such as `environment.*` that no tool here writes. Look the field up there rather than guess a value and pay a
 `422`; a field its write schema refuses, a memory row's `status` among them, is absent
 there by design, and one it starts checking arrives without this build changing. `units` is `{display, aliases}`: the printed form of a unit and the spellings
 accepted on input, while the unit a metric is stored in is the metric registry's

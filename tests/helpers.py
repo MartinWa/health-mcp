@@ -256,6 +256,14 @@ def marked(paths: dict[str, Any]) -> dict[str, Any]:
 
 
 COLLECTION_QUERY = frozenset({"start", "end", "sort", "limit", "offset"})
+LAB_QUERY = COLLECTION_QUERY | {"analyte"}
+
+
+def _declared_query(path: str, registry_route: bool) -> frozenset[str]:
+    """The query keys one route takes: `/labs` its analyte, `/metrics` and `/vocabulary` none."""
+    if registry_route or path.endswith("/vocabulary"):
+        return frozenset()
+    return LAB_QUERY if path.endswith("/labs") else COLLECTION_QUERY
 
 
 def records_source(
@@ -271,18 +279,17 @@ def records_source(
     A route value is either a dict merged into the envelope, a list (become the `items`
     page, or the `metrics` list for the registry route), or a callable taking the request.
     Unknown paths are 404. A query key outside the collection set is a 422, as upstream,
-    though the allow-list is per shape rather than per route: `/metrics` and `/vocabulary`
-    refuse any query string at all.
+    though the allow-list is per route only where upstream differs: `/labs` takes `analyte`,
+    and `/metrics` with `/vocabulary` refuse any query string at all.
     `base_url` and `token` select the upstream the client reads from.
     """
 
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path.rstrip("/")
         registry_route = path.endswith("/metrics")
-        no_query_route = registry_route or path.endswith("/vocabulary")
         for suffix, body in routes.items():
             if path.endswith(suffix):
-                declared = frozenset() if no_query_route else COLLECTION_QUERY
+                declared = _declared_query(path, registry_route)
                 unknown = sorted(set(request.url.params) - declared)
                 if unknown:
                     return httpx.Response(

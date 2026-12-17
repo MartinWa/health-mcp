@@ -115,46 +115,39 @@ def test_labs_are_grouped_by_panel_and_never_interpreted(tmp_path):
     )
 
 
-def test_labs_can_be_filtered_by_analyte(tmp_path):
-    rows = [
-        {"panel": "lipids", "analyte": "LDL cholesterol", "value": 3.1},
-        {"panel": "metabolic", "analyte": "HbA1c", "value": 5.2},
-    ]
-    source = records_source(tmp_path, {"labs": rows})
-    out = run(source.get_labs(analyte="hba1c"))
+def test_labs_send_the_analyte_filter_and_answer_what_it_returns(tmp_path):
+    """The route's filter, not a copy of it: it matches without case and covers the family."""
+    asked: list[str | None] = []
+
+    def labs(request):
+        asked.append(request.url.params.get("analyte"))
+        return [
+            {"panel": "liver", "analyte": "P-ALAT", "analyte_code": "P-ALAT"},
+            {"panel": "liver", "analyte": "S-ALAT", "analyte_code": "S-ALAT"},
+        ]
+
+    source = records_source(tmp_path, {"labs": labs})
+
+    out = run(source.get_labs(analyte="P-ALAT"))
+
+    assert asked == ["P-ALAT"]
+    assert out["count"] == 2
+    assert list(out["panels"]) == ["liver"]
+
+
+def test_labs_send_no_analyte_filter_when_the_name_is_blank(tmp_path):
+    asked: list[str | None] = []
+
+    def labs(request):
+        asked.append(request.url.params.get("analyte"))
+        return [{"panel": "lipids", "analyte": "LDL cholesterol"}]
+
+    source = records_source(tmp_path, {"labs": labs})
+
+    out = run(source.get_labs(analyte="   "))
+
+    assert asked == [None]
     assert out["count"] == 1
-    assert list(out["panels"]) == ["metabolic"]
-
-
-def test_labs_find_one_series_by_family_or_code(tmp_path):
-    """Plasma and serum of one test are one series, and the folded spellings too."""
-    rows = [
-        {"panel": "liver", "analyte": "P-ALAT", "analyte_code": "P-ALAT", "analyte_family": "ALAT"},
-        {"panel": "liver", "analyte": "S-ALAT", "analyte_code": "S-ALAT", "analyte_family": "ALAT"},
-        # The family is the only one of the three names that holds this query.
-        {"panel": "liver", "analyte": "S-GOT", "analyte_code": "S-GOT", "analyte_family": "ASAT"},
-        {
-            "panel": "metabolic",
-            "analyte": "HbA1c",
-            "analyte_code": "P-HbA1c",
-            "analyte_family": "HbA1c",
-        },
-    ]
-    source = records_source(tmp_path, {"labs": rows})
-
-    family = run(source.get_labs(analyte="ALAT"))
-    assert family["count"] == 2
-    assert list(family["panels"]) == ["liver"]
-
-    renamed = run(source.get_labs(analyte="asat"))
-    assert renamed["count"] == 1
-    assert [row["analyte"] for row in renamed["panels"]["liver"]] == ["S-GOT"]
-
-    code = run(source.get_labs(analyte="p-hba1c"))
-    assert code["count"] == 1
-    assert list(code["panels"]) == ["metabolic"]
-
-    assert run(source.get_labs(analyte="   "))["count"] == len(rows)
 
 
 def paged_labs(rows):
@@ -173,16 +166,6 @@ def marker_rows(count):
     return [
         {"panel": "metabolic", "analyte": f"marker-{index}", "value": 1.0} for index in range(count)
     ]
-
-
-def test_labs_find_a_match_beyond_the_first_page(tmp_path):
-    rows = marker_rows(260)
-    rows[250] = {"panel": "lipids", "analyte": "LDL cholesterol", "value": 3.1}
-    source = records_source(tmp_path, {"labs": paged_labs(rows)})
-    out = run(source.get_labs(analyte="ldl"))
-    assert out["count"] == 1
-    assert list(out["panels"]) == ["lipids"]
-    assert out["truncated"] is False
 
 
 def test_labs_honour_the_row_cap_the_limit_promises(tmp_path):
@@ -1553,6 +1536,31 @@ def test_a_route_that_marks_no_collection_is_not_one(tmp_path):
     assert out["collections"]["labs"]["methods"] == ["GET"]
 
 
+def test_the_mark_names_the_collection_and_says_whether_it_takes_a_row(tmp_path):
+    """Read from the mark: the path segment and the verbs are not asked."""
+    document = {
+        "openapi": "3.1.0",
+        "paths": {
+            "/api/v1/lab-results": {
+                "get": {
+                    "operationId": "list_labs",
+                    "x-collection": {"name": "labs", "writable": True},
+                }
+            },
+        },
+    }
+    source = local_zone_source(
+        tmp_path, {"openapi.json": lambda request: httpx.Response(200, json=document)}
+    )
+
+    out = run(source.health_info_schema())
+
+    assert list(out["collections"]) == ["labs"]
+    entry = out["collections"]["labs"]
+    assert entry["path"] == "/api/v1/lab-results"
+    assert entry["writable"] is True
+
+
 def test_the_proposal_queue_names_the_propose_tool_rather_than_reading_as_off_limits(tmp_path):
     """`allowed_here` is false for the queue, and it cannot be ticked on any settings page.
 
@@ -1927,6 +1935,16 @@ def test_vocabulary_publishes_the_metric_codes_a_measurement_must_pick_from(tmp_
 
     assert out["metrics"]["available"] is True
     assert out["metrics"]["codes"] == registry
+
+
+def test_vocabulary_adds_no_pairing_of_its_own(tmp_path):
+    """The block is that service's: one it does not publish is not invented here."""
+    source = records_source(tmp_path, {"vocabulary": {"enums": {"EVENT_KIND": ["visit"]}}})
+
+    out = run(source.get_vocabulary())
+
+    assert out["enums"] == {"EVENT_KIND": ["visit"]}
+    assert "write_fields" not in out
 
 
 def test_vocabulary_says_which_route_a_missing_metric_registry_is_on(tmp_path):

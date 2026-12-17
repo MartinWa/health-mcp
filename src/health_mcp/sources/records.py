@@ -1062,7 +1062,8 @@ class RecordsSource:
         read. For one it does not list, the document decides: a collection that gained the
         field upstream is written rather than refused by a list that went stale. A document
         that cannot be read — an error, or a `200` whose body carries no `paths`, carries
-        something else there, or carries an empty `paths` — still refuses, because a field that
+        something else there, carries an empty `paths`, or marks no collection — still
+        refuses, because a field that
         may not exist should not be sent, but it says only what it checked — that this build
         cannot vouch for the field — rather than claiming a schema it never saw.
         """
@@ -1288,26 +1289,19 @@ class RecordsSource:
         at all are named in `panels_omitted` rather than reported as analytes that were
         never measured.
 
-        `analyte` matches any of the three names a row carries: the report's own
-        `analyte`, the folded `analyte_code` and the `analyte_family` that puts plasma
-        and serum of one test in one series. Matched here rather than through the route's
-        `?analyte=`, which is case-sensitive and reads no substring.
+        `analyte` is the route's own filter, sent as given: it matches without case and
+        answers a code's whole family, so `alat`, `P-ALAT` and `S-ALAT` return the same
+        rows. What an unfamiliar spelling covers — one that service's table does not list,
+        folded to its family — is that service's reading of the codes this account stored,
+        so this build neither widens that nor narrows it.
         """
         cap = page_count(limit, self.settings.default_page_limit)
+        wanted = (analyte or "").strip()
         try:
-            rows, more = await self._collection("labs", {})
+            params = {"analyte": wanted} if wanted else {}
+            rows, more = await self._collection("labs", params)
         except Exception as exc:
             return self._error(exc)
-        wanted = (analyte or "").strip().casefold()
-        if wanted:
-            rows = [
-                row
-                for row in rows
-                if any(
-                    wanted in str(row.get(name) or "").casefold()
-                    for name in ("analyte", "analyte_code", "analyte_family")
-                )
-            ]
         collected = pd.to_datetime(
             pd.Series(
                 [str(row.get("collected_at") or "") for row in rows],
@@ -1660,7 +1654,7 @@ class RecordsSource:
         return answer
 
     async def health_info_schema(self) -> dict[str, Any]:
-        """Every collection health-info routes, and the body its POST route accepts.
+        """Every collection health-info marks, and the body its POST route accepts.
 
         Read from `/api/v1/openapi.json`, which that service serves without a token and
         pins with its own tests, and cached for the one freshness window. `fields` is the

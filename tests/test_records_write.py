@@ -714,6 +714,8 @@ def test_an_unreadable_write_schema_refuses_without_claiming_it_checked(tmp_path
         {"paths": []},
         {"paths": {}},
         {"paths": None},
+        # Paths, but none marks a collection: still unread, so still refused as unread.
+        {"paths": {"/api/v1/health": {"get": {"operationId": "health"}}}},
     ],
 )
 def test_a_200_that_is_not_an_openapi_document_refuses_without_claiming_it_checked(

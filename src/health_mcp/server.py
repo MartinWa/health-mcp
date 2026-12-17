@@ -1000,9 +1000,11 @@ async def compose_profile(
             domains = context.get("domains")
             if isinstance(domains, list):
                 switched_off = {
-                    str(entry.get("domain"))
+                    str(entry["domain"])
                     for entry in domains
-                    if isinstance(entry, dict) and entry.get("enabled") is False
+                    if isinstance(entry, dict)
+                    and entry.get("enabled") is False
+                    and isinstance(entry.get("domain"), str)
                 }
 
     def missed(block: str) -> dict[str, Any] | None:
@@ -2176,7 +2178,8 @@ def create_server(
         entry per domain an answer can settle — `state` is `present`, `none` or `unknown`,
         plus `updated_at`, when the owner answered — and it is the only place "asked, and
         there is none" is distinguishable from "never asked": an answer writes no row, so
-        `health_info_rows` answers the same empty page either way. `include` saves the five
+        `health_info_rows` answers the same empty page either way, and `enabled` says whether
+        the owner left that domain switched on. `include` saves the five
         blocks that cost a request of their own — environment, allergies, injuries,
         conditions, memory — and never saves that call. A block that answers says
         `available: true` with `state: present`, `none`, or `unknown` — the environment block
