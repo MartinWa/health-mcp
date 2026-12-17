@@ -113,7 +113,7 @@ health-info tools (`records` source):
 | `get_health_timeline`, `get_memory` | both | The event timeline, and the memory lookup (pinned first, `subject`/`contains`/`kind`/`status`/`pinned` filters, cap 25) |
 | `get_vocabulary` | both | The closed values health-info publishes: `enums` keyed by registry tuple, `write_fields` pairing each writable enum field to its tuple, `units`, measurement `context`, check-in `anchors` |
 | `health_info_rows` | both | One collection as it stands: a page of rows with their ids, newest local day first, so a second programme or appointment row is visible rather than ranked away. `window`, `truncated` and `fetch_truncated` say what was left out; a windowed route defaults to 30 days, and a year ahead for `appointments` and `events`, whose rows are authored before the day and lead the answer with the nearest upcoming one; a collection whose route takes no window says the dates were ignored |
-| `health_info_schema` | both | health-info's own `/api/v1/openapi.json`, digested per collection: the POST body's fields, which of them are required, which collections take `corrects_id`, which tool posts to each writable root, whether this install allows a write, and the `validate` route it publishes for a dry run where there is one |
+| `health_info_schema` | both | health-info's own `/api/v1/openapi.json`, digested per collection it marks with `x-collection`: the POST body's fields, which of them are required, which collections take `corrects_id`, which tool posts to each writable root, whether this install allows a write, and the `validate` route it publishes for a dry run where there is one |
 | `get_medicine_logs` | health-coach | Dose logs per substance, and one row per expected dose with its status |
 | `get_labs` | health-coach | Lab panels as recorded, never interpreted |
 | `get_measurement_trend` | both | One metric's per-day series over the merged resolver, for a metric with no tool of its own (`waist_cm`) |
@@ -253,12 +253,15 @@ blocks — `context`, `environment`, `memory`, `constraints` — defaulting to a
 memory counts, the gap list and the person block come from it.
 
 `context.domains` is one entry per domain an answer can settle — `state` is `present`,
-`none` or `unknown`, with `updated_at` saying when the owner answered. It is the only
+`none` or `unknown`, with `updated_at` saying when the owner answered, and `enabled`
+saying whether the owner still keeps that domain at all. It is the only
 place a deliberate absence is readable: "no injuries" and "no symptoms" are the owner's
 answer rather than a lack of rows, an answer stores no row at all, and `health_info_rows`
 returns the same empty page whether the domain was answered `none` or never asked. A
 domain that only reading can settle never appears there; the list is `none`-eligible
-domains, which are the ones whose absence someone can state.
+domains, which are the ones whose absence someone can state. A domain switched off in
+health-info is not a gap to fill: it leaves that service's own gap list, and its block
+answers `reason: "disabled"` here without a request.
 
 Each block answers with a discriminator, so an omitted block, an empty one and a
 broken one never look alike:
@@ -270,7 +273,8 @@ broken one never look alike:
   standing answer for that domain, not row presence.
 - `{"available": false, "reason": "unfilled"}` — the owner never recorded it.
 - `{"available": false, "reason": "disabled"}` — switched off on `/settings`, or
-  health-info switched off on `/sources`; no request is made.
+  health-info switched off on `/sources`, or the owner switched that domain off in
+  health-info's own pages; no request is made.
 - `{"available": false, "reason": "unconfigured"}` — health-info is not set up on
   `/sources`.
 - `{"available": false, "reason": "unavailable", "error": ...}` — the read failed.
@@ -341,9 +345,9 @@ POSTs one row into one health-info collection; it never updates and never delete
 - `health_info_rows` is what is already stored and `health_info_schema` is the body a
   collection accepts, so a write can be built from the tool surface alone.
 - A value from a closed set is whatever `get_vocabulary` lists for that field, and
-  `write_fields` in its answer is the pairing: the tuple is not named after the field
-  that uses it, so a measurement's `side` is `SIDE` and an injury's is `BODY_SIDE`.
-  Read it first; a guessed value costs a `422`.
+  `write_fields` in its answer is the pairing, published by health-info itself: the tuple
+  is not named after the field that uses it, so a measurement's `side` is `SIDE` and an
+  injury's is `BODY_SIDE`. Read it first; a guessed value costs a `422`.
 - A `measurements` row is validated locally against health-info's metric registry
   before anything is sent: the codes are `get_vocabulary`'s `metrics`, and an unknown
   code, or a shape (`log` vs `panel`) the registry does not allow for that code, is

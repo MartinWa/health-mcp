@@ -111,11 +111,13 @@ def test_paging_follows_has_more_and_stops_at_the_cap():
         [{"id": 5}],
     ]
     calls: list[str] = []
+    windows: list[str | None] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         offset = int(request.url.params.get("offset", "0"))
         index = offset // 2
         calls.append(str(offset))
+        windows.append(request.url.params.get("start"))
         page = pages[index]
         more = index < len(pages) - 1
         return httpx.Response(
@@ -124,10 +126,12 @@ def test_paging_follows_has_more_and_stops_at_the_cap():
         )
 
     reader = client(handler)
-    items, truncated = run(reader.pages("doses", {}, page_size=2))
+    items, truncated = run(reader.pages("doses", {"start": "2026-01-01"}, page_size=2))
     assert [row["id"] for row in items] == [1, 2, 3, 4, 5]
     assert truncated is False
     assert calls == ["0", "2", "4"]
+    # A filter that rode only the first request would answer another window from page two.
+    assert windows == ["2026-01-01"] * 3
 
     capped, truncated = run(client(handler).pages("doses", {}, page_size=2, max_pages=1))
     assert len(capped) == 2

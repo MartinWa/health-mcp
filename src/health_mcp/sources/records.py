@@ -120,45 +120,6 @@ STAMP_FIELDS: tuple[str, ...] = (
     "created_at",
 )
 
-# Which registry tuple checks a writable field. Upstream publishes the tuples on
-# `/vocabulary` but names the field each binds to nowhere on the wire: that pairing is in its
-# model layer's `choices` (`records/models.py`) and, where no model field checks it, in the
-# routers (`measurements.py` for `context`, `injuries.py` for `limits`). Only fields the `*In`
-# write schema accepts are listed: `appointments.status` and `memory.status` are on the
-# model, are not writable, and posting one is a 422. Note the traps a name would get wrong —
-# a measurement's `side` is `SIDE`, an injury's is `BODY_SIDE`, and `conditions.severity` is
-# `SEVERITY`, not `ALLERGY_SEVERITY`.
-WRITE_FIELDS: dict[str, str] = {
-    "goals.direction": "GOAL_DIRECTION",
-    "goals.status": "GOAL_STATUS",
-    "events.kind": "EVENT_KIND",
-    "conditions.since_precision": "DATE_PRECISION",
-    "conditions.status": "CONDITION_STATUS",
-    "conditions.severity": "SEVERITY",
-    "injuries.area": "BODY_AREAS",
-    "injuries.side": "BODY_SIDE",
-    "injuries.since_precision": "DATE_PRECISION",
-    "injuries.status": "INJURY_STATUS",
-    "injuries.limits[].kind": "LIMIT_KIND",
-    "injuries.limits[].pattern": "MOVEMENT_PATTERNS",
-    "allergies.type": "ALLERGY_TYPE",
-    "allergies.severity": "ALLERGY_SEVERITY",
-    "allergies.criticality": "ALLERGY_CRITICALITY",
-    "medications.kind": "MEDICATION_KIND",
-    "medications.unit": "STRENGTH_UNITS",
-    "medications.route": "ROUTES",
-    "medications.schedule.type": "SCHEDULE_TYPE",
-    "medications.schedule.with_food": "WITH_FOOD",
-    "vaccinations.status": "VACCINATION_STATUS",
-    "doses.status": "DOSE_STATUS",
-    "measurements.context.posture": "POSTURE",
-    "measurements.context.side": "SIDE",
-    "symptoms.interference": "SYMPTOM_INTERFERENCE",
-    "symptoms.body_area": "BODY_AREAS",
-    "symptoms.side": "BODY_SIDE",
-    "memory.kind": "MEMORY_KIND",
-}
-
 # The collections whose write schema carried `corrects_id` when this build was written. A cache
 # rather than the rule: `_require_correctable` asks the document about any collection missing
 # here, so one that gains the field upstream is written without this list changing.
@@ -1046,11 +1007,13 @@ class RecordsSource:
             if supplied:
                 answer["dry_run"] = DRY_RUN_LOCAL
             return answer
-        # The document names its own paths and the client prefixes `/api/v1/` to a collection's
-        # bare name, so what is asked is that name plus the segment below the collection root.
+        # The route is the document's own: its last segment is the root the client prefixes, so
+        # a collection whose mark name differs from that segment still asks what is published.
         root = str(entry.get("path") or "")
         segment = str(route)[len(root) :].lstrip("/")
-        answer.update(await self._dry_run(f"{collection}/{segment}", body, idempotency_key))
+        answer.update(
+            await self._dry_run(f"{root.rsplit('/', 1)[-1]}/{segment}", body, idempotency_key)
+        )
         return answer
 
     async def _dry_run(
@@ -1101,7 +1064,8 @@ class RecordsSource:
         read. For one it does not list, the document decides: a collection that gained the
         field upstream is written rather than refused by a list that went stale. A document
         that cannot be read — an error, or a `200` whose body carries no `paths`, carries
-        something else there, or carries an empty `paths` — still refuses, because a field that
+        something else there, carries an empty `paths`, or marks no collection — still
+        refuses, because a field that
         may not exist should not be sent, but it says only what it checked — that this build
         cannot vouch for the field — rather than claiming a schema it never saw.
         """
@@ -1118,7 +1082,13 @@ class RecordsSource:
                 f"it ({exc}), so this build cannot vouch for it"
             ) from exc
         entry = collections.get(collection)
-        if bool(((entry or {}).get("creation") or {}).get("accepts_corrects_id")):
+        if entry is None:
+            raise _local_refusal(
+                f"corrects_id on {collection} was not sent: health-info's document marks no "
+                f"{collection} collection, so its write schema was not read to check the field, "
+                f"and this build cannot vouch for it"
+            )
+        if bool((entry.get("creation") or {}).get("accepts_corrects_id")):
             return
         raise _local_refusal(
             f"{collection} takes no corrects_id: health-info supersedes a row only where its "
@@ -1326,15 +1296,20 @@ class RecordsSource:
         is cut to `limit` and named in `partial_panels`, and the groups that do not fit
         at all are named in `panels_omitted` rather than reported as analytes that were
         never measured.
+
+        `analyte` is the route's own filter, sent trimmed: it matches without case and
+        answers a code's whole family, so `alat`, `P-ALAT` and `S-ALAT` return the same
+        rows. What an unfamiliar spelling covers — one that service's table does not list,
+        folded to its family — is that service's reading of the codes this account stored,
+        so this build neither widens that nor narrows it.
         """
         cap = page_count(limit, self.settings.default_page_limit)
+        wanted = (analyte or "").strip()
         try:
-            rows, more = await self._collection("labs", {})
+            params = {"analyte": wanted} if wanted else {}
+            rows, more = await self._collection("labs", params)
         except Exception as exc:
             return self._error(exc)
-        if analyte:
-            wanted = analyte.strip().casefold()
-            rows = [row for row in rows if wanted in str(row.get("analyte") or "").casefold()]
         collected = pd.to_datetime(
             pd.Series(
                 [str(row.get("collected_at") or "") for row in rows],
@@ -1465,6 +1440,9 @@ class RecordsSource:
     ) -> dict[str, Any]:
         """What was already concluded here: pinned first, then open follow-ups, then newest.
 
+        A domain the owner switched off in health-info still serves its rows: that switch
+        decides whether the domain is a gap in `get_profile`, not what is stored here.
+
         The lookup, not a search index: `/memory` has no field filters upstream, so
         `subject`, `contains`, `kind`, `status` and `pinned` filter the rows this read
         fetched. `subject` matches health-info's normalised slug, `contains` is a
@@ -1526,11 +1504,12 @@ class RecordsSource:
     async def get_vocabulary(self) -> dict[str, Any]:
         """The closed value sets health-info publishes, in that service's own words.
 
-        `enums` is keyed by registry tuple, never by the field that accepts one, so the
-        answer also carries `write_fields`: the pairing for every enum-typed field a write
-        can send. It is hand-written because that service publishes the tuples on this route
-        and the field each one binds to only inside itself. A field it does not accept, an
-        appointment's `status` among them, is absent by design. `units` is `{display,
+        `enums` is keyed by registry tuple, never by the field that accepts one, so that
+        service publishes the pairing beside it: `write_fields` names the tuple each
+        enum-typed field a write can send is checked against. Both are forwarded as that
+        service published them, so a field its write schema does not accept — a memory row's
+        `status` among them — is absent by design, and a field it starts checking arrives
+        without this build changing. `units` is `{display,
         aliases}` rather than which unit a metric is stored in, which is `/api/v1/metrics`.
         `context` holds the `posture`, `side` and `fasted` a measurement can record, and
         `fasted` is a boolean in a body though a string here. `anchors` labels each check-in
@@ -1551,11 +1530,7 @@ class RecordsSource:
                 # An unusable cache directory is not health-info being unavailable.
                 answer["cache_fault"] = True
             return answer
-        answer: dict[str, Any] = {
-            **payload,
-            "source": self.NAME,
-            "write_fields": dict(WRITE_FIELDS),
-        }
+        answer: dict[str, Any] = {**payload, "source": self.NAME}
         try:
             codes = await self.metric_registry()
         except SiblingNotFound:
@@ -1690,7 +1665,7 @@ class RecordsSource:
         return answer
 
     async def health_info_schema(self) -> dict[str, Any]:
-        """Every collection health-info routes, and the body its POST route accepts.
+        """Every collection health-info marks, and the body its POST route accepts.
 
         Read from `/api/v1/openapi.json`, which that service serves without a token and
         pins with its own tests, and cached for the one freshness window. `fields` is the
@@ -1958,7 +1933,7 @@ def _creation(operation: dict[str, Any], document: dict[str, Any]) -> dict[str, 
 
 
 def _write_surface(document: dict[str, Any], allowed: set[str]) -> dict[str, Any]:
-    """The collections one document routes, or the error that says it names none.
+    """The collections one document marks, or the error that says it names none.
 
     A `200` carrying a proxy's answer, a `paths` that is not an object and an empty
     `{"paths": {}}` are three documents no write surface can be read from. Each of them used to
@@ -1971,37 +1946,49 @@ def _write_surface(document: dict[str, Any], allowed: set[str]) -> dict[str, Any
         raise SiblingError(
             "health-info answered a document with no paths, so its write surface cannot be read"
         )
-    return _collections(document, allowed)
+    collections = _collections(document, allowed)
+    if not collections:
+        raise SiblingError(
+            "health-info's document marks no collection with `x-collection` on a list "
+            "operation, so its write surface cannot be read (a copy cached before the marks "
+            "may be what answered)"
+        )
+    return collections
 
 
 def _collections(document: dict[str, Any], allowed: set[str]) -> dict[str, Any]:
-    """Every collection root the document routes, with what each one accepts.
+    """Every collection the document marks, with what each one accepts.
 
-    A path with a parameter in it is a detail route and no collection, and the document's
-    own roots are the list: nothing is added here that the service did not publish.
+    A collection is what health-info marks with `x-collection` on its list operation: the name
+    it calls itself and whether a POST on the same path writes it. Read rather than inferred
+    from a path's shape, so a singleton, a dry run and `/health` are not reported as
+    collections that accept a row.
     """
     collections: dict[str, Any] = {}
     paths = document.get("paths")
     if not isinstance(paths, dict):
         return collections
-    roots = [
-        path.rstrip("/")
-        for path, operations in paths.items()
-        if isinstance(operations, dict) and "{" not in path
-    ]
-    # A collection's own dry run is one level under its root, and it is not a collection: read
-    # as one it would publish a third collection named `validate` that accepts no row.
-    dry_runs = {f"{root}/{DRY_RUN_SEGMENT}" for root in roots}
     for path, operations in paths.items():
-        if not isinstance(operations, dict) or "{" in path or path.rstrip("/") in dry_runs:
+        if not isinstance(operations, dict):
             continue
+        operation = operations.get("get")
+        mark = operation.get("x-collection") if isinstance(operation, dict) else None
+        if not isinstance(mark, dict):
+            continue
+        name = str(mark.get("name") or "")
+        if not name:
+            continue
+        if name in collections:
+            raise SiblingError(
+                f"health-info's document marks {name} on two paths, so which one it writes "
+                "cannot be read"
+            )
         root = path.rstrip("/")
-        name = root.rsplit("/", 1)[-1]
         methods = sorted(verb.upper() for verb in operations if not verb.startswith("x-"))
         entry: dict[str, Any] = {
             "path": path,
             "methods": methods,
-            "writable": "POST" in methods,
+            "writable": mark.get("writable") is True,
             "allowed_here": name in allowed,
         }
         tool = _written_by(name, methods)

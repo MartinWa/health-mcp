@@ -948,7 +948,8 @@ async def compose_profile(
     """Authored context from health-info, plus the identity block Open Wearables owns.
 
     `context` is always fetched: it is the one `/summary` call, and the memory counts, the
-    `missing` list and — on an install with no Open Wearables — `person` come from it.
+    `missing` list, the domains the owner switched off and — on an install with no Open
+    Wearables — `person` come from it.
     `include` saves the five reads that cost a request of their own (`environment`,
     `allergies`, `injuries`, `conditions`, `memory`), never that one. A block that answers
     with rows replaces its `/summary` copy rather than sitting beside it, so one allergy is
@@ -964,6 +965,7 @@ async def compose_profile(
     stop = loop.time() + (settings.sibling_deadline if settings else 25.0)
     failure: str | None = None
     unfilled: set[str] = set()
+    switched_off: set[str] = set()
     if not isinstance(records, RecordsSource):
         why = _records_missing(settings)
         context: dict[str, Any] = {
@@ -995,12 +997,23 @@ async def compose_profile(
             missing = context.get("missing")
             if isinstance(missing, list):
                 unfilled = {str(item) for item in missing}
+            domains = context.get("domains")
+            if isinstance(domains, list):
+                switched_off = {
+                    str(entry["domain"])
+                    for entry in domains
+                    if isinstance(entry, dict)
+                    and entry.get("enabled") is False
+                    and isinstance(entry.get("domain"), str)
+                }
 
     def missed(block: str) -> dict[str, Any] | None:
         """Why a block costs no request, or None when it is due one."""
         if not isinstance(records, RecordsSource):
             return _records_missing(settings)
         if settings is not None and not settings.context_enabled(block):
+            return _unavailable("disabled")
+        if block in switched_off:
             return _unavailable("disabled")
         if block in unfilled:
             return _unavailable("unfilled")
@@ -1768,8 +1781,9 @@ def health_info_create_tool(sources: Mapping[str, Source], settings: Settings) -
         every one of these: a probe writes nothing either way. An unknown field or a
         mismatched unit on a real write comes back as a 422 naming the field, which is worth
         acting on. A value from a closed set — an event kind, an injury status — is whatever
-        `get_vocabulary` lists for that field, through its `write_fields` pairing; read it
-        rather than guess a value and pay a `422`. A `measurements` row is `metric` + `value`
+        `get_vocabulary` lists for that field, through its `write_fields` pairing where that
+        service publishes one; read it rather than guess a value and pay a `422`. A
+        `measurements` row is `metric` + `value`
         in the metric's own unit, or a
         blood-pressure panel: `metric: "blood_pressure"` with `components: {systolic,
         diastolic}`, optional `pulse`, and no `value`. A metric code health-info does not
@@ -2165,13 +2179,15 @@ def create_server(
         entry per domain an answer can settle — `state` is `present`, `none` or `unknown`,
         plus `updated_at`, when the owner answered — and it is the only place "asked, and
         there is none" is distinguishable from "never asked": an answer writes no row, so
-        `health_info_rows` answers the same empty page either way. `include` saves the five
+        `health_info_rows` answers the same empty page either way, and `enabled` says whether
+        the owner left that domain switched on. `include` saves the five
         blocks that cost a request of their own — environment, allergies, injuries,
         conditions, memory — and never saves that call. A block that answers says
         `available: true` with `state: present`, `none`, or `unknown` — the environment block
         carries health-info's own reading of a page the owner may never have filled. One that
         does not says `available: false` with a `reason`: unfilled (the owner never recorded
-        it), disabled (switched off on the settings page), unconfigured (health-info is not set
+        it), disabled (switched off on the settings page, or a domain the owner switched off in
+        health-info), unconfigured (health-info is not set
         up on /sources) or unavailable (with the error). `included` lists the blocks that
         answered, so an omitted block and an empty one never look alike. The constraint
         blocks and `memory` are capped at a row count, and every string at 400 characters;

@@ -10,7 +10,7 @@ from typing import Any
 
 import httpx
 import pytest
-from helpers import make_settings, owner, records_envelope, records_source, write_settings
+from helpers import make_settings, marked, owner, records_envelope, records_source, write_settings
 
 from health_mcp.config import WRITE_COLLECTIONS, load_settings
 from health_mcp.server import (
@@ -650,19 +650,21 @@ def test_a_corrects_id_on_a_collection_that_refuses_it_is_named_before_anything_
 
     document = {
         "openapi": "3.1.0",
-        "paths": {
-            "/api/v1/appointments": {
-                "post": {
-                    "requestBody": {
-                        "content": {
-                            "application/json": {
-                                "schema": {"$ref": "#/components/schemas/AppointmentIn"}
+        "paths": marked(
+            {
+                "/api/v1/appointments": {
+                    "post": {
+                        "requestBody": {
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/AppointmentIn"}
+                                }
                             }
                         }
                     }
                 }
             }
-        },
+        ),
         "components": {
             "schemas": {
                 "AppointmentIn": {
@@ -704,6 +706,37 @@ def test_an_unreadable_write_schema_refuses_without_claiming_it_checked(tmp_path
     assert sent == []
 
 
+def test_a_collection_the_document_does_not_mark_is_not_claimed_undeclared(tmp_path):
+    """A document that marks some collections has not said the others declare no field."""
+    document = {
+        "openapi": "3.1.0",
+        "paths": {
+            "/api/v1/labs": {
+                "get": {
+                    "operationId": "list_labs",
+                    "x-collection": {"name": "labs", "writable": False},
+                }
+            },
+        },
+    }
+    sent: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request.url.path)
+        return httpx.Response(201, json=ROW)
+
+    source = source_with(tmp_path, {"openapi.json": document, "appointments": handler})
+
+    out = run(
+        source.create_record("appointments", {"at": "2026-01-05T09:00:00Z", "corrects_id": 3})
+    )
+
+    assert "takes no corrects_id" not in out["error"]
+    assert "cannot vouch for it" in out["error"]
+    assert out["outcome"] == "refused"
+    assert sent == []
+
+
 @pytest.mark.parametrize(
     "answer",
     [
@@ -712,6 +745,8 @@ def test_an_unreadable_write_schema_refuses_without_claiming_it_checked(tmp_path
         {"paths": []},
         {"paths": {}},
         {"paths": None},
+        # Paths, but none marks a collection: still unread, so still refused as unread.
+        {"paths": {"/api/v1/health": {"get": {"operationId": "health"}}}},
     ],
 )
 def test_a_200_that_is_not_an_openapi_document_refuses_without_claiming_it_checked(
@@ -741,9 +776,18 @@ def test_a_200_that_is_not_an_openapi_document_refuses_without_claiming_it_check
     assert sent == []
 
 
-@pytest.mark.parametrize("answer", [{}, {"paths": []}, {"paths": {}}])
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {},
+        {"paths": []},
+        {"paths": {}},
+        # Paths, but none of them marks a collection: the surface is still unread, not empty.
+        {"paths": {"/api/v1/health": {"get": {"operationId": "health"}}}},
+    ],
+)
 def test_a_document_with_no_readable_paths_is_not_probed_as_if_it_were_one(tmp_path, answer):
-    """A probe and a schema read answer the same three shapes the same way: nothing was read."""
+    """A probe and a schema read answer every unread shape the same way: nothing was read."""
     source = source_with(tmp_path, {"openapi.json": answer})
 
     probe = run(source.create_record("medications", {"__probe__": True}))
@@ -989,19 +1033,21 @@ def test_no_word_this_build_used_to_invent_survives_where_upstream_sent_its_own(
 
 APPOINTMENTS_IN = {
     "openapi": "3.1.0",
-    "paths": {
-        "/api/v1/appointments": {
-            "post": {
-                "requestBody": {
-                    "content": {
-                        "application/json": {
-                            "schema": {"$ref": "#/components/schemas/AppointmentIn"}
+    "paths": marked(
+        {
+            "/api/v1/appointments": {
+                "post": {
+                    "requestBody": {
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/AppointmentIn"}
+                            }
                         }
                     }
                 }
             }
         }
-    },
+    ),
     "components": {
         "schemas": {
             "AppointmentIn": {
@@ -1050,32 +1096,34 @@ def test_a_probe_answers_whether_that_collection_takes_corrects_id(tmp_path, mon
 
 MEDICATIONS_IN = {
     "openapi": "3.1.0",
-    "paths": {
-        "/api/v1/medications": {
-            "get": {"operationId": "list_medications"},
-            "post": {
-                "requestBody": {
-                    "content": {
-                        "application/json": {
-                            "schema": {"$ref": "#/components/schemas/MedicationIn"}
+    "paths": marked(
+        {
+            "/api/v1/medications": {
+                "get": {"operationId": "list_medications"},
+                "post": {
+                    "requestBody": {
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/MedicationIn"}
+                            }
                         }
                     }
-                }
+                },
             },
-        },
-        "/api/v1/measurements": {
-            "get": {"operationId": "list_measurements"},
-            "post": {
-                "requestBody": {
-                    "content": {
-                        "application/json": {
-                            "schema": {"$ref": "#/components/schemas/MeasurementIn"}
+            "/api/v1/measurements": {
+                "get": {"operationId": "list_measurements"},
+                "post": {
+                    "requestBody": {
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/MeasurementIn"}
+                            }
                         }
                     }
-                }
+                },
             },
-        },
-    },
+        }
+    ),
     "components": {
         "schemas": {
             "MedicationIn": {
@@ -1203,11 +1251,13 @@ MEDICATIONS_VALIDATE = "/api/v1/medications/validate"
 MEASUREMENTS_VALIDATE = "/api/v1/measurements/validate"
 MEDICATIONS_IN_WITH_VALIDATE = {
     **MEDICATIONS_IN,
-    "paths": {
-        **MEDICATIONS_IN["paths"],
-        MEDICATIONS_VALIDATE: {"post": {"operationId": "validate_medication"}},
-        MEASUREMENTS_VALIDATE: {"post": {"operationId": "validate_measurement"}},
-    },
+    "paths": marked(
+        {
+            **MEDICATIONS_IN["paths"],
+            MEDICATIONS_VALIDATE: {"post": {"operationId": "validate_medication"}},
+            MEASUREMENTS_VALIDATE: {"post": {"operationId": "validate_measurement"}},
+        }
+    ),
 }
 VALIDATED_ROW = {
     "contract_version": "1.0",
@@ -1384,6 +1434,40 @@ def test_a_dry_run_that_cannot_be_completed_claims_no_write(tmp_path, monkeypatc
     assert out["dry_run"] == "health-info"
     assert out["accepted"] is False
     assert out["status"] == 503
+
+
+def test_a_probe_asks_the_dry_run_route_the_document_publishes(tmp_path):
+    """A mark name that differs from its path segment still asks the route that is published."""
+    document = {
+        "openapi": "3.1.0",
+        "paths": {
+            "/api/v1/lab-results": {
+                "get": {
+                    "operationId": "list_labs",
+                    "x-collection": {"name": "labs", "writable": True},
+                },
+                "post": {
+                    "requestBody": {
+                        "content": {
+                            "application/json": {"schema": {"$ref": "#/components/schemas/LabIn"}}
+                        }
+                    }
+                },
+            },
+            "/api/v1/lab-results/validate": {"post": {"operationId": "validate_lab"}},
+        },
+        "components": {
+            "schemas": {"LabIn": {"type": "object", "properties": {"panel": {"type": "string"}}}}
+        },
+    }
+    source = source_with(
+        tmp_path, {"openapi.json": document, "lab-results/validate": VALIDATED_ROW}
+    )
+
+    out = run(source.create_record("labs", {"__probe__": True, "panel": "liver"}))
+
+    assert out["dry_run"] == "health-info"
+    assert out["accepted"] is True
 
 
 def test_a_dry_run_asks_about_the_row_a_create_would_send(tmp_path, monkeypatch):
@@ -1725,17 +1809,21 @@ def test_a_probe_refuses_an_undeclared_type_on_a_plain_nested_object(tmp_path, m
     settings = load_settings(owner())
     document = {
         "openapi": "3.1.0",
-        "paths": {
-            "/api/v1/notes": {
-                "post": {
-                    "requestBody": {
-                        "content": {
-                            "application/json": {"schema": {"$ref": "#/components/schemas/NoteIn"}}
+        "paths": marked(
+            {
+                "/api/v1/notes": {
+                    "post": {
+                        "requestBody": {
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/NoteIn"}
+                                }
+                            }
                         }
                     }
                 }
             }
-        },
+        ),
         "components": {
             "schemas": {
                 "NoteIn": {
