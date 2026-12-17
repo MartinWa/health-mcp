@@ -706,6 +706,37 @@ def test_an_unreadable_write_schema_refuses_without_claiming_it_checked(tmp_path
     assert sent == []
 
 
+def test_a_collection_the_document_does_not_mark_is_not_claimed_undeclared(tmp_path):
+    """A document that marks some collections has not said the others declare no field."""
+    document = {
+        "openapi": "3.1.0",
+        "paths": {
+            "/api/v1/labs": {
+                "get": {
+                    "operationId": "list_labs",
+                    "x-collection": {"name": "labs", "writable": False},
+                }
+            },
+        },
+    }
+    sent: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request.url.path)
+        return httpx.Response(201, json=ROW)
+
+    source = source_with(tmp_path, {"openapi.json": document, "appointments": handler})
+
+    out = run(
+        source.create_record("appointments", {"at": "2026-01-05T09:00:00Z", "corrects_id": 3})
+    )
+
+    assert "takes no corrects_id" not in out["error"]
+    assert "cannot vouch for it" in out["error"]
+    assert out["outcome"] == "refused"
+    assert sent == []
+
+
 @pytest.mark.parametrize(
     "answer",
     [
@@ -1403,6 +1434,40 @@ def test_a_dry_run_that_cannot_be_completed_claims_no_write(tmp_path, monkeypatc
     assert out["dry_run"] == "health-info"
     assert out["accepted"] is False
     assert out["status"] == 503
+
+
+def test_a_probe_asks_the_dry_run_route_the_document_publishes(tmp_path):
+    """A mark name that differs from its path segment still asks the route that is published."""
+    document = {
+        "openapi": "3.1.0",
+        "paths": {
+            "/api/v1/lab-results": {
+                "get": {
+                    "operationId": "list_labs",
+                    "x-collection": {"name": "labs", "writable": True},
+                },
+                "post": {
+                    "requestBody": {
+                        "content": {
+                            "application/json": {"schema": {"$ref": "#/components/schemas/LabIn"}}
+                        }
+                    }
+                },
+            },
+            "/api/v1/lab-results/validate": {"post": {"operationId": "validate_lab"}},
+        },
+        "components": {
+            "schemas": {"LabIn": {"type": "object", "properties": {"panel": {"type": "string"}}}}
+        },
+    }
+    source = source_with(
+        tmp_path, {"openapi.json": document, "lab-results/validate": VALIDATED_ROW}
+    )
+
+    out = run(source.create_record("labs", {"__probe__": True, "panel": "liver"}))
+
+    assert out["dry_run"] == "health-info"
+    assert out["accepted"] is True
 
 
 def test_a_dry_run_asks_about_the_row_a_create_would_send(tmp_path, monkeypatch):

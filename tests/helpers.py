@@ -243,7 +243,8 @@ def marked(paths: dict[str, Any]) -> dict[str, Any]:
 
     A collection always carries a GET upstream — the mark rides on it — so a fixture that
     declares only the POST gets the list operation it would really have. An item route and a
-    dry run carry nothing, as upstream.
+    dry run carry nothing, as upstream. A fixture that needs an unmarked root beside a
+    collection writes its `paths` out instead, which is what the schema tests do.
     """
     for path, operations in paths.items():
         if "{" in path or path.rstrip("/").endswith("/validate"):

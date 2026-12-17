@@ -1007,11 +1007,13 @@ class RecordsSource:
             if supplied:
                 answer["dry_run"] = DRY_RUN_LOCAL
             return answer
-        # The document names its own paths and the client prefixes `/api/v1/` to a collection's
-        # bare name, so what is asked is that name plus the segment below the collection root.
+        # The route is the document's own: its last segment is the root the client prefixes, so
+        # a collection whose mark name differs from that segment still asks what is published.
         root = str(entry.get("path") or "")
         segment = str(route)[len(root) :].lstrip("/")
-        answer.update(await self._dry_run(f"{collection}/{segment}", body, idempotency_key))
+        answer.update(
+            await self._dry_run(f"{root.rsplit('/', 1)[-1]}/{segment}", body, idempotency_key)
+        )
         return answer
 
     async def _dry_run(
@@ -1080,7 +1082,13 @@ class RecordsSource:
                 f"it ({exc}), so this build cannot vouch for it"
             ) from exc
         entry = collections.get(collection)
-        if bool(((entry or {}).get("creation") or {}).get("accepts_corrects_id")):
+        if entry is None:
+            raise _local_refusal(
+                f"corrects_id on {collection} was not sent: health-info's document marks no "
+                f"{collection} collection, so its write schema was not read to check the field, "
+                f"and this build cannot vouch for it"
+            )
+        if bool((entry.get("creation") or {}).get("accepts_corrects_id")):
             return
         raise _local_refusal(
             f"{collection} takes no corrects_id: health-info supersedes a row only where its "
@@ -1431,6 +1439,9 @@ class RecordsSource:
         limit: MemoryLimit = None,
     ) -> dict[str, Any]:
         """What was already concluded here: pinned first, then open follow-ups, then newest.
+
+        A domain the owner switched off in health-info still serves its rows: that switch
+        decides whether the domain is a gap in `get_profile`, not what is stored here.
 
         The lookup, not a search index: `/memory` has no field filters upstream, so
         `subject`, `contains`, `kind`, `status` and `pinned` filter the rows this read
@@ -1939,7 +1950,7 @@ def _write_surface(document: dict[str, Any], allowed: set[str]) -> dict[str, Any
     if not collections:
         raise SiblingError(
             "health-info's document marks no collection with `x-collection`, so its write "
-            "surface cannot be read"
+            "surface cannot be read (a copy cached before the marks may be what answered)"
         )
     return collections
 
@@ -1971,7 +1982,7 @@ def _collections(document: dict[str, Any], allowed: set[str]) -> dict[str, Any]:
         entry: dict[str, Any] = {
             "path": path,
             "methods": methods,
-            "writable": bool(mark.get("writable")),
+            "writable": mark.get("writable") is True,
             "allowed_here": name in allowed,
         }
         tool = _written_by(name, methods)

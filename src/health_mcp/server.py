@@ -1781,8 +1781,9 @@ def health_info_create_tool(sources: Mapping[str, Source], settings: Settings) -
         every one of these: a probe writes nothing either way. An unknown field or a
         mismatched unit on a real write comes back as a 422 naming the field, which is worth
         acting on. A value from a closed set — an event kind, an injury status — is whatever
-        `get_vocabulary` lists for that field, through its `write_fields` pairing; read it
-        rather than guess a value and pay a `422`. A `measurements` row is `metric` + `value`
+        `get_vocabulary` lists for that field, through its `write_fields` pairing where that
+        service publishes one; read it rather than guess a value and pay a `422`. A
+        `measurements` row is `metric` + `value`
         in the metric's own unit, or a
         blood-pressure panel: `metric: "blood_pressure"` with `components: {systolic,
         diastolic}`, optional `pulse`, and no `value`. A metric code health-info does not

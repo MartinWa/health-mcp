@@ -1937,6 +1937,24 @@ def test_vocabulary_publishes_the_metric_codes_a_measurement_must_pick_from(tmp_
     assert out["metrics"]["codes"] == registry
 
 
+@pytest.mark.parametrize("mark", [{"name": "labs"}, {"name": "labs", "writable": "false"}])
+def test_a_mark_that_states_no_writable_answer_is_not_writable(tmp_path, mark):
+    """A flag this build had to guess at is false, whatever spelling arrived for it."""
+    document = {
+        "openapi": "3.1.0",
+        "paths": {
+            "/api/v1/labs": {"get": {"operationId": "list_labs", "x-collection": mark}},
+        },
+    }
+    source = local_zone_source(
+        tmp_path, {"openapi.json": lambda request: httpx.Response(200, json=document)}
+    )
+
+    out = run(source.health_info_schema())
+
+    assert out["collections"]["labs"]["writable"] is False
+
+
 def test_vocabulary_adds_no_pairing_of_its_own(tmp_path):
     """The block is that service's: one it does not publish is not invented here."""
     source = records_source(tmp_path, {"vocabulary": {"enums": {"EVENT_KIND": ["visit"]}}})
