@@ -242,6 +242,27 @@ def test_a_block_the_owner_never_filled_costs_no_request(tmp_path):
     assert "environment" not in out["included"]
 
 
+def test_a_domain_the_owner_switched_off_says_disabled_and_reads_nothing(tmp_path):
+    """`enabled` is published per domain, and a switched-off one leaves `missing`."""
+    calls: list[str] = []
+    summary = {
+        **SUMMARY["summary"],
+        "domains": [
+            {"domain": "memory", "state": "unknown", "enabled": False, "updated_at": None},
+        ],
+    }
+    settings = make_settings(tmp_path)
+    source = profile_source(
+        tmp_path, calls, summary=watched(calls, "summary", {"summary": summary})
+    )
+
+    out = run(compose_profile({"records": source}, settings))
+
+    assert out["memory"] == {"available": False, "reason": "disabled"}
+    assert "memory" not in calls
+    assert "memory" not in out["included"]
+
+
 def test_a_switched_off_block_says_disabled_and_reads_nothing(tmp_path, monkeypatch):
     calls: list[str] = []
     settings = document(

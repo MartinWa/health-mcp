@@ -238,6 +238,23 @@ def paged(rows: list[dict[str, Any]], page_size: int):
     return handler
 
 
+def marked(paths: dict[str, Any]) -> dict[str, Any]:
+    """`paths` with the `x-collection` mark health-info puts on every collection's list.
+
+    A collection always carries a GET upstream — the mark rides on it — so a fixture that
+    declares only the POST gets the list operation it would really have. An item route and a
+    dry run carry nothing, as upstream.
+    """
+    for path, operations in paths.items():
+        if "{" in path or path.rstrip("/").endswith("/validate"):
+            continue
+        operations.setdefault("get", {})["x-collection"] = {
+            "name": path.rstrip("/").rsplit("/", 1)[-1],
+            "writable": "post" in operations,
+        }
+    return paths
+
+
 COLLECTION_QUERY = frozenset({"start", "end", "sort", "limit", "offset"})
 
 

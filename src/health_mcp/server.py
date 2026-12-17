@@ -948,7 +948,8 @@ async def compose_profile(
     """Authored context from health-info, plus the identity block Open Wearables owns.
 
     `context` is always fetched: it is the one `/summary` call, and the memory counts, the
-    `missing` list and — on an install with no Open Wearables — `person` come from it.
+    `missing` list, the domains the owner switched off and — on an install with no Open
+    Wearables — `person` come from it.
     `include` saves the five reads that cost a request of their own (`environment`,
     `allergies`, `injuries`, `conditions`, `memory`), never that one. A block that answers
     with rows replaces its `/summary` copy rather than sitting beside it, so one allergy is
@@ -964,6 +965,7 @@ async def compose_profile(
     stop = loop.time() + (settings.sibling_deadline if settings else 25.0)
     failure: str | None = None
     unfilled: set[str] = set()
+    switched_off: set[str] = set()
     if not isinstance(records, RecordsSource):
         why = _records_missing(settings)
         context: dict[str, Any] = {
@@ -995,12 +997,21 @@ async def compose_profile(
             missing = context.get("missing")
             if isinstance(missing, list):
                 unfilled = {str(item) for item in missing}
+            domains = context.get("domains")
+            if isinstance(domains, list):
+                switched_off = {
+                    str(entry.get("domain"))
+                    for entry in domains
+                    if isinstance(entry, dict) and entry.get("enabled") is False
+                }
 
     def missed(block: str) -> dict[str, Any] | None:
         """Why a block costs no request, or None when it is due one."""
         if not isinstance(records, RecordsSource):
             return _records_missing(settings)
         if settings is not None and not settings.context_enabled(block):
+            return _unavailable("disabled")
+        if block in switched_off:
             return _unavailable("disabled")
         if block in unfilled:
             return _unavailable("unfilled")
@@ -2171,7 +2182,8 @@ def create_server(
         `available: true` with `state: present`, `none`, or `unknown` — the environment block
         carries health-info's own reading of a page the owner may never have filled. One that
         does not says `available: false` with a `reason`: unfilled (the owner never recorded
-        it), disabled (switched off on the settings page), unconfigured (health-info is not set
+        it), disabled (switched off on the settings page, or a domain the owner switched off in
+        health-info), unconfigured (health-info is not set
         up on /sources) or unavailable (with the error). `included` lists the blocks that
         answered, so an omitted block and an empty one never look alike. The constraint
         blocks and `memory` are capped at a row count, and every string at 400 characters;

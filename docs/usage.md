@@ -320,8 +320,9 @@ because the memory counts, the gap list and the person block come from that one 
 
 Each block answers with a discriminator: `available: true` and `state: "present"` or
 `"none"` when it was read, or `available: false` with a `reason` — `unfilled` (the
-owner never recorded it), `disabled` (switched off on the settings page),
-`unconfigured` (health-info is not set up on `/sources`) or `unavailable` (with the
+owner never recorded it), `disabled` (switched off on the settings page, or a domain
+the owner switched off in health-info), `unconfigured` (health-info is not set up on
+`/sources`) or `unavailable` (with the
 error). An omitted block and an empty one therefore never look alike, and `included`
 names the blocks that answered. Rows are capped, and `capped` names a block this
 server cut; `fetch_truncated` means upstream had more rows than were read. The whole
@@ -338,12 +339,12 @@ it matched and `fetch_truncated` means upstream had more pages, and the two are 
 apart because one is a filter and the other is a page ceiling.
 
 `get_vocabulary` answers the closed values health-info publishes. `enums` is keyed by
-registry tuple, never by the field that accepts one, so the answer carries
-`write_fields` — the field-to-tuple pairing for every enum-typed field a write can send,
-not only the obvious ones, because a measurement's `side` is `SIDE` while an injury's is
-`BODY_SIDE`. Look the field up there rather than guess a value and pay a `422`; a field
-that service's write schema refuses, an appointment's `status` among them, is absent by
-design. `units` is `{display, aliases}`: the printed form of a unit and the spellings
+registry tuple, never by the field that accepts one, so that service publishes the pairing
+beside it: `write_fields` names, for every enum-typed field a write can send, the tuple
+that checks it — not only the obvious ones, because a measurement's `side` is `SIDE` while
+an injury's is `BODY_SIDE`. Look the field up there rather than guess a value and pay a
+`422`; a field its write schema refuses, a memory row's `status` among them, is absent
+there by design, and one it starts checking arrives without this build changing. `units` is `{display, aliases}`: the printed form of a unit and the spellings
 accepted on input, while the unit a metric is stored in is the metric registry's
 business. `context` holds the `posture`, `side` and `fasted` a measurement can record,
 and `fasted` arrives as `"true"`/`"false"` where the body takes a boolean. `anchors`

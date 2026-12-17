@@ -9,12 +9,12 @@ from pathlib import Path
 import httpx
 import pandas as pd
 import pytest
-from helpers import make_settings, paged, records_envelope, records_source
+from helpers import make_settings, marked, paged, records_envelope, records_source
 
 from health_mcp.config import WRITE_COLLECTIONS
 from health_mcp.sibling import MAX_PAGE_SIZE, SiblingValidationError
 from health_mcp.sources import records as records_module
-from health_mcp.sources.records import ROWS, WRITE_FIELDS
+from health_mcp.sources.records import ROWS
 from health_mcp.utils import today_local
 
 
@@ -124,6 +124,37 @@ def test_labs_can_be_filtered_by_analyte(tmp_path):
     out = run(source.get_labs(analyte="hba1c"))
     assert out["count"] == 1
     assert list(out["panels"]) == ["metabolic"]
+
+
+def test_labs_find_one_series_by_family_or_code(tmp_path):
+    """Plasma and serum of one test are one series, and the folded spellings too."""
+    rows = [
+        {"panel": "liver", "analyte": "P-ALAT", "analyte_code": "P-ALAT", "analyte_family": "ALAT"},
+        {"panel": "liver", "analyte": "S-ALAT", "analyte_code": "S-ALAT", "analyte_family": "ALAT"},
+        # The family is the only one of the three names that holds this query.
+        {"panel": "liver", "analyte": "S-GOT", "analyte_code": "S-GOT", "analyte_family": "ASAT"},
+        {
+            "panel": "metabolic",
+            "analyte": "HbA1c",
+            "analyte_code": "P-HbA1c",
+            "analyte_family": "HbA1c",
+        },
+    ]
+    source = records_source(tmp_path, {"labs": rows})
+
+    family = run(source.get_labs(analyte="ALAT"))
+    assert family["count"] == 2
+    assert list(family["panels"]) == ["liver"]
+
+    renamed = run(source.get_labs(analyte="asat"))
+    assert renamed["count"] == 1
+    assert [row["analyte"] for row in renamed["panels"]["liver"]] == ["S-GOT"]
+
+    code = run(source.get_labs(analyte="p-hba1c"))
+    assert code["count"] == 1
+    assert list(code["panels"]) == ["metabolic"]
+
+    assert run(source.get_labs(analyte="   "))["count"] == len(rows)
 
 
 def paged_labs(rows):
@@ -1091,6 +1122,10 @@ def test_vocabulary_forwards_every_block_with_the_version_it_was_published_at(tm
         "units": {"display": {"kg": "kg"}, "aliases": {"kilogram": "kg"}},
         "context": {"posture": ["sitting", "standing"], "fasted": ["true", "false"]},
         "anchors": {"energy": ["spent", "fresh"]},
+        "write_fields": {
+            "measurements.context.side": "SIDE",
+            "injuries.side": "BODY_SIDE",
+        },
     }
     source = records_source(tmp_path, {"vocabulary": published})
 
@@ -1099,57 +1134,6 @@ def test_vocabulary_forwards_every_block_with_the_version_it_was_published_at(tm
     for block, value in published.items():
         assert out[block] == value
     assert out["source"] == "records"
-
-
-def test_vocabulary_pairs_a_writable_field_with_the_tuple_that_checks_it(tmp_path):
-    """The tuple is not named after the field, and two fields named `side` differ."""
-    source = records_source(tmp_path, {"vocabulary": {"enums": {}}})
-
-    out = run(source.get_vocabulary())
-
-    write_fields = out["write_fields"]
-    assert write_fields["measurements.context.side"] == "SIDE"
-    assert write_fields["injuries.side"] == "BODY_SIDE"
-    assert write_fields["conditions.severity"] == "SEVERITY"
-
-
-def test_write_fields_pairs_every_writable_enum_field():
-    """Pinned whole: a dropped or renamed pairing silently costs a `422` on a legal value.
-
-    `appointments.status` and `memory.status` are on health-info's model but not in its write
-    schema, so pairing them would send a caller into a `422`.
-    """
-    assert WRITE_FIELDS == {
-        "goals.direction": "GOAL_DIRECTION",
-        "goals.status": "GOAL_STATUS",
-        "events.kind": "EVENT_KIND",
-        "conditions.since_precision": "DATE_PRECISION",
-        "conditions.status": "CONDITION_STATUS",
-        "conditions.severity": "SEVERITY",
-        "injuries.area": "BODY_AREAS",
-        "injuries.side": "BODY_SIDE",
-        "injuries.since_precision": "DATE_PRECISION",
-        "injuries.status": "INJURY_STATUS",
-        "injuries.limits[].kind": "LIMIT_KIND",
-        "injuries.limits[].pattern": "MOVEMENT_PATTERNS",
-        "allergies.type": "ALLERGY_TYPE",
-        "allergies.severity": "ALLERGY_SEVERITY",
-        "allergies.criticality": "ALLERGY_CRITICALITY",
-        "medications.kind": "MEDICATION_KIND",
-        "medications.unit": "STRENGTH_UNITS",
-        "medications.route": "ROUTES",
-        "medications.schedule.type": "SCHEDULE_TYPE",
-        "medications.schedule.with_food": "WITH_FOOD",
-        "vaccinations.status": "VACCINATION_STATUS",
-        "doses.status": "DOSE_STATUS",
-        "measurements.context.posture": "POSTURE",
-        "measurements.context.side": "SIDE",
-        "symptoms.interference": "SYMPTOM_INTERFERENCE",
-        "symptoms.body_area": "BODY_AREAS",
-        "symptoms.side": "BODY_SIDE",
-        "memory.kind": "MEMORY_KIND",
-    }
-    assert {field.split(".", 1)[0] for field in WRITE_FIELDS} <= set(WRITE_COLLECTIONS)
 
 
 def test_a_write_does_not_drop_the_cached_vocabulary(tmp_path):
@@ -1435,22 +1419,24 @@ def test_an_openapi_document_is_digested_into_the_write_surface(tmp_path):
     """The collection's own POST body: its fields, what is required, and which take a target."""
     document = {
         "openapi": "3.1.0",
-        "paths": {
-            "/api/v1/memory": {
-                "get": {"operationId": "list_memory"},
-                "post": {
-                    "requestBody": {
-                        "content": {
-                            "application/json": {
-                                "schema": {"$ref": "#/components/schemas/MemoryIn"}
+        "paths": marked(
+            {
+                "/api/v1/memory": {
+                    "get": {"operationId": "list_memory"},
+                    "post": {
+                        "requestBody": {
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/MemoryIn"}
+                                }
                             }
                         }
-                    }
+                    },
                 },
-            },
-            "/api/v1/memory/{id}": {"get": {"operationId": "get_memory"}},
-            "/api/v1/labs": {"get": {"operationId": "list_labs"}},
-        },
+                "/api/v1/memory/{id}": {"get": {"operationId": "get_memory"}},
+                "/api/v1/labs": {"get": {"operationId": "list_labs"}},
+            }
+        ),
         "components": {
             "schemas": {
                 "MemoryIn": {
@@ -1497,22 +1483,24 @@ def test_a_collections_dry_run_is_a_route_rather_than_a_collection(tmp_path):
     """`/memory/validate` sits one level under its collection: it is that POST's dry run."""
     document = {
         "openapi": "3.1.0",
-        "paths": {
-            "/api/v1/memory": {
-                "get": {"operationId": "list_memory"},
-                "post": {
-                    "requestBody": {
-                        "content": {
-                            "application/json": {
-                                "schema": {"$ref": "#/components/schemas/MemoryIn"}
+        "paths": marked(
+            {
+                "/api/v1/memory": {
+                    "get": {"operationId": "list_memory"},
+                    "post": {
+                        "requestBody": {
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/MemoryIn"}
+                                }
                             }
                         }
-                    }
+                    },
                 },
-            },
-            "/api/v1/memory/validate": {"post": {"operationId": "validate_memory"}},
-            "/api/v1/labs": {"get": {"operationId": "list_labs"}},
-        },
+                "/api/v1/memory/validate": {"post": {"operationId": "validate_memory"}},
+                "/api/v1/labs": {"get": {"operationId": "list_labs"}},
+            }
+        ),
         "components": {
             "schemas": {
                 "MemoryIn": {
@@ -1536,6 +1524,35 @@ def test_a_collections_dry_run_is_a_route_rather_than_a_collection(tmp_path):
     assert "validate" not in out["collections"]["labs"]
 
 
+def test_a_route_that_marks_no_collection_is_not_one(tmp_path):
+    """A singleton GET beside a collection is not a collection, even though it is a root path."""
+    document = {
+        "openapi": "3.1.0",
+        "paths": {
+            "/api/v1/labs": {
+                "get": {
+                    "operationId": "list_labs",
+                    "x-collection": {"name": "labs", "writable": False},
+                }
+            },
+            "/api/v1/summary": {
+                "get": {"operationId": "summary"},
+                "put": {"operationId": "set_environment"},
+            },
+            "/api/v1/health": {"get": {"operationId": "health"}},
+            "/api/v1/vocabulary": {"get": {"operationId": "vocabulary"}},
+        },
+    }
+    source = local_zone_source(
+        tmp_path, {"openapi.json": lambda request: httpx.Response(200, json=document)}
+    )
+
+    out = run(source.health_info_schema())
+
+    assert list(out["collections"]) == ["labs"]
+    assert out["collections"]["labs"]["methods"] == ["GET"]
+
+
 def test_the_proposal_queue_names_the_propose_tool_rather_than_reading_as_off_limits(tmp_path):
     """`allowed_here` is false for the queue, and it cannot be ticked on any settings page.
 
@@ -1548,11 +1565,13 @@ def test_the_proposal_queue_names_the_propose_tool_rather_than_reading_as_off_li
     }
     document = {
         "openapi": "3.1.0",
-        "paths": {
-            "/api/v1/memory": {**post, "get": {"operationId": "list_memory"}},
-            "/api/v1/proposals": {**post, "get": {"operationId": "list_proposals"}},
-            "/api/v1/labs": {"get": {"operationId": "list_labs"}},
-        },
+        "paths": marked(
+            {
+                "/api/v1/memory": {**post, "get": {"operationId": "list_memory"}},
+                "/api/v1/proposals": {**post, "get": {"operationId": "list_proposals"}},
+                "/api/v1/labs": {"get": {"operationId": "list_labs"}},
+            }
+        ),
     }
 
     def schema_for(writes):
@@ -1662,19 +1681,21 @@ def test_a_nested_write_object_keeps_its_own_fields_and_required_list(tmp_path):
     """`schedule` answering `{"type": "object"}` is a shape no caller can fill in."""
     document = {
         "openapi": "3.1.0",
-        "paths": {
-            "/api/v1/medications": {
-                "post": {
-                    "requestBody": {
-                        "content": {
-                            "application/json": {
-                                "schema": {"$ref": "#/components/schemas/MedicationIn"}
+        "paths": marked(
+            {
+                "/api/v1/medications": {
+                    "post": {
+                        "requestBody": {
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/MedicationIn"}
+                                }
                             }
                         }
                     }
                 }
             }
-        },
+        ),
         "components": {
             "schemas": {
                 "MedicationIn": {
@@ -1742,19 +1763,21 @@ def test_the_schedule_rules_are_read_from_the_published_shapes(tmp_path):
     """
     document = {
         "openapi": "3.1.0",
-        "paths": {
-            "/api/v1/medications": {
-                "post": {
-                    "requestBody": {
-                        "content": {
-                            "application/json": {
-                                "schema": {"$ref": "#/components/schemas/MedicationIn"}
+        "paths": marked(
+            {
+                "/api/v1/medications": {
+                    "post": {
+                        "requestBody": {
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/MedicationIn"}
+                                }
                             }
                         }
                     }
                 }
             }
-        },
+        ),
         "components": {
             "schemas": {
                 "MedicationIn": {
@@ -1845,19 +1868,21 @@ def test_a_collection_read_loses_no_field_the_document_publishes(tmp_path):
     """
     document = {
         "openapi": "3.1.0",
-        "paths": {
-            "/api/v1/memory": {
-                "post": {
-                    "requestBody": {
-                        "content": {
-                            "application/json": {
-                                "schema": {"$ref": "#/components/schemas/MemoryIn"}
+        "paths": marked(
+            {
+                "/api/v1/memory": {
+                    "post": {
+                        "requestBody": {
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/MemoryIn"}
+                                }
                             }
                         }
                     }
                 }
             }
-        },
+        ),
         "components": {
             "schemas": {
                 "MemoryIn": {
@@ -1939,7 +1964,11 @@ def test_every_writable_collection_appears_with_the_body_its_post_takes(tmp_path
             "required": ["note"],
             "properties": {"note": {"type": "string"}},
         }
-    document = {"openapi": "3.1.0", "paths": paths, "components": {"schemas": schemas}}
+    document = {
+        "openapi": "3.1.0",
+        "paths": marked(paths),
+        "components": {"schemas": schemas},
+    }
     source = local_zone_source(
         tmp_path, {"openapi.json": lambda request: httpx.Response(200, json=document)}
     )
