@@ -96,6 +96,19 @@ MemoryLimit = Annotated[
     ),
 ]
 
+# Both services cap a named span at MAX_RANGE_DAYS, so a decade of one test is a refusal
+# rather than a loop; the description says so where the caller reads it.
+LabWindowDate = Annotated[
+    str | None,
+    Field(
+        description=(
+            "Date as YYYY-MM-DD; start_date and end_date must span at most "
+            f"{MAX_RANGE_DAYS} days inclusive"
+        ),
+        pattern=r"^\d{4}-\d{2}-\d{2}$",
+    ),
+]
+
 # How deep the published write schema is walked: a field, and an object field's own fields.
 # `medications.schedule` is the one that needs the second level, and nothing reaches a third.
 SCHEMA_DEPTH = 2
@@ -375,6 +388,10 @@ ROWS: dict[str, tuple[bool, tuple[str, ...]]] = {
 # The collections people author ahead of the day. A default window that stopped at today
 # would hide the very row the question was about, so these reach forward instead.
 FORWARD_REACH: frozenset[str] = frozenset({"appointments", "events"})
+
+# Authored in panels, so a few a year: a 30-day default would answer empty after one quiet
+# month. A named date is a real window, and an undated read still returns everything.
+WINDOW_ON_DEMAND: frozenset[str] = frozenset({"labs"})
 
 # How far ahead an undated read of those reaches. A year is the longest anyone books, and
 # both collections are sparse: the extra span fetches no extra page.
@@ -1286,6 +1303,8 @@ class RecordsSource:
     async def get_labs(
         self,
         analyte: str | None = None,
+        start_date: LabWindowDate = None,
+        end_date: LabWindowDate = None,
         limit: PageLimit = None,
     ) -> dict[str, Any]:
         """Lab analytes as recorded, with the report's own reference bounds.
@@ -1302,11 +1321,43 @@ class RecordsSource:
         rows. What an unfamiliar spelling covers — one that service's table does not list,
         folded to its family — is that service's reading of the codes this account stored,
         so this build neither widens that nor narrows it.
+
+        `start_date`/`end_date` window the read on `collected_at`: a start with no end ends
+        today, an end with no start covers the 30 days before it, and the two must span at
+        most 1830 days inclusive — both services cap there, so a wider span is a refusal
+        rather than a paged loop. An undated read returns everything.
+
+        `analytes` answers "what tests do I have?" from the full read, before the row cap:
+        one entry per `analyte_family`, newest first by `collected_at` then the higher id,
+        holding that row's value, qualifier, unit, reference bounds and `analyte_code`, with
+        `count` the rows this read fetched for the family. A row whose dict carries no
+        `analyte_family` — an older health-info — stays in `panels` but out of `analytes`.
+        The block is bounded by the distinct families in the rows rather than capped: tens
+        of entries, roughly 6 KB at the known families, so it needs no cap — revisit at
+        hundreds. `count` counts what this read fetched, not the account: upstream paging
+        stops after 20 pages of 1000, and `truncated` says when that cap bit.
+
+        A censored value is reported with its qualifier mark — `>90`, never `90` — and
+        compared to nothing.
         """
         cap = page_count(limit, self.settings.default_page_limit)
         wanted = (analyte or "").strip()
+        params: dict[str, Any] = {"analyte": wanted} if wanted else {}
+        if start_date is not None or end_date is not None:
+            try:
+                today = parse_date(today_local(self.tz))
+                end = parse_date(end_date) if end_date is not None else today
+                start = (
+                    parse_date(start_date)
+                    if start_date is not None
+                    else end - timedelta(days=DEFAULT_WINDOW_DAYS - 1)
+                )
+                validate_range(start.isoformat(), end.isoformat())
+            except ValueError as exc:
+                return {"error": str(exc)}
+            params["start"] = start.isoformat()
+            params["end"] = end.isoformat()
         try:
-            params = {"analyte": wanted} if wanted else {}
             rows, more = await self._collection("labs", params)
         except Exception as exc:
             return self._error(exc)
@@ -1326,6 +1377,34 @@ class RecordsSource:
                 continue
             newest = instant
             last = str(row.get("collected_at") or "") or None
+        by_family: dict[str, list[tuple[float, int, dict[str, Any]]]] = {}
+        for row, instant in zip(rows, collected, strict=True):
+            family = row.get("analyte_family")
+            if not family:
+                continue
+            stamp = instant.timestamp() if not pd.isna(instant) else float("-inf")
+            by_family.setdefault(str(family), []).append((stamp, _identifier(row), row))
+        ranked: list[tuple[tuple[float, int], dict[str, Any]]] = []
+        for family, members in by_family.items():
+            members.sort(key=lambda member: (member[0], member[1]), reverse=True)
+            top = members[0][2]
+            ranked.append(
+                (
+                    (members[0][0], members[0][1]),
+                    {
+                        "family": family,
+                        "newest": top.get("collected_at"),
+                        "value": top.get("value"),
+                        "qualifier": top.get("qualifier"),
+                        "unit": top.get("unit"),
+                        "ref_low": top.get("ref_low"),
+                        "ref_high": top.get("ref_high"),
+                        "count": len(members),
+                        "code": top.get("analyte_code"),
+                    },
+                )
+            )
+        ranked.sort(key=lambda pair: pair[0], reverse=True)
         grouped: dict[str, list[dict[str, Any]]] = {}
         for row in rows:
             grouped.setdefault(str(row.get("panel") or "unpanelled"), []).append(row)
@@ -1350,11 +1429,14 @@ class RecordsSource:
             "panels": panels,
             "panels_omitted": omitted,
             "partial_panels": partial,
+            "analytes": [entry for _key, entry in ranked],
             "last_collected_at": last,
             "truncated": more or bool(omitted) or bool(partial),
             "narrative": (
                 "Values are returned exactly as recorded, with the report's own reference "
-                "bounds. Nothing here is interpreted, graded or compared to a range."
+                "bounds. Nothing here is interpreted, graded or compared to a range. A "
+                "censored value carries its qualifier mark (>90, not 90) and is compared "
+                "to nothing."
             ),
             "contract_version": self._client.contract_version,
             "registry_version": self._client.registry_version,
@@ -1563,7 +1645,10 @@ class RecordsSource:
         What was left out is stated rather than implied: `window` is the window that was
         read, 30 days ending today when the caller gave no dates — and ending a year ahead
         for `appointments` and `events`, whose rows are authored before the day — and a route
-        that takes no window reads all it has; `truncated` means this read kept fewer rows
+        that takes no window reads all it has. `labs` is window on demand: an undated read
+        returns everything with `window` null and no `ignored_dates`, and a named date makes
+        the shared rules apply — a start with no end ends today, an end with no start covers
+        the 30 days before it. `truncated` means this read kept fewer rows
         than it fetched, and `fetch_truncated` means upstream had more pages than the cap
         allowed.
         """
@@ -1580,6 +1665,7 @@ class RecordsSource:
                 "note": f"the {collection} block is switched off on the settings page",
             }
         windowed, keys = spec
+        windowed = windowed or (collection in WINDOW_ON_DEMAND and bool(start_date or end_date))
         today = today_local(self.tz)
         params: dict[str, Any] = {}
         window: dict[str, str] | None = None
