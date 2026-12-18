@@ -185,6 +185,27 @@ def test_labs_say_so_when_the_panel_cap_bites_before_the_fetch_does(tmp_path):
     assert out["fetch_truncated"] is False
 
 
+def endless_labs(request):
+    """A labs route that never stops paging: every page answers `has_more: true`, so the
+    read ends only at the page cap. pages() trusts a bool has_more, so no count is needed."""
+    offset = int(request.url.params["offset"])
+    limit = int(request.url.params["limit"])
+    return {
+        "items": [
+            {"panel": "metabolic", "analyte": f"marker-{index}", "value": 1.0}
+            for index in range(offset, offset + limit)
+        ],
+        "has_more": True,
+    }
+
+
+def test_labs_say_when_upstream_paging_stops_short(tmp_path):
+    source = records_source(tmp_path, {"labs": endless_labs})
+    out = run(source.get_labs())
+    assert out["fetch_truncated"] is True
+    assert out["truncated"] is True
+
+
 def panel_rows(panel, count, prefix):
     return [
         {"panel": panel, "analyte": f"{prefix}-{index}", "value": 1.0} for index in range(count)

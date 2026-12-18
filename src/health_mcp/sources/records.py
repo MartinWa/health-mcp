@@ -1344,8 +1344,8 @@ class RecordsSource:
         A row carries `value` or `value_text`, never both — upstream enforces exactly
         one — and a censor mark only ever belongs to a number, never to a text value: a
         censored print is always `value` with its mark in `qualifier` beside it (quote
-        them together, `>90` never the bare `90`, and compare it to nothing), while a
-        text result arrives with no mark.
+        them together, `>90` never the bare `90`, and compare it to nothing), while
+        upstream serves a text result with no mark.
         """
         cap = page_count(limit, self.settings.default_page_limit)
         wanted = (analyte or "").strip()
@@ -1447,8 +1447,8 @@ class RecordsSource:
                 "carries value or value_text, never both (upstream enforces exactly one), "
                 "and a censor mark only ever belongs to a number, never to a text value: a "
                 "censored print is always value with its mark in qualifier beside it, "
-                "quoted together (>90, never the bare 90) and compared to nothing, while a "
-                "text result arrives with no mark."
+                "quoted together (>90, never the bare 90) and compared to nothing, while "
+                "upstream serves a text result with no mark."
             ),
             "contract_version": self._client.contract_version,
             "registry_version": self._client.registry_version,
