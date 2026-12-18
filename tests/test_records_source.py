@@ -182,6 +182,7 @@ def test_labs_say_so_when_paging_stops_short_of_the_end(tmp_path):
     out = run(source.get_labs())
     assert out["truncated"] is True
     assert out["count"] < len(rows)
+    assert out["fetch_truncated"] is False
 
 
 def panel_rows(panel, count, prefix):
@@ -314,6 +315,73 @@ def test_analytes_break_a_same_day_tie_on_the_higher_id(tmp_path):
     assert entry["code"] == "S-ALAT"
 
 
+def test_analytes_carry_a_text_valued_newest_row_as_value_text(tmp_path):
+    rows = [
+        {
+            "id": 1,
+            "panel": "microbiology",
+            "analyte": "U-Bakterie",
+            "analyte_code": "U-Bakterie",
+            "analyte_family": "Bakterie",
+            "value": 12.0,
+            "value_text": None,
+            "unit": "mill/L",
+            "collected_at": "2026-09-01T08:00:00+02:00",
+        },
+        {
+            "id": 2,
+            "panel": "microbiology",
+            "analyte": "U-Bakterie",
+            "analyte_code": "U-Bakterie",
+            "analyte_family": "Bakterie",
+            "value": None,
+            "value_text": "Negative",
+            "unit": None,
+            "collected_at": "2026-10-01T08:00:00+02:00",
+        },
+    ]
+    source = records_source(tmp_path, {"labs": rows})
+
+    out = run(source.get_labs())
+
+    entry = out["analytes"][0]
+    assert entry["count"] == 2
+    assert entry["newest"] == "2026-10-01T08:00:00+02:00"
+    assert entry["value"] is None
+    assert entry["value_text"] == "Negative"
+
+
+def test_analytes_rank_an_unparseable_collected_at_last_but_still_count_it(tmp_path):
+    rows = [
+        {
+            "id": 1,
+            "panel": "liver",
+            "analyte": "P-ALAT",
+            "analyte_code": "P-ALAT",
+            "analyte_family": "ALAT",
+            "value": 0.4,
+            "collected_at": "not-a-date",
+        },
+        {
+            "id": 2,
+            "panel": "liver",
+            "analyte": "S-ALAT",
+            "analyte_code": "S-ALAT",
+            "analyte_family": "ALAT",
+            "value": 0.5,
+            "collected_at": "2026-10-01T08:00:00+02:00",
+        },
+    ]
+    source = records_source(tmp_path, {"labs": rows})
+
+    out = run(source.get_labs())
+
+    entry = out["analytes"][0]
+    assert entry["count"] == 2
+    assert entry["newest"] == "2026-10-01T08:00:00+02:00"
+    assert entry["value"] == 0.5
+
+
 def test_a_censored_value_is_reported_with_its_mark(tmp_path):
     rows = [
         {
@@ -339,11 +407,13 @@ def test_a_censored_value_is_reported_with_its_mark(tmp_path):
 
 
 def test_a_row_without_analyte_family_stays_in_panels_but_out_of_analytes(tmp_path):
+    """An `analyte_code` without `analyte_family` must not fall back to code grouping."""
     rows = family_rows() + [
         {
             "id": 4,
             "panel": "liver",
             "analyte": "old row, predating the family field",
+            "analyte_code": "P-ALAT",
             "value": 1.0,
             "collected_at": "2026-07-01T08:00:00+02:00",
         }
@@ -393,12 +463,15 @@ def test_labs_refuse_a_span_wider_than_1830_days_by_name(tmp_path):
     refused = run(source.get_labs(start_date=start.isoformat(), end_date=too_wide))
     accepted = run(source.get_labs(start_date=start.isoformat(), end_date=at_the_cap))
     refused_rows = run(source.health_info_rows("labs", start.isoformat(), too_wide))
+    accepted_rows = run(source.health_info_rows("labs", start.isoformat(), at_the_cap))
 
     assert "Date range too large" in refused["error"]
     assert start.isoformat() in refused["error"]
     assert too_wide in refused["error"]
     assert "error" not in accepted
     assert "Date range too large" in refused_rows["error"]
+    assert "error" not in accepted_rows
+    assert accepted_rows["window"] == {"start": start.isoformat(), "end": at_the_cap}
 
 
 def test_labs_anchor_an_end_with_no_start_to_the_30_days_before_it(tmp_path):
@@ -442,9 +515,12 @@ def test_rows_reads_labs_window_on_demand(tmp_path):
         return family_rows()
 
     source = local_zone_source(tmp_path, {"labs": labs})
+    today = today_local("Europe/Berlin")
+    recent = (date.fromisoformat(today) - timedelta(days=10)).isoformat()
 
     undated = run(source.health_info_rows("labs"))
     dated = run(source.health_info_rows("labs", "2026-01-01", "2026-12-31"))
+    open_end = run(source.health_info_rows("labs", start_date=recent))
 
     assert undated["window"] is None
     assert "ignored_dates" not in undated
@@ -454,6 +530,9 @@ def test_rows_reads_labs_window_on_demand(tmp_path):
     assert "ignored_dates" not in dated
     assert asked[1].url.params["start"] == "2026-01-01"
     assert asked[1].url.params["end"] == "2026-12-31"
+    assert open_end["window"] == {"start": recent, "end": today}
+    assert asked[2].url.params["start"] == recent
+    assert asked[2].url.params["end"] == today
 
 
 def test_timeline_merges_entities_and_counts_each(tmp_path):

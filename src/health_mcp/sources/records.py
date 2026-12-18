@@ -1328,22 +1328,26 @@ class RecordsSource:
         rather than a paged loop. An undated read returns everything.
 
         `analytes` answers "what tests do I have?" from the full read, before the row cap:
-        one entry per `analyte_family`, newest first by `collected_at` then the higher id,
-        holding that row's value, qualifier, unit, reference bounds and `analyte_code`, with
-        `count` the rows this read fetched for the family. A row whose dict carries no
+        one entry per `analyte_family`, newest first by `collected_at` then the higher
+        numeric id — 0 when the row carries none, and a `collected_at` that does not parse
+        ranks last but still counts in `count` — holding that row's value or value_text,
+        its qualifier, unit, reference bounds and `analyte_code`, with `count` the rows
+        this read fetched for the family. A row whose dict carries no
         `analyte_family` — an older health-info — stays in `panels` but out of `analytes`.
         The block is bounded by the distinct families in the rows rather than capped: tens
         of entries, roughly 6 KB at the known families, so it needs no cap — revisit at
         hundreds. `count` counts what this read fetched, not the account: upstream paging
-        stops after 20 pages of 1000, and `truncated` says when that cap bit.
+        stops after 20 pages of 1000, and `fetch_truncated` says when that cap bit, which
+        is when an `analytes` count is incomplete; `truncated` also fires when the panel
+        cap bit.
 
-        A censored value is reported with its qualifier mark — `>90`, never `90` — and
-        compared to nothing.
+        A censored value arrives as `value` with its mark in `qualifier` beside it: quote
+        the two together (`>90`, never the bare `90`), and compare it to nothing.
         """
         cap = page_count(limit, self.settings.default_page_limit)
         wanted = (analyte or "").strip()
         params: dict[str, Any] = {"analyte": wanted} if wanted else {}
-        if start_date is not None or end_date is not None:
+        if start_date or end_date:
             try:
                 today = parse_date(today_local(self.tz))
                 end = parse_date(end_date) if end_date is not None else today
@@ -1395,6 +1399,7 @@ class RecordsSource:
                         "family": family,
                         "newest": top.get("collected_at"),
                         "value": top.get("value"),
+                        "value_text": top.get("value_text"),
                         "qualifier": top.get("qualifier"),
                         "unit": top.get("unit"),
                         "ref_low": top.get("ref_low"),
@@ -1432,11 +1437,12 @@ class RecordsSource:
             "analytes": [entry for _key, entry in ranked],
             "last_collected_at": last,
             "truncated": more or bool(omitted) or bool(partial),
+            "fetch_truncated": more,
             "narrative": (
                 "Values are returned exactly as recorded, with the report's own reference "
                 "bounds. Nothing here is interpreted, graded or compared to a range. A "
-                "censored value carries its qualifier mark (>90, not 90) and is compared "
-                "to nothing."
+                "censored value arrives as value with its mark in qualifier beside it: "
+                "quote the two together (>90, never the bare 90), and compare it to nothing."
             ),
             "contract_version": self._client.contract_version,
             "registry_version": self._client.registry_version,
