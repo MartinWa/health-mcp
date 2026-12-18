@@ -17,6 +17,8 @@ data/
 *.dump
 *.bak
 *.backup
+# Working diffs and notes kept beside the tree
+.wip*
 
 # Python
 .venv/
