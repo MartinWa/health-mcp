@@ -1341,8 +1341,11 @@ class RecordsSource:
         is when an `analytes` count is incomplete; `truncated` also fires when the panel
         cap bit.
 
-        A censored value arrives as `value` with its mark in `qualifier` beside it: quote
-        the two together (`>90`, never the bare `90`), and compare it to nothing.
+        A row carries `value` or `value_text`, never both — upstream enforces exactly
+        one — and a censor mark only ever belongs to a number, never to a text value: a
+        censored print is always `value` with its mark in `qualifier` beside it (quote
+        them together, `>90` never the bare `90`, and compare it to nothing), while a
+        text result arrives with no mark.
         """
         cap = page_count(limit, self.settings.default_page_limit)
         wanted = (analyte or "").strip()
@@ -1440,9 +1443,12 @@ class RecordsSource:
             "fetch_truncated": more,
             "narrative": (
                 "Values are returned exactly as recorded, with the report's own reference "
-                "bounds. Nothing here is interpreted, graded or compared to a range. A "
-                "censored value arrives as value with its mark in qualifier beside it: "
-                "quote the two together (>90, never the bare 90), and compare it to nothing."
+                "bounds. Nothing here is interpreted, graded or compared to a range. A row "
+                "carries value or value_text, never both (upstream enforces exactly one), "
+                "and a censor mark only ever belongs to a number, never to a text value: a "
+                "censored print is always value with its mark in qualifier beside it, "
+                "quoted together (>90, never the bare 90) and compared to nothing, while a "
+                "text result arrives with no mark."
             ),
             "contract_version": self._client.contract_version,
             "registry_version": self._client.registry_version,

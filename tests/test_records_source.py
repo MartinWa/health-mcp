@@ -176,7 +176,7 @@ def test_labs_honour_the_row_cap_the_limit_promises(tmp_path):
     assert out["truncated"] is True
 
 
-def test_labs_say_so_when_paging_stops_short_of_the_end(tmp_path):
+def test_labs_say_so_when_the_panel_cap_bites_before_the_fetch_does(tmp_path):
     rows = marker_rows(1200)
     source = records_source(tmp_path, {"labs": paged_labs(rows)})
     out = run(source.get_labs())
@@ -352,9 +352,10 @@ def test_analytes_carry_a_text_valued_newest_row_as_value_text(tmp_path):
 
 
 def test_analytes_rank_an_unparseable_collected_at_last_but_still_count_it(tmp_path):
+    """The unparseable row carries the higher id: only the stamp ranking picks the other."""
     rows = [
         {
-            "id": 1,
+            "id": 2,
             "panel": "liver",
             "analyte": "P-ALAT",
             "analyte_code": "P-ALAT",
@@ -363,7 +364,7 @@ def test_analytes_rank_an_unparseable_collected_at_last_but_still_count_it(tmp_p
             "collected_at": "not-a-date",
         },
         {
-            "id": 2,
+            "id": 1,
             "panel": "liver",
             "analyte": "S-ALAT",
             "analyte_code": "S-ALAT",
