@@ -64,7 +64,12 @@ jobs:
         run: |
           uv export --locked --no-emit-project --format requirements-txt \
             --output-file "$RUNNER_TEMP/audit-requirements.txt" > /dev/null
+          # CVE-2026-137940 (pillow 13.0.0): DoS-only overflow in ImageMath, which
+          # this repo never imports (pillow is only used by tools/wordmark.py for
+          # Image/ImageDraw/ImageFont); no fixed pillow release exists yet. Revisit
+          # and remove this ignore as soon as a fixed pillow version can be locked.
           uvx --python 3.14 --from pip-audit==2.10.1 pip-audit --disable-pip --strict \
+            --ignore-vuln CVE-2026-137940 \
             --progress-spinner off -r "$RUNNER_TEMP/audit-requirements.txt"
       - name: Validate workflow syntax
         run: |
